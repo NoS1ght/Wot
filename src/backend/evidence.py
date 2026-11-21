@@ -8,10 +8,10 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
     steps=[]
     followups=[]
     reports=[]
-    def retrieve(p,q,cursor=0):
+    def retrieve(p,q,cursor=0,phase='查询'):
         rows,report=execute(store,index,p,q,hybrid,previous,anchor,start,end,cursor)
         selected.update((r['id'],r) for r in rows)
-        steps.append(dict(plan=p,query=q,cursor=cursor,outcome=report))
+        steps.append(dict(plan=p,query=q,cursor=cursor,outcome=report,phase=phase))
         return report
 
     root=retrieve(plan,query)
@@ -33,7 +33,7 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
         p['filters']={**child.get('filters',{}),**plan['filters']}
         p['time_constraints']=plan['time_constraints']+child.get('time_constraints',[])
         p['subqueries']=[]
-        report=retrieve(parse_plan(p),child.get('query',query))
+        report=retrieve(parse_plan(p),child.get('query',query),phase='子查询')
         completed[child['id']]=report
         reports.append(report)
     max_rounds=min(2,max(0,int(plan['budget'].get('followups',2))))
@@ -60,12 +60,13 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
         action=decision.get('action')
         if action=='page' and current['next_cursor'] is not None:
             progress('检索模块 · 读取下一页')
-            current=retrieve(active_plan,active_query,current['next_cursor'])
+            current=retrieve(active_plan,active_query,current['next_cursor'],phase='翻页')
             reports[report_index]=current
         elif action=='raw':
             progress('检索模块 · 核验命中原文')
             ids=set(decision.get('ids',[])) & set(current['hits'])
             raw_ids.update(ids)
+            steps.append(dict(phase='原文核验',query=active_query,outcome=dict(hits=sorted(ids))))
             inputs=[]
             for i in sorted(ids):
                 if reps.representation(store.db,i)['status']=='ready':continue
@@ -88,7 +89,7 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
                         changed |= reps.persist(store.db,d['id'],q['message_id'],q['text'],q['quote'],d)
                 if changed:store.bump()
             if not changed:break
-            current=retrieve(active_plan,active_query)
+            current=retrieve(active_plan,active_query,phase='补抽取后重查')
             reports[report_index]=current
         elif action in ('aliases','prerequisite'):
             p=deepcopy(plan)
@@ -110,7 +111,7 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
                     p['filters']={k:v for k,v in plan['filters'].items() if k not in ('relation','direction','depth')}
 
             progress('检索模块 · '+('扩展别名' if action=='aliases' else '查找缺失前提'))
-            current=retrieve(p,q)
+            current=retrieve(p,q,phase='别名补查' if action=='aliases' else '前提补查')
             active_plan,active_query,report_index=p,q,len(reports)
             reports.append(current)
             if action=='prerequisite' and any(f['subject'].casefold()==entity.casefold() and f['relation']==field
@@ -167,7 +168,8 @@ def run_queries(store, index, client, queries, hybrid, previous, anchor, start, 
             outcome = step['outcome']
             exact = set(outcome.get('exact_ids', []))
             weak = set(outcome.get('scoring', {}).get('fallback_ids', []))
-            strong_ids.update(set(outcome['hits']) - weak | exact)
+            if step.get('phase')!='原文核验':
+                strong_ids.update(set(outcome['hits']) - weak | exact)
         steps.extend(metrics['steps'])
         raw_ids.update(metrics['raw_ids'])
         if plan['evidence_detail']=='raw':

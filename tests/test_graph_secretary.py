@@ -65,7 +65,8 @@ class GraphSecretaryTests(unittest.TestCase):
             item(key,'query',quote)
             queries.append(dict(intent_id=key,query=name,plan=dict(operation='lookup',entities=[name],budget={'followups':0})))
         r=self.chat(text,items,ops,queries)
-        self.assertEqual(r['answer'],'我记下了。可以先选一件容易交换的礼物。')
+        self.assertIn('可以先选一件容易交换的礼物',r['answer'])
+        self.assertEqual(r['answer'].count('已取消'),1)
         self.assertEqual([m['id'] for m in self.store.plans()],[homework])
         self.assertEqual(representations.representation(self.store.db,homework)['facts'][-1]['object'],'written')
         self.assertTrue(representations.source(self.store.db,meeting))
@@ -125,3 +126,64 @@ class GraphSecretaryTests(unittest.TestCase):
         quote='我说昨天那个通常指昨天查过的'
         self.write(quote,facts=[dict(subject='用户',relation='interpretation',object='昨天那个通常指昨天查过的',quote=quote)])
         self.assertEqual(self.store.language_habits(),['昨天那个通常指昨天查过的'])
+
+    def test_turn_six_reclassification_and_evidence_allocation(self):
+        deadline=self.write('项目暂定月底截止',kind='episode',state='plan',time_kind='deadline',certainty='tentative')
+        target=self.write('周一中午有场讨论',kind='episode',state='plan')
+        person=self.write('小陈喜欢苦味',search_terms=['小陈'],facts=[
+            dict(subject='小陈',relation='preference',object='苦味',quote='小陈喜欢苦味')])
+        text='昨天那份作业做完了。周一讨论取消了。最近有什么截止？给小陈送什么？'
+        items=[dict(id='w',kind='memory',purpose='progress',quote='昨天那份作业做完了',goal='更新作业'),
+               dict(id='t',kind='task',quote='周一讨论取消了',goal='取消讨论'),
+               dict(id='d',kind='query',quote='最近有什么截止',goal='查询截止'),
+               dict(id='p',kind='query',quote='给小陈送什么',goal='根据小陈的偏好推荐礼物')]
+        wrong=dict(intent_id='t',action='PLAN_STATUS',target_id=target,status='cancelled',quote=items[1]['quote'])
+        query=lambda key,op,**fields:dict(intent_id=key,query=items[-1]['goal'],plan=dict(
+            operation=op,budget=dict(tokens=600,followups=0),**fields))
+        manager=dict(check=dict(restated=text,covered=True,grounded=True),operations=[
+            dict(intent_id='w',action='PLAN_STATUS',target_id=deadline,status='written',quote=items[0]['quote']),wrong],
+            queries=[query('d','list',filters={'time_kind':'deadline'}),
+                     query('p','lookup',entities=['小陈'],filters={'subject':'小陈'},requested_fields=['preference'])])
+        values=[dict(items=items),manager,dict(action='MEMORY_ASK',intent_id='w',question='是哪门课的作业？'),
+                dict(confirmed=True,kind='memory',purpose='cancel',operation=dict(wrong,matches=[target]))]
+        with patch.object(self.client,'call',side_effect=[(json.dumps(v),{}) for v in values]+[('月底有一项截止。',{})]):
+            result=self.engine.turn('回放',text,hybrid=False)
+        self.assertEqual(result['answer'].count('是哪门课的作业'),1)
+        self.assertEqual(result['answer'].count('已取消'),1)
+        self.assertNotIn('是哪门课的作业',result['messages'][-1]['content'])
+        self.assertEqual(set(result['ids']),{deadline,person})
+        audit=json.loads(self.store.db.execute('SELECT detail FROM logs.bubble_retrieval LIMIT 1').fetchone()[0])
+        self.assertEqual(audit['sent'],result['ids'])
+        self.assertTrue(any(step['stage'].startswith('类别复核') and target in step['ids'] for step in audit['steps']))
+        self.assertEqual([r[0] for r in self.store.db.execute("SELECT memory_id FROM current_plan_status")],[target])
+
+    def test_turn_seven_unique_candidate_requires_session_confirmation(self):
+        target=self.write('周一中午在主楼开会',kind='episode',state='plan')
+        text='取消下周那个会议，另外推荐个礼物'
+        items=[dict(id='find',kind='query',quote='取消下周那个会议',goal='定位会议'),
+               dict(id='cancel',kind='task',quote='取消下周那个会议',goal='取消日程',depends_on=['find']),
+               dict(id='gift',kind='query',quote='推荐个礼物',goal='推荐礼物')]
+        plan=dict(check=dict(restated=text,covered=True,grounded=True),operations=[dict(intent_id='cancel',
+            action='PLAN_STATUS',target_id=target,status='cancelled',matches=[target],quote=items[1]['quote'])],
+            queries=[dict(intent_id=k,query=k,plan=dict(operation='lookup',budget={'followups':0})) for k in ('find','gift')])
+        values=[dict(items=items),plan,dict(confirmed=False)]
+        def ask():
+            with patch.object(self.client,'call',side_effect=[(json.dumps(v),{}) for v in values]+[('可以选一本诗集。',{})]):
+                return self.engine.turn('chat',text,hybrid=False)
+        result=ask()
+        self.assertIn('诗集',result['answer'])
+        self.assertEqual(result['answer'].count('你要取消的是'),1)
+        self.assertNotIn('定位会议',result['messages'][-1]['content'])
+        self.assertFalse(self.store.db.execute('SELECT * FROM current_plan_status').fetchall())
+        self.assertIsNone(self.store.pending_changes('other'))
+        with patch.object(self.client,'call',side_effect=AssertionError('no model needed')):
+            r=self.engine.turn('chat','不是这场',hybrid=False)
+        self.assertIn('先不改',r['answer'])
+        self.assertIsNone(self.store.pending_changes('chat'))
+        ask()
+        with patch.object(self.client,'call',side_effect=AssertionError('no model needed')):
+            r=self.engine.turn('chat','对，就是这场',hybrid=False)
+        self.assertIn('已取消',r['answer'])
+        self.assertIsNone(self.store.pending_changes('chat'))
+        row=self.store.db.execute('SELECT status,quote FROM current_plan_status').fetchone()
+        self.assertEqual(tuple(row),('cancelled','取消下周那个会议'))

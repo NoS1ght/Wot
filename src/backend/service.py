@@ -116,10 +116,52 @@ class SecretaryService:
                 details = self._store.db.execute('SELECT details FROM logs.intent_details WHERE message_id=?',(message['id'],)).fetchone()
                 if details:
                     message['intents'] = json.loads(details[0])
+                saved=self._store.db.execute('SELECT detail FROM logs.bubble_retrieval WHERE message_id=?',(message['id'],)).fetchone()
+                trail=json.loads(saved[0]) if saved else self._legacy_trail(message)
+                if trail:
+                    for step in trail['steps']:
+                        step['labels']=[label for _,label,_ in self._summaries(step['ids'])]
+                    trail['evidence']=self._summaries(trail['sent'])
+                    message['retrieval']=trail
                 record = representations.bubble_record(self._store.db, message)
                 if record is not None:
                     message['details'] = {key: self._summaries(ids) for key, ids in record.items()}
             return history
+
+    def _legacy_trail(self,message):
+        """Older traces only expose candidate payloads and executed query steps."""
+        db=self._store.db
+        answer=message if message['role']=='assistant' else db.execute(
+            'SELECT * FROM messages WHERE session=? AND id>? ORDER BY id LIMIT 1',(message['session'],message['id'])).fetchone()
+        if not answer or answer['role']!='assistant':
+            return None
+        row=db.execute("""SELECT c.trace FROM logs.turns t JOIN logs.turn_context c ON t.id=c.turn_id
+             WHERE t.session=? AND t.created_at>=? AND t.created_at<coalesce(
+             (SELECT created_at FROM messages WHERE session=? AND id>? ORDER BY id LIMIT 1),'9999')
+             ORDER BY t.id LIMIT 1""",(message['session'],answer['created_at'],message['session'],answer['id'])).fetchone()
+        if not row:
+            return None
+        trace=json.loads(row[0])
+        if trace.get('answer')!=answer['text']:
+            return None
+        from .evidence import recall_summary
+        steps=[]
+        for call in trace.get('model_calls',[]):
+            for m in call.get('messages',[])[-1:]:
+                try:
+                    payload=json.loads(m['content'])
+                except ValueError:
+                    continue
+                if isinstance(payload,dict) and isinstance(payload.get('candidates'),list):
+                    ids=[r['id'] for r in payload['candidates']]
+                    steps.append(dict(stage='管理候选快照',ids=ids,count=len(ids),summary='旧日志记录的模型输入'))
+        for s in trace.get('retrieval',{}).get('steps',[]):
+            outcome=s['outcome']
+            ids=outcome.get('hits',[])
+            score=outcome.get('scoring',{})
+            steps.append(dict(stage='查询 · '+s['query'],ids=ids,count=len(ids),
+                              summary=recall_summary(score,len(ids)) if score.get('selection')=='adaptive' else ''))
+        return dict(steps=steps,sent=trace.get('evidence_ids',[]) if trace.get('answer_messages') else [])
 
     def _summaries(self, revisions):
         items = []

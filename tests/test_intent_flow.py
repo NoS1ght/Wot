@@ -117,7 +117,7 @@ class IntentFlowTests(unittest.TestCase):
         self.assertEqual(calls,4)
         self.assertIn('已安排',result['answer'])
         self.assertIn('12:30',result['answer'])
-        self.assertIn('尚未执行',result['answer'])
+        self.assertIn('还没对上',result['answer'])
         self.assertIsNone(self.store.db.execute('SELECT * FROM plan_status').fetchone())
         trace=json.loads(self.store.db.execute('SELECT trace FROM logs.turn_context ORDER BY turn_id DESC LIMIT 1').fetchone()[0])
         failure=trace['validation_failures'][0]

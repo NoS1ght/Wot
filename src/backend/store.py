@@ -60,6 +60,9 @@ class Store:
             PRIMARY KEY(memory_id,model));
         CREATE TABLE IF NOT EXISTS memory_times(memory_id INTEGER PRIMARY KEY REFERENCES memories(id),
             time_kind TEXT NOT NULL,certainty TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS pending_changes(session TEXT PRIMARY KEY, answer_id INTEGER NOT NULL,
+            source_id INTEGER NOT NULL, choices TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS logs.bubble_retrieval(message_id INTEGER PRIMARY KEY, detail TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS logs.recall_summaries(message_id INTEGER PRIMARY KEY, summary TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS logs.turn_context(turn_id INTEGER PRIMARY KEY REFERENCES turns(id), trace TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS logs.turns(
@@ -113,10 +116,12 @@ class Store:
         self.db.execute("UPDATE meta SET value=value+1 WHERE key='revision'")
         self.db.execute("DELETE FROM graph_review")
         if privacy:
+            self.db.execute('DELETE FROM pending_changes')
             self.db.execute("DELETE FROM logs.intent_details")
             self.db.execute("DELETE FROM review_questions")
             self.db.execute('DELETE FROM logs.turn_context')
             self.db.execute('DELETE FROM logs.recall_summaries')
+            self.db.execute('DELETE FROM logs.bubble_retrieval')
             self.db.execute("UPDATE meta SET value=value+1 WHERE key='privacy_epoch'")
 
     def memories(self):
@@ -327,18 +332,36 @@ class Store:
             clean.append(item)
         return clean
 
-    def commit(self, session, text, operations, *, independent_tasks=False):
+    def pending_changes(self,session):
+        row=self.db.execute('''SELECT p.*,m.text FROM pending_changes p JOIN messages m ON m.id=p.source_id
+            WHERE p.session=? AND m.session=p.session AND m.usable AND p.answer_id=(
+                SELECT MAX(id) FROM messages WHERE session=p.session)''',(session,)).fetchone()
+        if row is not None:
+            return dict(row,choices=json.loads(row['choices']))
+
+    def commit(self, session, text, operations, *, independent_tasks=False, confirmation=None):
         with self.lock:
             if not isinstance(operations,list) or len(operations)>1000:
                 raise ValueError('操作列表无效。')
             task_ops = [op for op in operations if isinstance(op,dict) and str(op.get('action')).startswith('TASK_')]
             if not independent_tasks and any(op['action']=='TASK_ASK' for op in task_ops):
                 task_ops = [op for op in task_ops if op['action']=='TASK_ASK']
-            operations = self.validate([op for op in operations if not (isinstance(op,dict) and str(op.get('action')).startswith('TASK_'))], text)
+            operations = self.validate([op for op in operations if not (isinstance(op,dict) and str(op.get('action')).startswith('TASK_'))], confirmation['text'] if confirmation else text)
             mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
             receipts = []
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
+                if confirmation:
+                    current=self.pending_changes(session)
+                    if current!=confirmation or len(operations)!=1:
+                        raise ValueError('待确认事项已发生变化，请重新核对。')
+                    target=operations[0]['target_id']
+                    choice=next(c for c in current['choices'] if c['op']['target_id']==target)
+                    status=self.db.execute('SELECT message_id FROM current_plan_status WHERE memory_id=?',(choice['logical'],)).fetchone()
+                    if (not self.db.execute('SELECT 1 FROM memories m JOIN readable_revisions a ON a.id=m.id WHERE m.active AND m.id=?',(target,)).fetchone()
+                            or (status[0] if status else None)!=choice['status_stamp']):
+                        raise ValueError('这项记录已经变更，请重新核对。')
+                self.db.execute('DELETE FROM pending_changes WHERE session=?',(session,))
                 for task in task_ops:
                     try:
                         receipts.append(apply_task(self.db,session,task))
@@ -360,6 +383,8 @@ class Store:
                 source = self.db.execute(
                     "INSERT INTO messages(session,role,text,created_at,usable) VALUES(?,?,?,?,?)",
                     (session,'user',text,now(),int(not mutating))).lastrowid
+                if confirmation:
+                    source=confirmation['source_id']
                 writes = False
                 for op in operations:
                     if op['action']=='LINK':
@@ -408,14 +433,19 @@ class Store:
                     self.bump(privacy=mutating)
                 return receipts, mutating
 
-    def add_answer(self, session, text, written=(), cited=(), user_message=None, recall=None, details=None, asked=None):
+    def add_answer(self, session, text, written=(), cited=(), user_message=None, recall=None, details=None, asked=None, retrieval=None, choices=(), choice_source=None):
         with self.db:
             answer_id=self.db.execute("INSERT INTO messages(session,role,text,created_at) VALUES(?,?,?,?)", (session,'assistant',text,now())).lastrowid
+            if choices:
+                self.db.execute('INSERT OR REPLACE INTO pending_changes VALUES(?,?,?,?)',
+                    (session,answer_id,choice_source or user_message,json.dumps(choices,ensure_ascii=False)))
             if asked:
                 self.db.execute("INSERT OR REPLACE INTO meta VALUES('last_review_question',?)",(int(datetime.now(timezone.utc).timestamp()),))
                 self.db.execute('INSERT OR REPLACE INTO review_questions VALUES(?,?)',(asked,now()))
             for mid in (answer_id,user_message):
                 if mid:
+                    if retrieval is not None:
+                        self.db.execute('INSERT OR REPLACE INTO logs.bubble_retrieval VALUES(?,?)',(mid,json.dumps(retrieval,ensure_ascii=False)))
                     if details:
                         self.db.execute('INSERT OR REPLACE INTO logs.intent_details VALUES(?,?)',(mid,json.dumps(details,ensure_ascii=False)))
                     if recall:

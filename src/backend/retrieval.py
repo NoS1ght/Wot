@@ -173,7 +173,11 @@ class Index:
                                               'bm25':float(lexical_scores[i]),'cosine':float(similarities[i]) if hybrid else None,
                                               'raw_fusion':float(raw_fusion[i]),'rrf':round(scores.get(i,0),6)} for i in score_order])
             else:
-                ranked = sorted(scores,key=lambda i:(-scores[i],self.rows[i]['id']))[:top_k]
+                ordered_scores=sorted(scores,key=lambda i:(-scores[i],self.rows[i]['id']))
+                ranked=ordered_scores[:top_k]
+                metrics['retained']=len(ranked)
+                metrics['last_rrf']=scores[ranked[-1]] if ranked else None
+                metrics['next_rrf']=scores[ordered_scores[len(ranked)]] if len(ranked)<len(ordered_scores) else None
             result = [{**self.rows[i],'score':round(scores.get(i,0),6)} for i in ranked]
         return result, {**metrics, 'retrieval_ms':round((time.perf_counter()-began)*1000,2), **{k:self.counts[k]-before[k] for k in before}}
 

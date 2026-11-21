@@ -60,6 +60,22 @@ def bubble_details(service,message):
                 st.text('· '+goal)
         if message.get('recall'):
             st.caption(message['recall'])
+        trail=message.get('retrieval')
+        if trail:
+            st.caption('本轮检索过程')
+            for n,step in enumerate(trail['steps'],1):
+                st.text(f"{n}. {step['stage']} · {step['count']} 条")
+                if step.get('labels'):
+                    st.caption('、'.join(step['labels']))
+                if step.get('summary'):
+                    st.caption(step['summary'])
+            st.caption('实际送入回答模型的证据')
+            for revision,label,summary in trail['evidence']:
+                if st.button(label,key=f"sent_{message['id']}_{revision}"):
+                    show_source(service,revision)
+                st.write(summary)
+            if not trail['evidence']:
+                st.caption('无')
         if not row:
             st.caption('这条消息没有可用的逐轮记录。')
             return
