@@ -181,6 +181,16 @@ class GraphSecretaryTests(unittest.TestCase):
         self.assertIn('先不改',r['answer'])
         self.assertIsNone(self.store.pending_changes('chat'))
         ask()
+        query_text='另外最近有什么活动？'
+        fresh=[dict(id='independent',kind='query',quote=query_text,goal=query_text)]
+        from v3.src.backend.query_plan import parse_plan
+        follow=[dict(intent_id='independent',query=query_text,plan=parse_plan(dict(operation='list',budget={'followups':0})))]
+        with patch.object(self.client,'decompose',return_value=(fresh,{})),patch.object(self.client,'plan',
+                return_value=([],dict(queries=follow,intent_check={}))),patch.object(self.client,'reply',return_value=('可以查到活动。',{})):
+            mixed=self.engine.turn('chat','不是这个，'+query_text,hybrid=False)
+        self.assertIn('先不改',mixed['answer'])
+        self.assertIn('可以查到活动',mixed['answer'])
+        ask()
         with patch.object(self.client,'call',side_effect=AssertionError('no model needed')):
             r=self.engine.turn('chat','对，就是这场',hybrid=False)
         self.assertIn('已取消',r['answer'])

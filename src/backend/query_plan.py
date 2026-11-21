@@ -35,6 +35,8 @@ def parse_plan(data):
             raise ValueError(f'{key} 须为对象。')
     if p.get('view') is None or isinstance(p['view'],str) and not p['view'].strip():
         p['view'] = 'history' if p.get('operation')=='history' else 'current'
+    if isinstance(p['view'],dict) and set(p['view'])=={'mode'} and p['view']['mode'] in ('current','history'):
+        p['view']=p['view']['mode']
     p.setdefault('completeness','sufficient')
     p.setdefault('evidence_detail','facts')
     if not all(isinstance(v,str) for v in p['requested_fields']):
@@ -55,10 +57,46 @@ def entity_terms(plan):
             terms.extend([e.get('name',''),*e.get('aliases',[])])
     return [x.casefold() for x in terms if isinstance(x,str) and x.strip()]
 
+def mentions_entity(text,term):
+    if term.isascii():
+        return re.search(r'(?<![a-z0-9_])'+re.escape(term)+r'(?![a-z0-9_])',text.casefold()) is not None
+    return term in text.casefold()
+
+
 def limits(rows):
     return {r['id']:r for r in rows}
 
-def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cursor=0):
+def overview_scope(plan, rows, terms, ids, outcome):
+    """Resolve one entity from evidence; search terms alone are not identity evidence."""
+    if len(plan['entities'])!=1 or plan['ambiguities'] or len(ids)>1:
+        return None
+    names=set(terms)
+    # A stored naming fact can link the requested alias to a subject. Shared
+    # aliases cannot establish a unique subject without an explicit identifier.
+    owners={f['subject'].casefold() for row in rows for f in row['rep']['facts']
+            if f['relation'].casefold() in ('name','alias') and f['object'].casefold() in names
+            and not f.get('negated')}
+    if len(owners)>1 and not ids:
+        outcome['answer_status']='ambiguous'
+        return None
+    names.update(owners)
+    direct=set()
+    related=[]
+    anchored=False
+    for row in rows:
+        facts=row['rep']['facts']
+        subject=any(f['subject'].casefold() in names for f in facts)
+        endpoint=subject or any(f['object'].casefold() in names for f in facts)
+        by_id=row['id'] in ids or row['memory_id'] in ids
+        anchored |= endpoint or by_id
+        if row['kind']=='semantic' and facts and (subject or by_id):
+            direct.add(row['id'])
+        if endpoint or by_id or (row['kind']=='episode' and any(mentions_entity(row['text'],n) for n in names)):
+            related.append(row)
+    return (related,direct) if anchored else None
+
+
+def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cursor=0,*,review_scope=None):
     op=plan.get('operation')
     outcome=dict(answer_status='unknown',coverage='unknown',missing_facts=[],stop_reason='exhausted',
                  next_cursor=None,coverage_reasons=[],hits=[],operation=op)
@@ -105,6 +143,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
             if datetime.fromisoformat(row['created_at'])<=cutoff:
                 latest[reps.version_info(store.db,row['id'])['memory_id']]=row
         rows=list(latest.values())
+    instant=cutoff.isoformat() if mode=='as_of' else None
     terms=entity_terms(plan)
     ids={i for e in plan['entities'] if isinstance(e,dict) for i in [e.get('id'),*e.get('candidate_ids',[])] if type(i)==int}
     fields=plan['requested_fields']
@@ -114,7 +153,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
     matched_fact_ids={}
     for r in rows:
         meta=store.time_details(r)
-        rep=reps.representation(store.db,r['id'])
+        rep=reps.representation(store.db,r['id'],quotes=False,at=instant)
         if not historical and op in ('list','aggregate') and filters.get('status')!='cancelled' and any(
                 f['relation']=='status' and f['object']=='cancelled' for f in rep['facts']):
             continue
@@ -144,37 +183,101 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
             kinds={'deadline','submission'} if focus=='deadline' else {focus}
             if meta['time_kind'] not in kinds and not any(f['relation'] in kinds for f in rep['facts']):
                 continue
-        sources=reps.source(store.db,r['id'])
-        if not sources:continue
+        if not store.db.execute('SELECT 1 FROM sources WHERE memory_id=? LIMIT 1',(r['id'],)).fetchone():
+            continue
         vi=reps.version_info(store.db,r['id'])
-        raw=' '.join(s['text'] if plan['evidence_detail']=='raw' else s['quote'] for s in sources)
-        keys=' '.join([r['text'],raw,*rep['search_terms'],*[f['subject']+' '+f['object'] for f in rep['facts']]]).casefold()
-        matched=(vi['memory_id'] in ids or r['id'] in ids or any(t in keys for t in terms))
+        subjects={f['subject'].casefold() for f in rep['facts']}
+        objects={f['object'].casefold() for f in rep['facts']}
+        aliases={v.strip().casefold() for v in rep['search_terms']}
+        direct=bool(subjects.intersection(terms) or vi['memory_id'] in ids or r['id'] in ids)
+        named=direct or bool((objects | aliases).intersection(terms))
+        matched=named or any(mentions_entity(r['text'],term) for term in terms)
         if filters.get('status') and not any(f['relation']=='status' and f['object']==filters['status'] and not f.get('negated') for f in rep['facts']):
             uncertain |= rep['status']!='ready'
             continue
-        row=dict(r,**vi,matched=matched,rep=rep)
+        # Evaluate conjunctive fact predicates on the same fact before ranking.
+        bound={k:filters[k].casefold() for k in ('subject','object','relation')
+               if filters.get(k) and (k!='relation' or op!='relation')}
+        if bound and not any(all(f[k].casefold()==v for k,v in bound.items()) for f in rep['facts']):
+            uncertain |= rep['status']!='ready'
+            continue
+        row=dict(r,**vi,as_of=instant,matched=matched,direct=direct,named=named,rep=rep)
         scoped.append(row)
+        if ids and op in ('lookup','overview') and vi['memory_id'] not in ids and r['id'] not in ids:
+            scoped.pop()
+            continue
         if not terms and not ids or matched:
             candidates.append(row)
-        elif rep['status']!='ready':
+        elif rep['status']!='ready' and plan['completeness']=='complete':
             uncertain=True
+    if review_scope is not None:
+        review_scope.update(r['id'] for r in scoped)
     semantic={}
     structured=[]
     if op in ('lookup','overview') and not historical:
         # Restrict the eligible population before scoring, so excluded hits consume no budget.
-        allowed={r['id'] for r in scoped}
-        ranked,semantic=index.search(query,hybrid=hybrid,previous=previous,allowed_ids=allowed)
-        specific=bool(terms or ids)
-        for r in candidates:
-            if specific and (r['id'] in ids or plan['evidence_detail']=='raw' or any(
-                    f['relation'] in fields for f in r['rep']['facts'])):
-                structured.append(r)
-                matched_fact_ids[r['id']]=[{'message_id':f['message_id'],'offset':f['offset'],'quote':f['quote']}
-                                           for f in r['rep']['facts'] if f['relation'] in fields]
-        selected=limits(structured)
-        selected.update((r['id'],r) for r in ranked if r['id'] not in selected)
-        result=list(selected.values())
+        located=[r for r in candidates if r['named']]
+        alias_subjects={f['subject'].casefold() for r in located if not r['direct'] and
+            any(t in {v.casefold() for v in r['rep']['search_terms']} for t in terms)
+            for f in r['rep']['facts'] if f['subject'].casefold() not in terms}
+        if alias_subjects and not any(r['direct'] for r in located):
+            for r in scoped:
+                if r not in located and any(f['subject'].casefold() in alias_subjects for f in r['rep']['facts']):
+                    located.append(r)
+        if not located and plan['evidence_detail']=='raw' and terms:
+            # Legacy entries may only carry a quoted span. Search it only after structured lookup misses.
+            for r in scoped:
+                if not r['matched'] and any(mentions_entity(q['quote'],t) for q in reps.excerpts(store.db,r['id']) for t in terms):
+                    r['matched']=True
+                    candidates.append(r)
+        outcome['entities']=terms
+        outcome['entity_rows']=[r['id'] for r in located]
+        localized=limits(located or candidates) if terms or ids else {}
+        exact={}
+        for row in localized.values():
+            matches=[f for f in row['rep']['facts'] if f['relation'] in fields and
+                     (not terms or f['subject'].casefold() in terms or row['memory_id'] in ids
+                      or f['subject'].casefold() in alias_subjects)]
+            if matches:
+                exact[row['id']]=row
+                matched_fact_ids[row['id']]=[{'message_id':f['message_id'],'offset':f['offset']} for f in matches]
+        # IDs are authoritative. Names and aliases are localization hints; if the
+        # field is unresolved score the full eligible set, including linked facts.
+        field_names={f['relation'] for row in exact.values() for f in row['rep']['facts']}
+        resolved=bool(fields and set(fields)<=field_names and len(terms)==1 and not alias_subjects
+                      and not plan['ambiguities'] and plan['completeness']=='sufficient')
+        population=list(localized.values()) if ids or resolved else scoped
+        overview=overview_scope(plan,scoped,terms,ids,outcome) if op=='overview' else None
+        direct_ids=set()
+        if overview is not None:
+            population,direct_ids=overview
+        allowed={r['id'] for r in population}
+        if overview is not None:
+            if review_scope is not None:
+                review_scope.intersection_update(allowed)
+            exact={i:r for i,r in exact.items() if i in allowed}
+            localized={i:r for i,r in localized.items() if i in allowed}
+        ranked,semantic=index.search(query,top_k=plan.get('_legacy_limit'),hybrid=hybrid,previous=previous,
+                                     allowed_ids=allowed,require_dated=plan.get('_require_dated',False),preselected_ids=direct_ids)
+        by_id=limits(population)
+        result_map={r['id']:by_id[r['id']] for r in ranked}
+        result_map.update(exact)
+        if plan['evidence_detail']=='raw' and overview is None:
+            result_map.update(localized)
+        if overview is not None:
+            result_map.update((i,by_id[i]) for i in direct_ids)
+        strengths={r['id']:r['score'] for r in ranked}
+        strengths.update({d['id']:d['strength'] for d in semantic.get('distribution',[])})
+        result=sorted(result_map.values(),key=lambda r:(r['id'] not in exact,r['id'] not in direct_ids,
+                                                       -strengths.get(r['id'],0),r['id']))
+        if overview is not None:
+            outcome['overview_direct_ids']=[r['id'] for r in result if r['id'] in direct_ids]
+        structured=list(exact.values()) if plan['evidence_detail']!='raw' else list(localized.values())
+        if overview is not None:
+            semantic['overview_direct_count']=len(direct_ids)
+            if plan['evidence_detail']=='raw':
+                structured=result
+        outcome['eligible_count']=len(population)
     elif op=='relation':
         rel=filters.get('relation')
         direction=filters.get('direction','out')
@@ -195,17 +298,15 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         uncertain |= any(r['rep']['status']!='ready' for r in scoped)
     else:
         result=candidates
+        if op=='list' and (conditions or filters.get('time_kind')):
+            result=sorted(result,key=lambda r:(r['event_start'] or '9999',r['id']))
         if op=='history' and result:
             lineage={r['memory_id'] for r in result}
             result=[r for r in scoped if r['memory_id'] in lineage]
-    if op!='relation' and filters.get('relation'):
-        result=[r for r in result if any(f['relation']==filters['relation'] for f in reps.representation(store.db,r['id'])['facts'])]
-    if filters.get('subject') or filters.get('object'):
-        result=[r for r in result if any(all(f[k]==filters[k] for k in ('subject','object') if filters.get(k)) for f in reps.representation(store.db,r['id'])['facts'])]
     # Search unextracted original messages for explicit details. They have no
     # memory number until extraction; S labels identify the original message.
     raw_only=[]
-    if plan['evidence_detail']=='raw' and op in ('lookup','overview') and not filters and not ids and mode=='current':
+    if not structured and plan['evidence_detail']=='raw' and op in ('lookup','overview') and not filters and not ids and mode=='current':
         needles=set(terms)|{v.casefold() for v in re.findall(r'[A-Za-z]+[-_]?\d+',query)}
         if needles and all(role=='recorded' for role,_,_ in conditions):
             for msg in store.db.execute("""SELECT * FROM messages WHERE role='user' AND usable=1
@@ -213,11 +314,11 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                 if msg['id']==plan.get('_current_message'):continue
                 stamp=datetime.fromisoformat(msg['created_at']).astimezone(LOCAL).date().isoformat()
                 if any((a and stamp<a) or (b and stamp>b) for _,a,b in conditions):continue
-                if any(n in msg['text'].casefold() for n in needles):
+                if any(mentions_entity(msg['text'],n) for n in needles):
                     raw_only.append(dict(id=-msg['id'],memory_id=None,version=1,kind='source',state='fact',
                                          text=msg['text'],active=1,event_start=None,event_end=None))
         result=raw_only+result
-    unready=any(reps.representation(store.db,r['id'])['status']!='ready' for r in result)
+    unready=any(reps.representation(store.db,r['id'],quotes=False)['status']!='ready' for r in result)
     all_ids=[r['id'] for r in result]
     if op=='aggregate':
         method=filters.get('function','count')
@@ -237,14 +338,18 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         else:return unsupported('unsupported_aggregate')
         outcome['aggregate']={'function':method,'value':count}
     size=min(100,max(1,int(plan['budget'].get('page_size',24))))
+    if op in ('lookup','overview'):
+        size=max(1,len(result))
     page=result[cursor:cursor+size]
     if cursor+size<len(result):
         outcome.update(next_cursor=cursor+size,stop_reason='page_limit')
     named_subjects={f['subject'].casefold() for r in candidates for f in r['rep']['facts']
                     if f['relation'] in fields and any(t in [v.casefold() for v in r['rep']['search_terms']] for t in terms)}
-    alias_collision=op=='lookup' and len(named_subjects)>1 and not ids and not named_subjects.intersection(terms)
+    alias_collision=(op in ('lookup','overview') and not historical and not ids and
+        (len(named_subjects)>1 and not named_subjects.intersection(terms)
+         or len(alias_subjects)>1 and not any(r['direct'] for r in located)))
     only_weak=bool(result) and all(r['id'] in semantic.get('fallback_ids',[]) for r in result) and not structured
-    if alias_collision or plan['ambiguities'] or any(isinstance(e,dict) and len(e.get('candidate_ids',[]))>1 for e in plan['entities']):
+    if outcome['answer_status']=='ambiguous' or alias_collision or plan['ambiguities'] or any(isinstance(e,dict) and len(e.get('candidate_ids',[]))>1 for e in plan['entities']):
         outcome['answer_status']='ambiguous'
         outcome['missing_facts'].extend(str(v) for v in (plan['ambiguities'] or ['需要确认实体编号']))
     elif only_weak:
@@ -253,25 +358,35 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         outcome['answer_status']='found'
     if not result:
         outcome['missing_facts'].extend(fields or terms or ['未找到匹配的原文'])
-    if op in ('lookup','relation') and fields:
-        relations={f['relation'] for r in result for f in reps.representation(store.db,r['id'])['facts']}
+    if op in ('lookup','overview','relation') and fields:
+        relations={f['relation'] for r in result for f in r.get('rep',{'facts':[]})['facts']
+                   if not terms or f['subject'].casefold() in terms or r['id'] in ids
+                   or op=='relation' or r['id'] in matched_fact_ids}
         outcome['missing_facts'].extend(k for k in fields if k not in relations and k not in outcome['missing_facts'])
     fact_values={}
     for r in result:
-        for f in reps.representation(store.db,r['id'])['facts']:
+        for f in r.get('rep',{'facts':[]})['facts']:
             if f['relation'] in fields and f['relation'] in ('name','deadline','submission','status','residence','owner'):
                 key=(f['subject'],f['relation'],str(f.get('condition')),str(f.get('scope')),str(f.get('time')))
                 fact_values.setdefault(key,set()).add((f['object'],bool(f.get('negated'))))
-    if op=='lookup' and any(len(v)>1 for v in fact_values.values()):
+    if op=='lookup' and not historical and any(len(v)>1 for v in fact_values.values()):
         outcome['answer_status']='conflict'
     reasons=outcome['coverage_reasons']
-    if plan['completeness']=='complete':
-        for msg in store.db.execute("SELECT id,text FROM messages WHERE role='user' AND usable=1 AND NOT EXISTS(SELECT 1 FROM sources WHERE message_id=messages.id)"):
-            if msg['id']==plan.get('_current_message'):continue
-            if not terms or any(t in msg['text'].casefold() for t in terms):
-                reasons.append('存在未抽取的原始对话，无法确认穷尽')
-                break
+    if plan['completeness']=='complete' or op=='aggregate':
+        pending=store.db.execute('''SELECT 1 FROM messages WHERE role='user' AND usable AND id!=?
+            AND NOT EXISTS(SELECT 1 FROM sources WHERE message_id=messages.id) LIMIT 1''',
+            (plan.get('_current_message',-1),)).fetchone()
+        if pending:
+            reasons.append('存在未抽取的原始对话，无法确认穷尽')
+    if op=='overview' and not fields and semantic.get('exhausted') is False:
+        reasons.append('尚未核验主题维度是否齐全')
+    if unready and op in ('lookup','overview') and not outcome['missing_facts'] and structured and plan['completeness']=='sufficient':
+        unready=any(r['rep']['status']!='ready' for r in structured)
     if uncertain or unready:reasons.append('相关原文的结构化抽取尚不完整')
+    if op=='relation' and frontier and filters.get('depth',1)>=2 and any(
+            f['relation']==rel and not f.get('negated') and f['subject' if direction=='out' else 'object'].casefold() in frontier
+            for r in scoped for f in r['rep']['facts']):
+        reasons.append('关系扩展达到深度上限')
     if outcome['next_cursor'] is not None:reasons.append('仍有下一页')
     if semantic and plan['completeness']=='complete':reasons.append('语义召回不能证明已枚举全部匹配项')
     if outcome['missing_facts']:reasons.append('仍有字段或前提需要核验')

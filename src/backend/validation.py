@@ -12,7 +12,7 @@ def plan_errors(raw,text=None):
     if not isinstance(raw,dict):
         return {'plan':'需要查询计划对象'}
     known={'operation','entities','requested_fields','filters','time_constraints','view','completeness',
-           'evidence_detail','subqueries','budget','ambiguities','schema_version'}
+           'evidence_detail','subqueries','budget','ambiguities','schema_version','filter_basis','budget_basis'}
     if set(raw)-known:
         return {'plan':'计划包含未知字段 '+str(sorted(set(raw)-known))}
     errors={}
@@ -54,6 +54,14 @@ def plan_errors(raw,text=None):
     if not isinstance(budget,dict) or any(k not in ('page_size','tokens','followups') or type(v) is not int
             or v < (0 if k=='followups' else 1) for k,v in budget.items()):
         errors['budget']='page_size、tokens 为正整数，followups 为非负整数'
+    basis=raw.get('filter_basis',{})
+    if not isinstance(basis,dict) or any(k not in ('subject','object','relation') or not isinstance(v,str)
+            or not v.strip() or text is not None and v not in text for k,v in basis.items()):
+        errors['filter_basis']='精确匹配的依据须为本轮原句'
+    basis=raw.get('budget_basis',{})
+    if not isinstance(basis,dict) or any(k not in ('tokens','page_size') or not isinstance(v,str)
+            or not v.strip() or text is not None and v not in text for k,v in basis.items()):
+        errors['budget_basis']='预算限制依据须为本轮原句'
     ts=raw.get('time_constraints',[])
     if not isinstance(ts,list):
         errors['time_constraints']='需要时间条件数组'

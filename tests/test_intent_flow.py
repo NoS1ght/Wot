@@ -42,6 +42,78 @@ class IntentFlowTests(unittest.TestCase):
             result = self.engine.turn('新会话',text,hybrid=False,progress=self.stages.append)
         return result,calls.call_count
 
+    def test_conditional_write_precedes_dependent_read(self):
+        from v3.src.backend.query_plan import parse_plan
+        seed='设备甲的状态为就绪'
+        self.store.commit('种子',seed,[dict(action='ADD',kind='semantic',text=seed,quote=seed,
+            facts=[dict(subject='设备甲',relation='status',object='就绪',quote=seed)])])
+        for condition,expected in [('断开',False),('就绪',True)]:
+            basis='设备甲'+condition
+            text='若'+basis+'，记下巡检员是乙，然后查巡检员。'
+            items=[dict(id='check',kind='query',quote=basis,goal='查设备状态'),
+                   dict(id='write',kind='memory',purpose='assert',quote='巡检员是乙',goal='保存巡检员',depends_on=['check']),
+                   dict(id='read',kind='query',quote='查巡检员',goal='查巡检员',depends_on=['write'])]
+            op=dict(intent_id='write',action='ADD',kind='semantic',quote='巡检员是乙',text='巡检员是乙',
+                facts=[dict(subject='巡检',relation='owner',object='乙',quote='巡检员是乙')],
+                when={'check':dict(subject='设备甲',relation='status',object=condition,basis=basis)})
+            queries=[dict(intent_id=k,query=e,plan=parse_plan(dict(operation='lookup',entities=[e],
+                    requested_fields=[f],budget={'followups':0}))) for k,e,f in
+                    [('check','设备甲','status'),('read','巡检','owner')]]
+            with patch.object(self.client,'decompose',return_value=(items,{})), patch.object(self.client,'plan',
+                    return_value=([op],dict(queries=queries,intent_check={}))),patch.object(self.client,'reply',return_value=('完成',{})):
+                result=self.engine.turn(condition,text,hybrid=False)
+            self.assertEqual(any(r['action']=='ADD' for r in result['receipts']),expected)
+            status=next(r for r in result['receipts'] if r.get('intent_id')=='read')
+            self.assertEqual(status['answer_status'],'found' if expected else 'unknown')
+            self.assertEqual(2 in result['ids'],expected)
+
+    def test_same_turn_reference_and_legacy_write_dependency(self):
+        first='3月2日丁工把温度探头交给我。'
+        second='约定3月9日我去北站交接它。'
+        text=first+second
+        item=dict(id='a',kind='memory',purpose='assert',quote=first,goal='收到探头')
+        successor=dict(id='b',kind='memory',purpose='assert',quote=text,goal='约定交接探头')
+        def event(key,day,summary,quote,relation,state):
+            return dict(action='ADD',intent_id=key,kind='episode',state=state,text=summary,quote=quote,
+                event_start=day,event_end=day,search_terms=['温度探头'],facts=[dict(subject='用户',
+                    relation=relation,object='温度探头',quote=quote,basis_id=key,verified=True)])
+        origin=event('a','2026-03-02','2026-03-02 丁工把温度探头交给用户。',first,'接收','fact')
+        plan=event('b','2026-03-09','2026-03-09 用户在北站交接温度探头。',text,'交接','plan')
+        resolved='2026-03-09 用户去北站交接丁工于2026-03-02交给用户的温度探头。'
+        for current,operation in [(dict(successor,depends_on=['a']),plan),
+                                  (dict(successor,depends_on=[],context_refs=['a']),dict(plan,text=resolved))]:
+            result,_=self.send(text,[item,current],[operation,origin],[])
+            receipts={r.get('intent_id'):r for r in result['receipts']}
+            self.assertIn(receipts['b']['action'],('ADD','DEDUP'))
+            self.assertFalse(any(r['action']=='TASK_ASK' for r in receipts.values()))
+            row=next(r for r in self.store.memories() if r['id']==receipts['b']['id'])
+            self.assertEqual((row['state'],row['event_start'],row['event_end']),('plan','2026-03-09','2026-03-09'))
+            for value in ('北站','温度探头','丁工','2026-03-02'):
+                self.assertIn(value,row['text'])
+            if current.get('context_refs'):self.assertEqual(row['text'],resolved)
+
+    def test_reference_cannot_be_used_as_a_query_guard(self):
+        from v3.src.backend.models import operation_problem
+        text='如果通过核对才登记'
+        query=dict(id='q',kind='query',quote=text,goal='核对')
+        item=dict(id='m',kind='memory',purpose='assert',quote=text,goal='登记',context_refs=['q'])
+        with self.assertRaises(ValueError):Client._items(dict(items=[query,item]),text)
+        issue=operation_problem(dict(action='ADD',intent_id='m',when={'q':{}}),
+                                {'m':dict(item,context_refs=[]),'q':query},set(),set())
+        self.assertEqual(issue[0],'when')
+        guarded=dict(item,context_refs=[],depends_on=['q'])
+        issue=operation_problem(dict(action='ADD',intent_id='m'),{'m':guarded,'q':query},set(),set())
+        self.assertEqual(issue[0],'when')
+
+    def test_manager_budget_needs_a_user_limit(self):
+        self.seed()
+        for text,basis,limit in [('查作业截止',{},None),('查作业截止，证据最多100 tokens',{'tokens':'最多100 tokens'},100)]:
+            plan=dict(self.request['plan'],budget={'tokens':limit or 1,'followups':0},budget_basis=basis)
+            self.send(text,[self.query],[],[dict(self.request,plan=plan)])
+            trace=json.loads(self.store.db.execute('SELECT trace FROM logs.turn_context ORDER BY turn_id DESC LIMIT 1').fetchone()[0])
+            self.assertEqual(trace['query_plans'][0]['plan']['budget'].get('tokens'),limit)
+            if limit is None:self.assertEqual(trace['evidence_ids'],[1])
+
     def test_parallel_and_dependent_reminder(self):
         self.seed()
         for dependent, expected in [(False,'2099-01-10T09:00'),(True,'2099-01-12T11:30')]:
@@ -99,7 +171,9 @@ class IntentFlowTests(unittest.TestCase):
             budget=dict(tokens=800,page_size=20,followups=0)))
         result,_=self.send(text,[item],[],[query])
         self.assertEqual(result['ids'],[1])
-        self.assertIn(quote,result['messages'][1]['content'])
+        packet=json.loads(result['messages'][1]['content'].splitlines()[1])
+        self.assertIn(dict(subject='用户',relation='preference',object='辣'),packet['facts'])
+        self.assertNotIn('sources',packet)
         trace=json.loads(self.store.db.execute('SELECT trace FROM logs.turn_context ORDER BY turn_id DESC LIMIT 1').fetchone()[0])
         self.assertEqual(trace['query_plans'][0]['query'],item['search_goal'])
         self.assertEqual(trace['query_plans'][0]['plan']['view'],'current')
@@ -174,3 +248,35 @@ class IntentFlowTests(unittest.TestCase):
         r,_=self.send(text,[item,self.query],[op],[self.request],repairs=[json.dumps(dict(op,matches=[1]))])
         self.assertIn(1,r['ids'])
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM plan_status').fetchone()[0],1)
+
+    def test_turn_nine_resolves_entity_then_packs_facts_before_opening_sources(self):
+        from unittest.mock import patch
+        from v3.src.backend import representations
+        for name in ('cheese','Ann','Anna'):
+            text=f'名称是{name}'
+            self.store.commit('seed',text,[dict(action='ADD',kind='semantic',text=text,quote=text,
+                search_terms=[name],facts=[dict(subject=name,relation='name',object=name,quote=text)])])
+        text='C的生日是下周日。附带段落不应进入普通查询。'
+        quote='C的生日是下周日'
+        self.store.commit('seed',text,[dict(action='ADD',kind='semantic',text='C 的生日已确认',quote=quote,
+            facts=[dict(subject='C',relation='birthday',object='2026-11-29',quote=quote)])])
+        def ask(user,entity,field):
+            item=dict(id='q',kind='query',quote=user,goal=user)
+            plan=dict(intent_id='q',query=user,plan=dict(operation='lookup',entities=[entity],
+                requested_fields=[field],evidence_detail='raw',budget=dict(tokens=1000,followups=0)))
+            return self.send(user,[item],[],[plan])[0]
+        with patch.object(representations,'source',side_effect=AssertionError('unexpected full message')),patch.object(
+                representations,'excerpts',side_effect=AssertionError('unexpected original quote')):
+            r=ask('C的信息再查一次','C','birthday')
+            self.assertEqual(r['ids'],[4])
+            packet=json.loads(r['messages'][1]['content'].splitlines()[1])
+            self.assertEqual(packet,dict(label='M4',facts=[dict(subject='C',relation='birthday',object='2026-11-29')]))
+            self.assertEqual(r['metrics']['source_reads'],[])
+            self.assertEqual(ask('查 Ann 的名字','Ann','name')['ids'],[2])
+        with patch.object(representations,'source',side_effect=AssertionError('quote needs no full message')):
+            r=ask('C 的生日，我当时原话怎么说？','C','birthday')
+            self.assertIn(quote,r['messages'][1]['content'])
+            self.assertNotIn('附带段落',r['messages'][1]['content'])
+            self.assertEqual(r['metrics']['source_reads'][0]['ids'],[4])
+        r=ask('给我看 C 生日那条完整原文','C','birthday')
+        self.assertIn('附带段落',r['messages'][1]['content'])

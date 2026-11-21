@@ -53,7 +53,7 @@ class Index:
         if revision != self.revision:
             self.rows = self.store.memories()
             for row in self.rows:
-                rep=representation(self.store.db,row['id'])
+                rep=representation(self.store.db,row['id'],quotes=False)
                 parts=[row['text'],*rep['search_terms']]
                 parts.extend(' '.join(str(f[k]) for k in ('subject','relation','object','condition','scope') if f.get(k)) for f in rep['facts'])
                 row['index_text']=' '.join(parts)
@@ -78,7 +78,7 @@ class Index:
                     persisted[row['id']] = {'vector':blob}
         self.matrix = np.stack([np.frombuffer(persisted[r['id']]['vector'],dtype=np.float32) for r in self.rows])
 
-    def search(self, query, top_k=None, hybrid=True, kind=None, start=None, end=None, previous=(), require_dated=False, allowed_ids=None):
+    def search(self, query, top_k=None, hybrid=True, kind=None, start=None, end=None, previous=(), require_dated=False, allowed_ids=None, preselected_ids=()):
         began = time.perf_counter()
         before = self.counts.copy()
         with self.store.lock:
@@ -100,7 +100,7 @@ class Index:
                 eligible.append(i)
             if not eligible:
                 return [], {'selection':'adaptive' if top_k is None else 'fixed_limit',
-                            'candidates':0,'retained':0,'cut_reason':'no_candidates',
+                            'candidates':0,'retained':0,'k_fetch':0,'exhausted':True,'stop_reason':'exhausted','cut_reason':'no_candidates',
                             'retrieval_ms':(time.perf_counter()-began)*1000, **{k:self.counts[k]-before[k] for k in before}}
             query_tokens = tokenize(query)
             lexical_scores = self.bm25.get_scores(query_tokens)
@@ -129,15 +129,15 @@ class Index:
                         strengths[i] = max(vector_strength,0.7*lexical_strength+0.3*vector_strength)
                     else:
                         strengths[i] = lexical_strength
-                last_ids=set(previous)
-                # Stable tie-break: prefer prior evidence, then most recently written.
-                by_strength = sorted(eligible,key=lambda i:(strengths[i],
-                    self.rows[i]['id'] in last_ids,self.rows[i]['created_at'],self.rows[i]['id']),reverse=True)
+                score_order=sorted(eligible,key=lambda i:(-strengths[i],self.rows[i]['id']))
+                # Direct overview facts are assembled separately. Find the gap
+                # only among the remaining entity-linked candidates.
+                by_strength=[i for i in score_order if self.rows[i]['id'] not in preselected_ids]
                 natural,reason = cutoff([strengths[i] for i in by_strength],
                     float(os.getenv('MEMORY_GAP_FRACTION','0.25')),float(os.getenv('MEMORY_GAP_MULTIPLE','2')))
                 raw_fusion={i:(max(0,lexical_scores[i]-baseline)/(1+max(0,lexical_scores[i]-baseline))+
                               (max(0,float(similarities[i])) if hybrid else 0))/(2 if hybrid else 1) for i in eligible}
-                raw_peak=max(raw_fusion.values())
+                raw_peak=max((raw_fusion[i] for i in by_strength),default=0)
                 read_limit=int(os.getenv('MEMORY_DEFAULT_READ','8'))
                 low,high=os.getenv('MEMORY_SCORE_LOW'),os.getenv('MEMORY_SCORE_HIGH')
                 if low is not None and high is not None and float(low)<float(high):
@@ -145,7 +145,7 @@ class Index:
                         read_limit=3
                     elif raw_peak>=float(high):
                         read_limit=int(os.getenv('MEMORY_HIGH_READ','24'))
-                score_order=by_strength
+                supplemental_order=by_strength
                 if natural>read_limit:
                     # Spend surplus semantic capacity on distinct evidence.
                     seen=set()
@@ -162,20 +162,25 @@ class Index:
                 ranked = by_strength[:count]
                 weak = set(by_strength[natural:count])
                 metrics['boundary'] = {
-                    'last': float(strengths[ranked[-1]]),
+                    'last': float(strengths[ranked[-1]]) if ranked else None,
                     'next': float(strengths[by_strength[count]]) if count < len(by_strength) else None,
                     'fallback_scores': [float(strengths[i]) for i in ranked if i in weak],
-                    'diversified': by_strength != score_order,
+                    'diversified': by_strength != supplemental_order,
                 }
-                metrics.update(selection='adaptive',cut_reason=reason,candidates=len(eligible),
-                               natural_cut=natural,retained=count,fallback_ids=[self.rows[i]['id'] for i in ranked if i in weak],
+                if not ranked:
+                    metrics.pop('boundary')
+                    reason='no_candidates'
+                metrics.update(selection='adaptive',cut_reason=reason,candidates=len(by_strength),
+                               natural_cut=natural,retained=count,k_fetch=count,eligible=len(by_strength),
+                               exhausted=count==len(by_strength),stop_reason='exhausted' if count==len(by_strength) else ('read_limit' if natural>read_limit else reason),fallback_ids=[self.rows[i]['id'] for i in ranked if i in weak],
                                distribution=[{'id':self.rows[i]['id'],'strength':round(float(strengths[i]),6),
                                               'bm25':float(lexical_scores[i]),'cosine':float(similarities[i]) if hybrid else None,
                                               'raw_fusion':float(raw_fusion[i]),'rrf':round(scores.get(i,0),6)} for i in score_order])
             else:
                 ordered_scores=sorted(scores,key=lambda i:(-scores[i],self.rows[i]['id']))
                 ranked=ordered_scores[:top_k]
-                metrics['retained']=len(ranked)
+                metrics.update(retained=len(ranked),k_fetch=len(ranked),exhausted=len(ranked)==len(scores),
+                               stop_reason='exhausted' if len(ranked)==len(scores) else 'fixed_limit')
                 metrics['last_rrf']=scores[ranked[-1]] if ranked else None
                 metrics['next_rrf']=scores[ordered_scores[len(ranked)]] if len(ranked)<len(ordered_scores) else None
             result = [{**self.rows[i],'score':round(scores.get(i,0),6)} for i in ranked]
@@ -183,10 +188,5 @@ class Index:
 
 
 def ordered(rows, previous, strategy='stable'):
-    if strategy == 'relevance':
-        return rows
-    if strategy == 'id':
-        return sorted(rows,key=lambda r:r['id'])
-    selected = {r['id']:r for r in rows}
-    kept = [selected.pop(i) for i in previous if i in selected]
-    return kept + list(selected.values())
+    # Retrieval already establishes business order. A cache hint cannot reorder evidence.
+    return list(rows)

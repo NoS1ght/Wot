@@ -1,15 +1,32 @@
 """串行双模型流程；没有后台写入竞态，也不缓存生成的答案。"""
 from datetime import date, datetime, timezone
 from . import graph_review, representations as reps
-from .evidence import run as run_plan, run_queries, recall_summary
+from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer
 import json
 import re
 import time
 
+from .query_plan import parse_plan, execute
 from .calendar_query import calendar_window, calendar_question, requested_kind
 from .secretary import profile, tasks, apply_after_lookup
 from .models import ANSWER, clock, forgetting, model_calls, turn_clock
-from .retrieval import Index, ordered
+from .retrieval import Index
+
+
+def standalone_episode(op, references):
+    """Carry forward dated source context already quoted in a new episode."""
+    if op.get('action')!='ADD' or op.get('kind')!='episode':
+        return op
+    summary=op['text']
+    for prior in references:
+        if (prior.get('kind')!='episode' or prior.get('state','fact')!='fact'
+                or not prior.get('event_start') or prior['event_start'] in summary
+                or prior['quote'] not in op['quote'] or prior['event_start'] not in prior['text']):
+            continue
+        expanded=summary.rstrip('。')+'。'+prior['text']
+        if len(expanded)<=1200:
+            summary=expanded
+    return dict(op,text=summary)
 
 
 class Engine:
@@ -99,7 +116,23 @@ class Engine:
             resolved=self._confirm_pending(session,text,trace)
             if resolved is not None:
                 return resolved
-            history = self.store.history(session)
+            # An explicit standalone confirmation can precede a fresh question.
+            # Keep the original transactional binding and check the remainder is
+            # independent before accepting any change.
+            if self.store.pending_changes(session):
+                pair=re.fullmatch(r'((?:确认|确定|对|是的|对的|没错|就是这个|不是这个|算了|(?:确认)?[Mm]\d+))[，,。！!；;\n]+\s*(.+)',text,re.S)
+                if pair and not re.match(r'但|不过|除非|如果|前提|先别|先不',pair[2]):
+                    tail_items,_=self.client.decompose(pair[2],self.store.planning_history(session),self.store.language_habits())
+                    if tail_items and all(i['kind']=='query' and not i.get('depends_on') for i in tail_items):
+                        confirmation=self._confirm_pending(session,pair[1],dict(trace))
+                        if confirmation is not None:
+                            # Both are durable turns. The response to this request includes both receipts.
+                            remaining=self._turn(session,pair[2],(),hybrid,top_k,strategy,start,end,trace,progress)
+                            remaining['answer']=confirmation['answer']+'\n\n'+remaining['answer']
+                            remaining['receipts']=confirmation['receipts']+remaining['receipts']
+                            remaining['mutated'] |= confirmation['mutated']
+                            return remaining
+            history = self.store.planning_history(session)
             all_rows = self.store.memories()
             progress('意图助手 · 拆解请求')
             items, split_metric = self.client.decompose(text,history,self.store.language_habits())
@@ -316,25 +349,96 @@ class Engine:
                     upper = min(upper or str(end),str(end))
                 ranges.append((lower,upper))
             deferred = []
+            assertions={}
+            for op in operations:
+                key=op.get('intent_id')
+                if op['action']=='ADD' and item_map.get(key,{}).get('purpose')=='assert' and 'when' not in op:
+                    assertions.setdefault(key,[]).append(op)
             if queries is not None:
                 immediate = []
                 for op in operations:
-                    if item_map[op['intent_id']].get('depends_on'):
+                    item=item_map[op['intent_id']]
+                    if item.get('depends_on') or 'when' in op:
                         deferred.append(op)
                     else:
-                        immediate.append(op)
+                        refs=[p for k in item.get('context_refs',[]) for p in assertions.get(k,[])]
+                        immediate.append(standalone_episode(op,refs))
                 operations = immediate
-            if deferred and queries == []:
-                # An unresolved dependency should produce a clarification, never a speculative write.
-                operations.extend(dict(action='TASK_ASK',question='需要先确认依赖条件，才能执行这项操作。') for _ in deferred)
-                deferred = []
             progress('记忆与事务模块 · 提交本轮操作')
             receipts, mutated = self.store.commit(session,text,operations,independent_tasks=bool(queries or len(items)>1))
             if mutated:
                 # Keep counts, never carry old text, memory IDs or raw excerpts across the privacy boundary.
                 trail=[dict(stage=s['stage'].split(' · ')[0],count=s['count'],ids=[],summary='维护前的来源快照已清理') for s in trail]
             fulfilled = {op.get('intent_id') for op in operations if not op['action'].startswith('TASK_')}
+            saved_assertions={r['intent_id'] for r in receipts if r.get('intent_id') and r['action'] in ('ADD','DEDUP')}
+            fulfilled.update(r['intent_id'] for r in receipts if r.get('intent_id') and
+                             r['action'] in ('TASK_CREATE','TASK_MOVE','TASK_CANCEL','TASK_LIST'))
             user_message=self.store.db.execute("SELECT id FROM messages WHERE session=? AND role='user' ORDER BY id DESC LIMIT 1",(session,)).fetchone()[0]
+            # Verify conditional memory writes before executing reads that depend
+            # on them. The expected revision is checked inside the write transaction.
+            intent_order={item['id']:n for n,item in enumerate(items)}
+            deferred.sort(key=lambda op:intent_order[op['intent_id']])
+            for op in deferred[:]:
+                if op['action'].startswith('TASK_'):continue
+                deferred.remove(op)
+                item=item_map[op['intent_id']]
+                deps=item.get('depends_on',[])
+                reads=[k for k in deps if item_map[k]['kind']=='query']
+                writes=[k for k in deps if k not in reads]
+                # Older plans used depends_on even for a reference to an earlier
+                # assertion. Honour that ordering using the committed result.
+                valid=bool(deps) and all(k in saved_assertions and item_map[k].get('purpose')=='assert' for k in writes)
+                if writes and (item.get('purpose')!='assert' or op['action']!='ADD'):
+                    valid=False
+                guards=op.get('when')
+                if reads or 'when' in op:
+                    valid=valid and bool(reads) and isinstance(guards,dict) and set(guards)==set(reads)
+                stamp=self.store.revision()
+                for key in reads:
+                    guard=guards.get(key) if valid else None
+                    q=next((q for q in queries or [] if q['intent_id']==key and not q.get('invalid')),None)
+                    if not q or not isinstance(guard,dict) or not all(isinstance(guard.get(k),str) and guard[k]
+                            for k in ('subject','relation','object','basis')) or guard['basis'] not in text or not all(
+                            guard[k].casefold() in guard['basis'].casefold() for k in ('subject','object')):
+                        valid=False
+                        break
+                    _,stats,checks=run_queries(self.store,self.index,self.client,[q],hybrid,(),clock(),
+                        manual_start,manual_end,user_message,progress,item_map,fulfilled)
+                    check=checks[key]
+                    matches=set()
+                    for step in stats['steps']:
+                        ids=step['outcome']['hits']
+                        record('写入前置核验 · '+q['query'],[dict(id=i) for i in ids])
+                        for i in ids:
+                            for f in reps.representation(self.store.db,i,quotes=False)['facts']:
+                                if all(f[k].casefold()==guard[k].casefold() for k in ('subject','relation')) and not any(
+                                    f.get(k) for k in ('negated','scope','condition','time')) and f.get('certainty') in (None,'confirmed'):
+                                    matches.add(f['object'].casefold())
+                    if check['answer_status']!='found' or check['coverage']!='complete' or matches!={guard['object'].casefold()}:
+                        valid=False
+                        break
+                if valid:
+                    try:
+                        refs=item.get('context_refs',[])
+                        if 'context_refs' not in item:
+                            refs=writes
+                        sources=[p for k in refs for p in assertions.get(k,[])]
+                        prepared=standalone_episode(op,sources)
+                        # A dependent ADD must not silently replace a slot which
+                        # was filled by the prerequisite earlier in this turn.
+                        if op['action']=='ADD' and self.store.validate([prepared],text)[0]['action']!='ADD':
+                            raise ValueError('该属性已有不同记录')
+                        extra,changed=self.store.commit(session,text,[prepared],source_message=user_message,expected_revision=stamp)
+                    except ValueError:
+                        valid=False
+                    else:
+                        receipts.extend(extra)
+                        fulfilled.add(op['intent_id'])
+                        saved_assertions.update(r['intent_id'] for r in extra if r.get('intent_id') and r['action'] in ('ADD','DEDUP'))
+                        mutated |= changed
+                if not valid:
+                    receipts.append(dict(action='TASK_ASK',intent_id=item['id'],
+                        message='尚未执行「'+item['goal']+'」：所需的前提未能核实。'))
             questions = list(dict.fromkeys(maintenance_notes+[m['clarification'] for m in managers if m.get('clarification')]))
             receipts.extend(dict(action='TASK_ASK',message=q) for q in questions)
             answer_epoch = self.store.epoch()
@@ -356,21 +460,39 @@ class Engine:
                     selected,search_metrics,report=run_plan(self.store,self.index,self.client,plan,lookup,hybrid,previous,clock(),manual_start,manual_end)
                     receipts.append(report)
                 elif ranges:
-                    plans = {}
-                    for lower,upper in ranges:
-                        if not lower or not upper or lower<=upper:
-                            plans.update((r['id'],r) for r in self.store.plans(lower,upper))
-                    selected = sorted(plans.values(),key=lambda r:(r['event_start'] or '9999',r['id']))
-                    date_candidates=[r['id'] for r in selected]
                     focus=requested_kind(text)
+                    filters={'state':'plan'}
                     if focus and not ('考试' in text and '截止' in text):
-                        kinds={'deadline','submission'} if focus=='deadline' else {'exam'}
-                        selected=[r for r in selected if self.store.time_details(r)['time_kind'] in kinds]
-                    search_metrics = {'date_candidates':date_candidates,'focus':focus,'selection':'plan_dates','ranges':ranges,'matched_plans':len(selected)}
-                    receipts.append({'action':'PLAN_LIST','ranges':ranges,'count':len(selected)})
+                        filters['time_kind']=focus
+                    plan=parse_plan(dict(operation='list',filters=filters,completeness='complete'))
+                    plan['_current_message']=user_message
+                    rows={}
+                    reports_by_range=[]
+                    date_candidates=set()
+                    steps=[]
+                    for lower,upper in ranges:
+                        date_candidates.update(r['id'] for r in self.store.plans(lower,upper))
+                        cursor=0
+                        while cursor is not None:
+                            page,outcome=execute(self.store,self.index,plan,lookup,hybrid,(),clock(),lower,upper,cursor)
+                            rows.update((r['id'],r) for r in page)
+                            steps.append(dict(phase='日程查询',query=lookup,cursor=cursor,outcome=outcome))
+                            cursor=outcome['next_cursor']
+                        reports_by_range.append(outcome)
+                    selected=sorted(rows.values(),key=lambda r:(r['event_start'] or '9999',r['id']))
+                    reasons=list(dict.fromkeys(x for o in reports_by_range for x in o['coverage_reasons']))
+                    report=dict(action='QUERY_RESULT',operation='list',coverage='partial' if reasons else 'complete',
+                        answer_status='found' if selected else 'unknown',missing_facts=[],coverage_reasons=reasons)
+                    search_metrics=dict(date_candidates=sorted(date_candidates),focus=focus,selection='plan_dates',
+                                        ranges=ranges,matched_plans=len(selected),steps=steps)
+                    receipts.extend([dict(action='PLAN_LIST',ranges=ranges,count=len(selected)),report])
                 else:
                     progress('检索模块 · 检索相关记忆')
-                    selected, search_metrics = self.index.search(lookup,top_k,hybrid,start=start,end=end,previous=previous,require_dated=require_dated)
+                    plan=parse_plan(dict(operation='lookup',budget={'followups':0}))
+                    plan.update(_current_message=user_message,_legacy_limit=top_k,_require_dated=require_dated)
+                    selected,search_metrics,report=run_plan(self.store,self.index,self.client,plan,lookup,hybrid,
+                        previous,clock(),start,end)
+                    trace['compatibility_query']=report
                 for op in deferred:
                     progress('事务模块 · 核验前提并处理依赖操作')
                     receipts.append(apply_after_lookup(self.store,session,op,item_map[op['intent_id']]['depends_on'],
@@ -379,6 +501,9 @@ class Engine:
                 for step in steps:
                     outcome=step['outcome']
                     score=outcome.get('scoring',{})
+                    if outcome.get('entity_rows'):
+                        trail.append(dict(stage='定位实体 · '+'、'.join(outcome['entities']),count=len(outcome['entity_rows']),
+                            ids=outcome['entity_rows'],summary='按实体名称、三元式端点或别名定位'))
                     record(step.get('phase','查询')+' · '+step['query'],[{'id':i} for i in outcome['hits']],score)
                 if queries:
                     for key,r in reports.items():
@@ -388,92 +513,75 @@ class Engine:
                     record('回答检索 · '+lookup,selected,search_metrics)
                 progress('上下文模块 · 整理证据与操作回执')
                 evidence = []
-                # 限制上下文字符量，保持每个被选中块完整，避免截断引用。
-                budget = min(4000,max(1,int(plan['budget'].get('tokens',4000)))) if plan else 14000
-                groups = {}
-                if queries:
-                    budget=min(4000,sum(max(1,q['plan']['budget'].get('tokens',4000)) for q in queries if not q.get('invalid')))
-                    for step in steps:
-                        group=groups.setdefault(step['intent_id'],[])
-                        for mid in step['outcome']['hits']:
-                            if mid not in group:
-                                group.append(mid)
-                    first=list(dict.fromkeys(g[0] for g in groups.values() if g))
-                    order={mid:i for i,mid in enumerate(first)}
-                    selected=sorted(selected,key=lambda r:order.get(r['id'],len(first)))
+                packets={}
+                groups={}
+                plans={}
+                if queries and not receipt_only:
+                    plans={q['intent_id']:q['plan'] for q in queries if not q.get('invalid')}
+                elif plan and not receipt_only:
+                    plans={'root':plan}
+                    reports={'root':report}
                 else:
-                    first=[]
-                budget_used=0
-                overflow = []
-                for position,row in enumerate(selected):
-                    allowance=budget//max(1,len(first)-position)
-                    quotes = reps.source(self.store.db,row['id'])[-2:]
-                    if not quotes:continue
-                    item = {k:row[k] for k in ('id','kind','text','state','event_start','event_end')}
+                    reports={}
+                for step in steps:
+                    key=step.get('intent_id','root')
+                    if key in plans:
+                        group=groups.setdefault(key,[])
+                        group.extend(i for i in step['outcome']['hits'] if i not in group)
+                budget=min(4000,sum(p['budget'].get('tokens',4000) for p in plans.values())) if plans else 4000
+                for row in selected:
+                    mid=row['id']
+                    version=reps.version_info(self.store.db,mid)
+                    historical=not row['active'] or bool(row.get('as_of'))
+                    label=(f"S{-mid}" if mid<0 else f"M{version['memory_id']}"+(f"@v{version['version']}" if historical else ''))
+                    rep=reps.representation(self.store.db,mid,quotes=False,at=row.get('as_of'))
+                    facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')} for f in rep['facts']]
+                    # Identity and version are encoded in the citation label; keep source spans local.
+                    packet={'label':label}
+                    if row.get('as_of'):packet['as_of']=row['as_of']
+                    if facts:
+                        packet['facts']=facts
+                    views=row.get('query_views',{})
+                    if len(set(views.values()))>1:
+                        packet.pop('facts',None)
+                        packet.pop('as_of',None)
+                        packet['views']=[]
+                        for at in dict.fromkeys(views.values()):
+                            snapshot=reps.representation(self.store.db,mid,quotes=False,at=at)
+                            packet['views'].append(dict(as_of=at or 'current',
+                                query_ids=[k for k,v in views.items() if v==at],
+                                facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')}
+                                       for f in snapshot['facts']]))
+                    if not facts or row['kind']=='episode':
+                        packet['summary']=row['text'] if mid>0 else '原始对话片段'
+                    if row['state']=='plan':
+                        packet['state']='plan'
                     if row['kind']=='episode':
-                        item.update(self.store.time_details(row))
-                    if row['id'] in search_metrics.get('fallback_ids',[]):
-                        item['weak_candidate']=True
-                    item.update(reps.version_info(self.store.db,row['id']))
-                    historical=not row['active']
-                    item['historical']=historical
-                    item['label']=f"M{item['memory_id']}"+(f"@v{item['version']}" if historical else '')
-                    if row['id']<0:
-                        item.update(memory_id=None,label=f"S{-row['id']}")
-                    rep=reps.representation(self.store.db,row['id'])
-                    item['facts']=rep['facts']
-                    item['updated_at']=row.get('created_at',quotes[-1]['created_at'])
-                    item['extraction_status']=rep['status']
-                    item['sources'] = [{'message_id':q['message_id'],'time':q['created_at'],'quote':q['quote']} for q in quotes]
-                    if plan and (plan['evidence_detail']=='raw' or row['id'] in search_metrics.get('raw_ids',[])):
-                        for source,q in zip(item['sources'],quotes):
-                            source['raw_text']=q['text']
-                    block = json.dumps(item,ensure_ascii=False,sort_keys=True)
-                    # UTF-8 bytes upper-bound byte-level tokenizer length.
-                    cost=len((block+'\n').encode('utf-8')) if plan else len(block)
-                    if plan and cost>allowance and any('raw_text' in q for q in item['sources']):
-                        for q in item['sources']:
-                            q.pop('raw_text',None)
-                        item['detail']='quoted_spans_only'
-                        for affected in ([reports[k] for k,g in groups.items() if row['id'] in g] if queries else [report]):
-                            affected.update(coverage='partial',stop_reason='raw_text_budget')
-                            if '长原文仅发送引用片段' not in affected['coverage_reasons']:
-                                affected['coverage_reasons'].append('长原文仅发送引用片段')
-                        block=json.dumps(item,ensure_ascii=False,sort_keys=True)
-                        cost=len((block+'\n').encode('utf-8'))
-                    if queries and cost>allowance and row['id'] in first:
-                        # Keep provenance and a complete quote; do not truncate conditions or invent details.
-                        compact={k:v for k,v in item.items() if k not in ('updated_at','extraction_status','facts')}
-                        compact['sources']=[item['sources'][-1]]
-                        if any(f.get('negated') or f.get('condition') or f.get('scope') or f.get('relation')=='status' for f in item['facts']):
-                            compact['facts']=item['facts']
-                        compact['detail']='quoted_spans_only'
-                        block=json.dumps(compact,ensure_ascii=False,separators=(',',':'))
-                        cost=len((block+'\n').encode('utf-8'))
-                        item=compact
-                    if cost<=allowance:
-                        evidence.append((item,block))
-                        budget -= cost
-                        budget_used+=cost
-                    elif ranges and not plan:
-                        overflow.append(f"{row['text']} [M{row['id']}]")
-                if not ranges:
-                    by_id = {item['id']:(item,block) for item,block in evidence}
-                    arranged = ordered([item for item,_ in evidence],previous,strategy)
-                    evidence = [by_id[item['id']] for item in arranged]
-                search_metrics['budget_omitted'] = len(selected)-len(evidence)
-                if plan and not receipt_only:
-                    search_metrics['evidence_budget_used']=budget_used
-                    if search_metrics['budget_omitted']:
-                        sent={item['id'] for item,_ in evidence}
-                        for item_report in ([reports[k] for k,g in groups.items() if set(g)-sent] if queries else [report]):
-                            item_report.update(coverage='partial',stop_reason='evidence_budget')
-                            item_report['coverage_reasons'].append('部分证据超出预算')
+                        packet.update({k:v for k,v in self.store.time_details(row).items() if v!='unknown'})
+                        packet.update({k:row[k] for k in ('event_start','event_end') if row[k]})
+                    if mid in search_metrics.get('fallback_ids',[]):
+                        packet['weak_candidate']=True
+                    if mid in search_metrics.get('raw_ids',[]):
+                        full=mid in search_metrics.get('full_ids',[])
+                        spans=reps.source(self.store.db,mid) if full else reps.excerpts(self.store.db,mid)
+                        # Shared source material must be valid for every view it is shown in.
+                        source_at=min((at for at in views.values() if at),default=row.get('as_of'))
+                        if source_at:
+                            spans=[q for q in spans if self.store.db.execute(
+                                'SELECT julianday(created_at)<=julianday(?) FROM messages WHERE id=?',
+                                (source_at,q['message_id'])).fetchone()[0]]
+                        packet['sources']=[dict(message_id=q['message_id'],quote=q['quote']) |
+                            ({'raw_text':q['text']} if full and q['text']!=q['quote'] else {}) for q in spans[-2:]]
+                        why=search_metrics.get('source_reasons',{}).get(mid,'核验原文')
+                        trail.append(dict(stage='读取来源 · '+why,count=1,ids=[mid],summary='完整消息' if full else '引用片段'))
+                    item=dict(packet,id=mid,kind=row['kind'],text=row['text'],state=row['state'],
+                              historical=historical,**version)
+                    packets[mid]=(item,packet)
+                search_metrics['source_reads']=[dict(ids=s['ids'],reason=s['stage'],detail=s.get('summary',''))
+                    for s in trail if s['stage'].startswith(('原文核验','读取来源'))]
                 trace.update(retrieval=search_metrics,evidence_ids=[item['id'] for item,_ in evidence])
-                if overflow:
-                    receipts[-1]['additional_plans_listed_separately'] = len(overflow)
                 # history 是本轮写入前的快照。
-                fresh_history = [] if mutated else history
+                fresh_history = [] if mutated or queries else history
                 personality, learned = profile(self.store.db)
                 guidance = json.dumps({'长期风格':personality,'学习到的交流偏好':learned},ensure_ascii=False)
                 messages = [{'role':'system','content':ANSWER+'\n以下配置仅用于措辞。事实、操作和引用以证据和程序回执为准。\n'+guidance},
@@ -489,6 +597,8 @@ class Engine:
                     if not answer_text and confirmation_queries:
                         receipt_only=True
                 answer_receipts=[r for r in receipts if r['action']=='QUERY_RESULT' and r.get('answer_status')!='unsupported'] if split_reply else receipts
+                if 'compatibility_query' in trace:
+                    answer_receipts=[*answer_receipts,trace['compatibility_query']]
                 messages.append({'role':'user','content':answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)
                                  +'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)})
                 if split_reply:
@@ -504,6 +614,51 @@ class Engine:
                     messages[0]['content'] += '\n只回答末条消息的独立问题，不再讨论待确认事项；程序将附上唯一的确认问题。本轮不要再追问其他问题。'
                 if topic:
                     messages[0]['content'] += '\n本轮结束时程序会附上一个与建议有关的关系问题，直接给建议，不再追问。'
+                settings=getattr(self.client,'settings',{})
+                if not isinstance(settings,dict):settings={}
+                tokenizer=request_tokenizer(settings.get('ANSWER_MODEL',''),settings.get('ANSWER_TOKENIZER_PATH'))
+                def count(value):
+                    return len(tokenizer.encode(value,add_special_tokens=False).ids) if tokenizer else len(value.encode('utf-8'))
+                window=int(settings.get('ANSWER_CONTEXT_TOKENS',32768))
+                reserve=int(settings.get('ANSWER_OUTPUT_RESERVE',2048))
+                if not 0<reserve<window:raise ValueError('回答窗口须大于输出预留')
+                snapshots={k:dict(r) for k,r in reports.items()}
+                for _ in range(4):
+                    evidence,decisions=arrange(packets,groups,plans,reports,steps,max(0,budget),count)
+                    sent={item['id'] for item,_ in evidence}
+                    for key,ids in groups.items():
+                        r=reports[key]
+                        r.update(snapshots[key])
+                        omitted=set(ids)-sent
+                        requested=set(plans[key]['requested_fields'])
+                        supported={field for d in decisions if d['in_context'] for field in d['supports_fields'].get(key,[])}
+                        r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in decisions
+                            if d['in_context'] and field in d['supports_fields'].get(key,[])] for field in sorted(supported)}
+                        r['context_missing_fields']=sorted(requested-supported)
+                        r['context_coverage']=r['coverage']
+                        shortened=any(i in search_metrics.get('full_ids',[]) and
+                            any(src.get('raw_text') for src in packets[i][1].get('sources',[])) and
+                            not any(src.get('raw_text') for src in json.loads(block).get('sources',[]))
+                            for item,block in evidence for i in [item['id']] if i in ids)
+                        if omitted or shortened or r['context_missing_fields']:
+                            r['coverage']=r['context_coverage']='partial'
+                            r['coverage_reasons']=list(dict.fromkeys(snapshots[key]['coverage_reasons']+
+                                (['预算省略部分依据'] if omitted else [])+(['完整原文未能入模'] if shortened else [])+
+                                (['字段缺少已核验的入模依据'] if r['context_missing_fields'] else [])))
+                            if omitted:r['stop_reason']='evidence_budget'
+                    messages[1]['content']='记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)
+                    messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
+                    prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
+                    excess=prompt_cost+reserve-window
+                    if excess<=0:break
+                    if budget<=0 or not evidence:
+                        raise ValueError('当前问题与必需指令已超出回答窗口')
+                    budget=max(0,budget-excess)
+                else:raise ValueError('完整请求超出回答窗口')
+                search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in decisions),
+                    budget_omitted=len(packets)-len(evidence),k_context=len(evidence),request_tokens_estimated=prompt_cost,
+                    token_counter='local_tokenizer' if tokenizer else 'utf8_upper_bound')
+                trace.update(evidence_ids=[item['id'] for item,_ in evidence],evidence_selection=decisions)
                 if mutated:
                     # 维护确认由程序生成，避免模型看到 DELETE 回执仍声称“没找到”。
                     actions={r['action'] for r in receipts}
@@ -543,8 +698,8 @@ class Engine:
                             title=next((row['text'].rstrip('。') for row in all_rows if row['id']==r['id']),'这项安排')
                             status={'written':'已标记写完','submitted':'已标记提交','completed':'已标记完成','cancelled':'已取消'}[r['status']]
                             task_messages.append(f'{title}，{status}。')
-                if overflow:
-                    result += '\n\n同一查询范围内其余计划：\n'+'\n'.join(overflow)
+                if receipt_only and not result and any(r['action'] in ('ADD','DEDUP') for r in receipts):
+                    result='已记下能确认的部分。'
                 if task_messages and (receipt_only or queries):
                     result = (result+'\n\n' if result else '')+'\n\n'.join(task_messages)
                 if unsupported:

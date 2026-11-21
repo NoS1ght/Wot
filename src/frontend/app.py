@@ -142,8 +142,7 @@ def main():
     with st.sidebar.expander('模型与检索设置'):
         hybrid = st.checkbox('BM25 + bge',value=True,key='hybrid')
         st.caption('普通对话在相关度明显下降时截断；日期查询按范围查找计划。')
-        strategy_label = st.selectbox('上下文排列',['保留旧顺序','相关性顺序','固定 ID'])
-        strategy = {'保留旧顺序':'stable','相关性顺序':'relevance','固定 ID':'id'}[strategy_label]
+        strategy = 'relevance'
         start = end = None
         if st.checkbox('按事件日期筛选'):
             start = st.date_input('开始日期')

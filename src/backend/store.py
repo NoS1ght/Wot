@@ -160,6 +160,15 @@ class Store:
             (session, limit)).fetchall()
         return [dict(r) for r in reversed(rows)]
 
+    def planning_history(self,session,limit=8):
+        """Use derived context for earlier user turns; the chat screen still displays the originals."""
+        rows=self.db.execute("""SELECT m.id,m.role,m.created_at,CASE WHEN m.role='assistant' THEN substr(m.text,1,1600)
+            ELSE coalesce((SELECT group_concat(k.text,'；') FROM sources s JOIN memories k ON k.id=s.memory_id
+                 JOIN readable_revisions a ON a.id=k.id WHERE s.message_id=m.id AND k.active),
+                 (SELECT details FROM logs.intent_details WHERE message_id=m.id),'先前对话') END AS text
+            FROM messages m WHERE m.session=? AND m.usable ORDER BY m.id DESC LIMIT ?""",(session,limit)).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
     def evidence(self, memory_id):
         return [dict(r) for r in self.db.execute("""
             SELECT s.message_id,s.quote,
@@ -217,7 +226,7 @@ class Store:
     def expire(self):
         with self.lock, self.db:
             ids = [r[0] for r in self.db.execute(
-                "SELECT id FROM memories WHERE (active=1 OR reason='superseded') AND expires_at IS NOT NULL AND expires_at<=?", (now(),))]
+                "SELECT id FROM memories WHERE (active=1 OR reason='superseded') AND expires_at IS NOT NULL AND julianday(expires_at)<=julianday(?)", (now(),))]
             if ids:
                 self._revoke(ids, reason="expired")
                 self.bump(privacy=True)
@@ -237,7 +246,8 @@ class Store:
                 quote = op.get('quote')
                 if op.get('target_id') not in active or not isinstance(quote,str) or not quote.strip() or quote not in user_text:
                     raise ValueError('合并来源缺少有效目标或原文。')
-                clean.append(dict(action=action,target_id=op['target_id'],quote=quote))
+                clean.append(dict(action=action,target_id=op['target_id'],quote=quote) |
+                             ({'intent_id':op['intent_id']} if op.get('intent_id') else {}))
                 continue
             if action=='PLAN_STATUS':
                 target = active.get(op.get('target_id'))
@@ -265,6 +275,8 @@ class Store:
             if action not in ('ADD','UPDATE','DELETE'):
                 raise ValueError("未知操作类型。")
             item = {'action':action}
+            if op.get('intent_id'):
+                item['intent_id']=op['intent_id']
             if action != 'ADD':
                 target = op.get('target_id')
                 historical_delete=action=='DELETE' and type(target) is int and self.db.execute(
@@ -339,7 +351,7 @@ class Store:
         if row is not None:
             return dict(row,choices=json.loads(row['choices']))
 
-    def commit(self, session, text, operations, *, independent_tasks=False, confirmation=None):
+    def commit(self, session, text, operations, *, independent_tasks=False, confirmation=None, source_message=None, expected_revision=None):
         with self.lock:
             if not isinstance(operations,list) or len(operations)>1000:
                 raise ValueError('操作列表无效。')
@@ -351,6 +363,12 @@ class Store:
             receipts = []
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
+                if expected_revision is not None and self.revision()!=expected_revision:
+                    raise ValueError('条件核验后记忆已更新')
+                if source_message is not None and not self.db.execute(
+                        "SELECT 1 FROM messages WHERE id=? AND session=? AND role='user' AND text=?",
+                        (source_message,session,text)).fetchone():
+                    raise ValueError('依赖操作未绑定本轮原句')
                 if confirmation:
                     current=self.pending_changes(session)
                     if current!=confirmation or len(operations)!=1:
@@ -364,7 +382,9 @@ class Store:
                 self.db.execute('DELETE FROM pending_changes WHERE session=?',(session,))
                 for task in task_ops:
                     try:
-                        receipts.append(apply_task(self.db,session,task))
+                        task_receipt=apply_task(self.db,session,task)
+                        if task.get('intent_id'):task_receipt['intent_id']=task['intent_id']
+                        receipts.append(task_receipt)
                     except ValueError as exc:
                         if not independent_tasks:
                             raise
@@ -380,16 +400,20 @@ class Store:
                         # 没有独立来源目标也可以清除近期历史；这不是删除全部记忆。
                         self.db.execute("UPDATE messages SET usable=0")
                         receipts.append({'action':'CLEAR_CONTEXT','status':'done'})
-                source = self.db.execute(
-                    "INSERT INTO messages(session,role,text,created_at,usable) VALUES(?,?,?,?,?)",
-                    (session,'user',text,now(),int(not mutating))).lastrowid
+                source=source_message
+                if source is None:
+                    source=self.db.execute("INSERT INTO messages(session,role,text,created_at,usable) VALUES(?,?,?,?,?)",
+                        (session,'user',text,now(),int(not mutating))).lastrowid
+                elif mutating:
+                    self.db.execute('UPDATE messages SET usable=0 WHERE id=?',(source,))
                 if confirmation:
                     source=confirmation['source_id']
                 writes = False
                 for op in operations:
                     if op['action']=='LINK':
                         self.db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?)',(op['target_id'],source,op['quote']))
-                        receipts.append(dict(action='DEDUP',id=op['target_id']))
+                        receipts.append(dict(action='DEDUP',id=op['target_id']) |
+                                        ({'intent_id':op['intent_id']} if op.get('intent_id') else {}))
                     if op['action']!='PLAN_STATUS':
                         continue
                     target = op['target_id']
@@ -428,7 +452,9 @@ class Store:
                         self.db.execute('INSERT OR REPLACE INTO memory_times VALUES(?,?,?)',(mid,op['time_kind'],op['certainty']))
                     if op.get('style'):
                         self.db.execute('INSERT OR REPLACE INTO styles VALUES(?,?)',(mid,op['style']))
-                    receipts.append({'action':action,'id':mid,'kind':op['kind']})
+                    receipt=dict(action=action,id=mid,kind=op['kind'])
+                    if op.get('intent_id'):receipt['intent_id']=op['intent_id']
+                    receipts.append(receipt)
                 if writes or mutating:
                     self.bump(privacy=mutating)
                 return receipts, mutating
