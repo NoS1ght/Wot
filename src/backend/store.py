@@ -1,0 +1,437 @@
+"""SQLite 存储：原始片段、两类记忆、来源关系、版本及持久化向量。"""
+import hashlib
+import json
+import sqlite3
+import threading
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+
+def now():
+    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+
+
+def digest(text):
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+from . import graph_review, representations as reps
+from .calendar_query import KINDS, CERTAINTIES, legacy_time
+from .secretary import SCHEMA, apply_task
+
+
+class Store:
+    def __init__(self, path, log_path=None):
+        self.path = str(Path(path).resolve())
+        Path(self.path).parent.mkdir(parents=True, exist_ok=True)
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=15)
+        self.db.row_factory = sqlite3.Row
+        # Rollback journals allow one atomic commit across both attached on-disk databases.
+        log_path = Path(log_path) if log_path else Path(self.path).with_suffix('.logs.sqlite3')
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.db.execute('ATTACH DATABASE ? AS logs', (str(log_path),))
+        self.db.executescript("""
+        PRAGMA main.journal_mode=DELETE;
+        PRAGMA logs.journal_mode=DELETE;
+        PRAGMA foreign_keys=ON;
+        CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+        INSERT OR IGNORE INTO meta VALUES('revision',0);
+        INSERT OR IGNORE INTO meta VALUES('privacy_epoch',0);
+        CREATE TABLE IF NOT EXISTS messages(
+            id INTEGER PRIMARY KEY, session TEXT NOT NULL, role TEXT NOT NULL,
+            text TEXT NOT NULL, created_at TEXT NOT NULL, usable INTEGER NOT NULL DEFAULT 1);
+        CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session,id);
+        CREATE TABLE IF NOT EXISTS memories(
+            id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('semantic','episode')),
+            text TEXT NOT NULL, slot TEXT NOT NULL DEFAULT '',
+            state TEXT NOT NULL DEFAULT 'fact', event_start TEXT, event_end TEXT,
+            expires_at TEXT, created_at TEXT NOT NULL, active INTEGER NOT NULL DEFAULT 1,
+            reason TEXT NOT NULL DEFAULT '', supersedes INTEGER,
+            content_hash TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS idx_memory_active ON memories(active,kind);
+        CREATE TABLE IF NOT EXISTS sources(
+            memory_id INTEGER REFERENCES memories(id), message_id INTEGER REFERENCES messages(id),
+            quote TEXT NOT NULL, PRIMARY KEY(memory_id,message_id));
+        CREATE INDEX IF NOT EXISTS idx_sources_message ON sources(message_id);
+        CREATE TABLE IF NOT EXISTS embeddings(
+            memory_id INTEGER REFERENCES memories(id), model TEXT NOT NULL,
+            content_hash TEXT NOT NULL, vector BLOB NOT NULL,
+            PRIMARY KEY(memory_id,model));
+        CREATE TABLE IF NOT EXISTS memory_times(memory_id INTEGER PRIMARY KEY REFERENCES memories(id),
+            time_kind TEXT NOT NULL,certainty TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS logs.recall_summaries(message_id INTEGER PRIMARY KEY, summary TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS logs.turn_context(turn_id INTEGER PRIMARY KEY REFERENCES turns(id), trace TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS logs.turns(
+            id INTEGER PRIMARY KEY, session TEXT, created_at TEXT, metrics TEXT NOT NULL);
+        """ + SCHEMA + reps.SCHEMA + graph_review.SCHEMA)
+
+    def schedule_review(self, delay=60):
+        with self.lock:
+            timer = getattr(self,'_review_timer',None)
+            if timer:
+                timer.cancel()
+            def run():
+                with self.lock:
+                    if self._review_timer is timer:
+                        graph_review.refresh(self)
+            timer = threading.Timer(delay,run)
+            timer.daemon = True
+            self._review_timer = timer
+            timer.start()
+
+    def close(self):
+        with self.lock:
+            timer = getattr(self,'_review_timer',None)
+            if timer:
+                timer.cancel()
+                self._review_timer = None
+            self.db.close()
+
+    def language_habits(self):
+        return [r[0] for r in self.db.execute("""SELECT DISTINCT f.object FROM memory_facts f
+            JOIN memories m ON m.id=f.revision_id JOIN readable_revisions a ON a.id=m.id
+            WHERE m.active AND f.relation='interpretation' AND f.subject='用户'
+              AND NOT coalesce(json_extract(f.qualifiers,'$.negated'),0)
+              AND coalesce(json_extract(f.qualifiers,'$.certainty'),'confirmed')='confirmed'""")]
+
+    def shown_dates(self):
+        shown = {}
+        for revision,day in self.db.execute("""SELECT j.value,date(msg.created_at,'+8 hours')
+            FROM bubble_details b JOIN messages msg ON msg.id=b.message_id, json_each(b.cited) j
+            WHERE msg.role='assistant' AND msg.usable GROUP BY j.value,date(msg.created_at,'+8 hours')"""):
+            shown.setdefault(revision,[]).append(day)
+        return shown
+
+    def revision(self):
+        return self.db.execute("SELECT value FROM meta WHERE key='revision'").fetchone()[0]
+
+    def epoch(self):
+        return self.db.execute("SELECT value FROM meta WHERE key='privacy_epoch'").fetchone()[0]
+
+    def bump(self, privacy=False):
+        self.db.execute("UPDATE meta SET value=value+1 WHERE key='revision'")
+        self.db.execute("DELETE FROM graph_review")
+        if privacy:
+            self.db.execute("DELETE FROM logs.intent_details")
+            self.db.execute("DELETE FROM review_questions")
+            self.db.execute('DELETE FROM logs.turn_context')
+            self.db.execute('DELETE FROM logs.recall_summaries')
+            self.db.execute("UPDATE meta SET value=value+1 WHERE key='privacy_epoch'")
+
+    def memories(self):
+        return [dict(r) for r in self.db.execute("SELECT * FROM memories WHERE active=1 ORDER BY id")]
+
+    def time_details(self,row):
+        saved=self.db.execute('SELECT time_kind,certainty FROM memory_times WHERE memory_id=?',(row['id'],)).fetchone()
+        kind,certainty = saved if saved else legacy_time(row['text'])
+        if not row['event_start']:
+            certainty='unknown'
+        return {'time_kind':kind,'certainty':certainty}
+
+    def plans(self, start=None, end=None):
+        sql = "SELECT * FROM memories WHERE active=1 AND state='plan'"
+        sql += """ AND NOT EXISTS (SELECT 1 FROM current_plan_status s JOIN memory_versions v
+            ON v.memory_id=s.memory_id WHERE v.revision_id=memories.id AND s.status='cancelled')"""
+        args = []
+        if start:
+            sql += " AND event_end>=?"
+            args.append(str(start))
+        if end:
+            sql += " AND event_start<=?"
+            args.append(str(end))
+        sql += " ORDER BY event_start IS NULL,event_start,id"
+        return [dict(row) for row in self.db.execute(sql,args)]
+
+    def raw(self):
+        return [dict(r) for r in self.db.execute("SELECT * FROM messages WHERE usable=1 AND role='user' ORDER BY id")]
+
+    def sessions(self):
+        return [r[0] for r in self.db.execute("SELECT session FROM messages GROUP BY session ORDER BY MAX(id) DESC")]
+
+    def history(self, session, limit=8):
+        rows = self.db.execute(
+            "SELECT id,role,text,created_at FROM messages WHERE session=? AND usable=1 ORDER BY id DESC LIMIT ?",
+            (session, limit)).fetchall()
+        return [dict(r) for r in reversed(rows)]
+
+    def evidence(self, memory_id):
+        return [dict(r) for r in self.db.execute("""
+            SELECT s.message_id,s.quote,
+                   CASE WHEN m.usable=1 THEN m.text ELSE s.quote END AS text,
+                   m.created_at,m.session
+            FROM sources s JOIN messages m ON m.id=s.message_id
+            JOIN memories k ON k.id=s.memory_id
+            WHERE s.memory_id=? AND k.active=1 ORDER BY m.id
+        """, (memory_id,))]
+
+    def _revoke(self, memory_ids=(), message_ids=(), reason="forgotten", source_quote=None):
+        """撤销目标及原句重叠的派生记忆；原始整段隐藏，独立原句的事实保留。"""
+        ids = set(memory_ids)
+        ranges = {}
+        def add_range(sid, quote):
+            raw = self.db.execute('SELECT text FROM messages WHERE id=?',(sid,)).fetchone()[0]
+            spans = []
+            if quote:
+                pos = raw.find(quote)
+                while pos >= 0:
+                    spans.append((pos,pos+len(quote)))
+                    pos = raw.find(quote,pos+1)
+            ranges.setdefault(sid,[]).extend(spans or [(0,len(raw))])
+        for mid in ids:
+            for row in self.db.execute('SELECT message_id,quote FROM sources WHERE memory_id=?',(mid,)):
+                add_range(row['message_id'],row['quote'])
+        for sid in message_ids:
+            add_range(sid,source_quote)
+        sources = set(ranges)
+        for sid,spans in ranges.items():
+            raw = self.db.execute('SELECT text FROM messages WHERE id=?',(sid,)).fetchone()[0]
+            if reason=='superseded':
+                continue
+            for row in self.db.execute('SELECT memory_id,quote FROM sources WHERE message_id=?',(sid,)):
+                pos = raw.find(row['quote'])
+                while pos >= 0:
+                    if any(pos < b and pos+len(row['quote']) > a for a,b in spans):
+                        ids.add(row['memory_id'])
+                    pos = raw.find(row['quote'],pos+1)
+        if sources:
+            q = ','.join('?' * len(sources))
+            self.db.execute(f"UPDATE messages SET usable=0 WHERE id IN ({q})", tuple(sources))
+        if ids:
+            q = ','.join('?' * len(ids))
+            self.db.execute(f"UPDATE memories SET active=0,reason=? WHERE id IN ({q}) AND (active=1 OR reason='superseded')", (reason, *ids))
+            if reason!='superseded':
+                self.db.execute(f'DELETE FROM plan_status WHERE memory_id IN (SELECT memory_id FROM memory_versions WHERE revision_id IN ({q}))',tuple(ids))
+                self.db.execute(f'DELETE FROM memory_facts WHERE revision_id IN ({q})',tuple(ids))
+                self.db.execute(f'DELETE FROM representations WHERE revision_id IN ({q})',tuple(ids))
+            self.db.execute(f"DELETE FROM embeddings WHERE memory_id IN ({q})", tuple(ids))
+        # 助手回复可能转述了任意旧记忆，全部退出上下文。原始用户片段按来源组撤销。
+        self.db.execute("UPDATE messages SET usable=0 WHERE role='assistant'")
+        return sorted(ids)
+
+    def expire(self):
+        with self.lock, self.db:
+            ids = [r[0] for r in self.db.execute(
+                "SELECT id FROM memories WHERE (active=1 OR reason='superseded') AND expires_at IS NOT NULL AND expires_at<=?", (now(),))]
+            if ids:
+                self._revoke(ids, reason="expired")
+                self.bump(privacy=True)
+            return ids
+
+    def validate(self, operations, user_text):
+        if not isinstance(operations, list) or len(operations) > 1000:
+            raise ValueError("operations 必须是数组，且不能超过 1000 项。")
+        active = {r['id']: r for r in self.memories()}
+        raw_ids = {r['id'] for r in self.raw()}
+        clean, touched = [], set()
+        for op in operations:
+            if not isinstance(op, dict):
+                raise ValueError("记忆操作必须是对象。")
+            action = op.get('action')
+            if action=='LINK':
+                quote = op.get('quote')
+                if op.get('target_id') not in active or not isinstance(quote,str) or not quote.strip() or quote not in user_text:
+                    raise ValueError('合并来源缺少有效目标或原文。')
+                clean.append(dict(action=action,target_id=op['target_id'],quote=quote))
+                continue
+            if action=='PLAN_STATUS':
+                target = active.get(op.get('target_id'))
+                if not target or target['state']!='plan' or op.get('status') not in ('cancelled','written','submitted','completed'):
+                    raise ValueError('日程状态或目标无效。')
+                quote = op.get('quote')
+                if not isinstance(quote,str) or not quote.strip() or quote not in user_text:
+                    raise ValueError('日程变更需要本轮原文依据。')
+                clean.append(dict(action=action,target_id=target['id'],status=op['status'],quote=quote))
+                continue
+            if action == 'CLEAR_CONTEXT':
+                if {'action': action} not in clean:
+                    clean.append({'action': action})
+                continue
+            if action == 'FORGET_SOURCE':
+                target = op.get('message_id')
+                if type(target) is not int or target not in raw_ids:
+                    raise ValueError("原始消息不存在或已失效。")
+                quote=op.get('quote')
+                source_text=self.db.execute('SELECT text FROM messages WHERE id=?',(target,)).fetchone()[0]
+                if not isinstance(quote,str) or not quote.strip() or quote not in source_text:
+                    raise ValueError('遗忘原始片段必须指定该片段中的连续原句。')
+                clean.append({'action':action, 'message_id':target,'quote':quote})
+                continue
+            if action not in ('ADD','UPDATE','DELETE'):
+                raise ValueError("未知操作类型。")
+            item = {'action':action}
+            if action != 'ADD':
+                target = op.get('target_id')
+                historical_delete=action=='DELETE' and type(target) is int and self.db.execute(
+                    'SELECT 1 FROM readable_revisions WHERE id=?',(target,)).fetchone()
+                if type(target) is not int or (target not in active and not historical_delete) or target in touched:
+                    raise ValueError("目标记忆不存在或本轮重复修改。")
+                touched.add(target)
+                item['target_id'] = target
+            if action == 'DELETE':
+                clean.append(item)
+                continue
+            text, quote = op.get('text'), op.get('quote')
+            if not isinstance(text,str) or not text.strip() or len(text)>1200:
+                raise ValueError("每条记忆需包含 1～1200 字符。")
+            if not isinstance(quote,str) or not quote.strip() or quote not in user_text:
+                raise ValueError("记忆必须引用本轮用户消息中的原句，不能编造来源。")
+            kind, state = op.get('kind'), op.get('state','fact')
+            if kind not in ('semantic','episode') or state not in ('fact','plan'):
+                raise ValueError("记忆类别或事实状态无效。")
+            if state == 'plan' and kind != 'episode':
+                raise ValueError("出行等计划应归入情景记忆。")
+            slot = op.get('slot','')
+            if not isinstance(slot,str) or len(slot)>120:
+                raise ValueError("slot 无效。")
+            if action=='ADD' and slot:
+                prior = next((r for r in active.values() if r['slot']==slot),None)
+                if prior and prior['text']!=text.strip():
+                    if prior['id'] in touched:
+                        raise ValueError('本轮对同一属性给出了多种修改。')
+                    touched.add(prior['id'])
+                    item.update(action='UPDATE',target_id=prior['id'])
+            if kind=='episode':
+                inferred_kind,inferred_certainty=legacy_time(text)
+                time_kind=op.get('time_kind') or inferred_kind
+                certainty=op.get('certainty') or inferred_certainty
+                if time_kind not in KINDS or certainty not in CERTAINTIES:
+                    raise ValueError('事件时间类型或确定性无效。')
+                item.update(time_kind=time_kind,certainty=certainty)
+            style=op.get('style')
+            if style and (kind!='semantic' or not isinstance(style,str) or len(style)>240):
+                raise ValueError('学习偏好须来自语义记忆，限 240 字。')
+            item['style']=style
+            item.update(text=text.strip(), quote=quote, kind=kind, state=state, slot=slot)
+            for name in ('event_start','event_end'):
+                value = op.get(name)
+                if value is not None:
+                    value = date.fromisoformat(value).isoformat()
+                item[name] = value
+            if bool(item['event_start']) != bool(item['event_end']):
+                raise ValueError("事件时间范围需要同时提供开始和结束日期。")
+            if item['event_start'] and item['event_start'] > item['event_end']:
+                raise ValueError("事件开始日期晚于结束日期。")
+            if state == 'plan' and re_relative(text):
+                raise ValueError("计划中的相对日期必须转为绝对日期后再保存。")
+            expiry = op.get('expires_at')
+            if expiry:
+                dt = datetime.fromisoformat(expiry.replace('Z','+00:00'))
+                if dt.tzinfo is None:
+                    raise ValueError("过期时间必须包含时区。")
+                expiry = dt.astimezone(timezone.utc).isoformat(timespec="microseconds")
+                if expiry <= now():
+                    raise ValueError("过期时间已经过去。")
+            item['expires_at'] = expiry or None
+            item.update(facts=op.get('facts'),search_terms=op.get('search_terms',[]))
+            clean.append(item)
+        return clean
+
+    def commit(self, session, text, operations, *, independent_tasks=False):
+        with self.lock:
+            if not isinstance(operations,list) or len(operations)>1000:
+                raise ValueError('操作列表无效。')
+            task_ops = [op for op in operations if isinstance(op,dict) and str(op.get('action')).startswith('TASK_')]
+            if not independent_tasks and any(op['action']=='TASK_ASK' for op in task_ops):
+                task_ops = [op for op in task_ops if op['action']=='TASK_ASK']
+            operations = self.validate([op for op in operations if not (isinstance(op,dict) and str(op.get('action')).startswith('TASK_'))], text)
+            mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
+            receipts = []
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                for task in task_ops:
+                    try:
+                        receipts.append(apply_task(self.db,session,task))
+                    except ValueError as exc:
+                        if not independent_tasks:
+                            raise
+                        receipts.append(dict(action='TASK_FAILED',message=f'提醒未完成：{exc}'))
+                for op in operations:
+                    if op['action'] in ('UPDATE','DELETE'):
+                        ids = self._revoke([op['target_id']], reason='superseded' if op['action']=='UPDATE' else 'forgotten')
+                        receipts.append({'action':op['action'], 'target_id':op['target_id'], 'revoked_ids':ids})
+                    elif op['action'] == 'FORGET_SOURCE':
+                        ids = self._revoke(message_ids=[op['message_id']],source_quote=op['quote'])
+                        receipts.append({'action':'FORGET_SOURCE','message_id':op['message_id'],'revoked_ids':ids})
+                    elif op['action'] == 'CLEAR_CONTEXT':
+                        # 没有独立来源目标也可以清除近期历史；这不是删除全部记忆。
+                        self.db.execute("UPDATE messages SET usable=0")
+                        receipts.append({'action':'CLEAR_CONTEXT','status':'done'})
+                source = self.db.execute(
+                    "INSERT INTO messages(session,role,text,created_at,usable) VALUES(?,?,?,?,?)",
+                    (session,'user',text,now(),int(not mutating))).lastrowid
+                writes = False
+                for op in operations:
+                    if op['action']=='LINK':
+                        self.db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?)',(op['target_id'],source,op['quote']))
+                        receipts.append(dict(action='DEDUP',id=op['target_id']))
+                    if op['action']!='PLAN_STATUS':
+                        continue
+                    target = op['target_id']
+                    logical = reps.version_info(self.db,target)['memory_id']
+                    self.db.execute('INSERT INTO plan_status VALUES(?,?,?,?)',(logical,source,op['status'],op['quote']))
+                    self.db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?)',(target,source,op['quote']))
+                    if op['status']=='cancelled':
+                        self.db.execute("UPDATE tasks SET status='cancelled' WHERE status='pending' AND id IN (SELECT task_id FROM reminder_plans WHERE memory_id=?)",(logical,))
+                    receipts.append(dict(action='PLAN_STATUS',id=target,status=op['status']))
+                    writes = True
+                for op in operations:
+                    if op['action'] not in ('ADD','UPDATE'):
+                        continue
+                    fingerprint = digest(json.dumps({k:op[k] for k in ('kind','text','state','event_start','event_end','expires_at')}, ensure_ascii=False, sort_keys=True))
+                    duplicate = self.db.execute("SELECT id FROM memories WHERE active=1 AND content_hash=?", (fingerprint,)).fetchone()
+                    if duplicate and op.get('facts'):
+                        def signature(f):
+                            return json.dumps({k:v for k,v in f.items() if k not in ('message_id','offset','quote')},sort_keys=True,ensure_ascii=False)
+                        old=reps.representation(self.db,duplicate[0])
+                        if old['status']=='ready' and isinstance(op['facts'],list) and all(isinstance(f,dict) for f in op['facts']):
+                            if {signature(f) for f in old['facts']}!={signature(f) for f in op['facts']}:
+                                duplicate=None
+                    if duplicate and op['action']!='UPDATE':
+                        mid = duplicate[0]
+                        action = 'DEDUP'
+                    else:
+                        mid = self.db.execute("""INSERT INTO memories
+                            (kind,text,slot,state,event_start,event_end,expires_at,created_at,supersedes,content_hash)
+                            VALUES(?,?,?,?,?,?,?,?,?,?)""", (op['kind'],op['text'],op['slot'],op['state'],op['event_start'],op['event_end'],op['expires_at'],now(),op.get('target_id'),fingerprint)).lastrowid
+                        writes = True
+                        action = 'ADD' if op['action']=='ADD' else 'REPLACEMENT'
+                    self.db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid,source,op['quote']))
+                    if reps.persist(self.db,mid,source,text,op['quote'],op):
+                        writes=True
+                    if op['kind']=='episode':
+                        self.db.execute('INSERT OR REPLACE INTO memory_times VALUES(?,?,?)',(mid,op['time_kind'],op['certainty']))
+                    if op.get('style'):
+                        self.db.execute('INSERT OR REPLACE INTO styles VALUES(?,?)',(mid,op['style']))
+                    receipts.append({'action':action,'id':mid,'kind':op['kind']})
+                if writes or mutating:
+                    self.bump(privacy=mutating)
+                return receipts, mutating
+
+    def add_answer(self, session, text, written=(), cited=(), user_message=None, recall=None, details=None, asked=None):
+        with self.db:
+            answer_id=self.db.execute("INSERT INTO messages(session,role,text,created_at) VALUES(?,?,?,?)", (session,'assistant',text,now())).lastrowid
+            if asked:
+                self.db.execute("INSERT OR REPLACE INTO meta VALUES('last_review_question',?)",(int(datetime.now(timezone.utc).timestamp()),))
+                self.db.execute('INSERT OR REPLACE INTO review_questions VALUES(?,?)',(asked,now()))
+            for mid in (answer_id,user_message):
+                if mid:
+                    if details:
+                        self.db.execute('INSERT OR REPLACE INTO logs.intent_details VALUES(?,?)',(mid,json.dumps(details,ensure_ascii=False)))
+                    if recall:
+                        self.db.execute('INSERT OR REPLACE INTO logs.recall_summaries VALUES(?,?)',(mid,recall))
+                    self.db.execute('INSERT OR REPLACE INTO bubble_details VALUES(?,?,?)',(mid,json.dumps(written),json.dumps(cited)))
+            return answer_id
+
+    def forget(self, memory_id):
+        return self.commit('界面操作', '通过界面要求遗忘该记忆。', [{'action':'DELETE','target_id':memory_id}])
+
+    def log_metrics(self, session, metrics, trace=None):
+        with self.db:
+            logged=self.db.execute("INSERT INTO logs.turns(session,created_at,metrics) VALUES(?,?,?)", (session,now(),json.dumps(metrics)))
+            if trace is not None:
+                self.db.execute('INSERT INTO logs.turn_context VALUES(?,?)',(logged.lastrowid,json.dumps(trace,ensure_ascii=False)))
+
+
+def re_relative(text):
+    return any(word in text for word in ('下个月','下下个月','明天','后天','下周','明年'))
