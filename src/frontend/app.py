@@ -14,7 +14,7 @@ from v3.src.backend.service import SecretaryService, configuration
 st.set_page_config(page_title='简序 · 私人秘书',page_icon='✦',layout='centered')
 
 
-@st.cache_resource
+@st.cache_resource(max_entries=1)
 def get_service(fingerprint, runtime):
     return SecretaryService(runtime)
 
@@ -140,8 +140,10 @@ def main():
             for label in ('性格配置','记忆与来源','性能与上下文'):
                 nav(label)
     with st.sidebar.expander('模型与检索设置'):
-        hybrid = st.checkbox('BM25 + bge',value=True,key='hybrid')
-        st.caption('普通对话在相关度明显下降时截断；日期查询按范围查找计划。')
+        hybrid = st.checkbox('使用向量检索', value=True, key='hybrid')
+        retrieval_mode = st.selectbox('向量检索方案', ['Qwen3-Embedding-0.6B · 单向量', '原版 · BM25 + BGE'],
+                                      key='retrieval_mode', disabled=not hybrid)
+        st.caption('普通检索在相关度断层处截断；没有断层时保留全部候选。入选记忆去重后全部送入回答。')
         strategy = 'relevance'
         start = end = None
         if st.checkbox('按事件日期筛选'):
@@ -295,7 +297,8 @@ def main():
             st.session_state.pop('last',None)
             try:
                 result=service.turn(current,text,st.session_state.get('previous',[]),hybrid,
-                                   strategy=strategy,start=start,end=end,progress=show_progress)
+                                   strategy=strategy,start=start,end=end,progress=show_progress,
+                                   original_retrieval=retrieval_mode=='原版 · BM25 + BGE')
             except Exception as exc:
                 if st.session_state.get('epoch') != service.epoch():
                     reset_context()

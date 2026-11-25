@@ -6,6 +6,7 @@ from pathlib import Path
 
 from . import models, representations, store as storage
 from .engine import Engine
+from .retrieval import ORIGINAL_BGE
 from .scheduler import start_worker
 from .secretary import describe, profile, tasks
 
@@ -14,8 +15,11 @@ RUNTIME = Path(__file__).resolve().parents[2] / 'runtime'
 
 def configuration():
     settings = models.config()
-    relevant = {k: v for k, v in settings.items() if k.startswith(('MANAGER_', 'ANSWER_')) or k == 'BGE_MODEL'}
-    fingerprint = hashlib.sha256(json.dumps(relevant, sort_keys=True).encode()).hexdigest()
+    relevant = {k: v for k, v in settings.items() if k.startswith(('MANAGER_', 'ANSWER_')) or k in ('BGE_MODEL', 'V3_QWEN_PATH')}
+    # Streamlit can reload backend modules without clearing cached resources.
+    # Invalidate a service which still holds instances of the previous classes.
+    generation=(id(SecretaryService),id(Engine),id(models.Client))
+    fingerprint = hashlib.sha256(json.dumps([relevant,generation], sort_keys=True).encode()).hexdigest()
     required = ('MANAGER_BASE_URL', 'MANAGER_MODEL', 'ANSWER_BASE_URL', 'ANSWER_MODEL')
     missing = [key for key in required if not settings.get(key, '').strip()]
     return fingerprint, os.getenv('MEMORY_V3_RUNTIME', str(RUNTIME)), missing
@@ -26,7 +30,9 @@ class SecretaryService:
         root = Path(runtime)
         self._store = storage.Store(root / 'data' / 'live.sqlite3', root / 'logs' / 'turns.sqlite3')
         settings = models.config()
-        self._engine = Engine(self._store, models.Client(settings), settings.get('BGE_MODEL', 'BAAI/bge-small-zh-v1.5'))
+        client = models.Client(settings)
+        self._engine = Engine(self._store, client)
+        self._comparison_engine = Engine(self._store, client, settings.get('BGE_MODEL') or ORIGINAL_BGE)
         self._worker = None
         self._store.schedule_review()
 
@@ -39,9 +45,10 @@ class SecretaryService:
         with self._store.lock:
             return self._store.sessions()
 
-    def turn(self, *args, **kwargs):
+    def turn(self, *args, original_retrieval=False, **kwargs):
+        engine = self._comparison_engine if original_retrieval else self._engine
         try:
-            return self._engine.turn(*args, **kwargs)
+            return engine.turn(*args, **kwargs)
         finally:
             self._store.schedule_review()
             self.pending_tasks()

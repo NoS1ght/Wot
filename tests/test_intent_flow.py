@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -82,15 +83,18 @@ class IntentFlowTests(unittest.TestCase):
         resolved='2026-03-09 用户去北站交接丁工于2026-03-02交给用户的温度探头。'
         for current,operation in [(dict(successor,depends_on=['a']),plan),
                                   (dict(successor,depends_on=[],context_refs=['a']),dict(plan,text=resolved))]:
-            result,_=self.send(text,[item,current],[operation,origin],[])
-            receipts={r.get('intent_id'):r for r in result['receipts']}
-            self.assertIn(receipts['b']['action'],('ADD','DEDUP'))
-            self.assertFalse(any(r['action']=='TASK_ASK' for r in receipts.values()))
-            row=next(r for r in self.store.memories() if r['id']==receipts['b']['id'])
-            self.assertEqual((row['state'],row['event_start'],row['event_end']),('plan','2026-03-09','2026-03-09'))
-            for value in ('北站','温度探头','丁工','2026-03-02'):
-                self.assertIn(value,row['text'])
-            if current.get('context_refs'):self.assertEqual(row['text'],resolved)
+            # The two cases exercise independent ways of writing the same event.
+            store=Store(Path(self.store.path).with_name('explicit.db' if current.get('context_refs') else 'legacy.db'))
+            with closing(store), patch.object(self,'engine',Engine(store,self.client)):
+                result,_=self.send(text,[item,current],[operation,origin],[])
+                receipts={r.get('intent_id'):r for r in result['receipts']}
+                self.assertIn(receipts['b']['action'],('ADD','DEDUP'))
+                self.assertFalse(any(r['action']=='TASK_ASK' for r in receipts.values()))
+                row=next(r for r in store.memories() if r['id']==receipts['b']['id'])
+                self.assertEqual((row['state'],row['event_start'],row['event_end']),('plan','2026-03-09','2026-03-09'))
+                for value in ('北站','温度探头','丁工','2026-03-02'):
+                    self.assertIn(value,row['text'])
+                if current.get('context_refs'):self.assertEqual(row['text'],resolved)
 
     def test_reference_cannot_be_used_as_a_query_guard(self):
         from v3.src.backend.models import operation_problem
@@ -105,14 +109,163 @@ class IntentFlowTests(unittest.TestCase):
         issue=operation_problem(dict(action='ADD',intent_id='m'),{'m':guarded,'q':query},set(),set())
         self.assertEqual(issue[0],'when')
 
-    def test_manager_budget_needs_a_user_limit(self):
+    def test_reported_change_and_merged_assertion_receipts(self):
+        from v3.src.backend.query_plan import execute,parse_plan
+        old='最初约在3月2日取样'
+        new='后来双方约定改到3月9日'
+        detail='到时交接探头'
+        note='探头使用硬壳包装'
+        text='，'.join((old,new,detail,note))
+        items=[dict(id='a',kind='memory',purpose='update',quote=old+'，'+new,goal='记录取样安排的变动'),
+               dict(id='b',kind='memory',purpose='assert',quote=detail,goal=detail,depends_on=['a']),
+               dict(id='c',kind='memory',purpose='assert',quote=note,goal=note,depends_on=['b'])]
+        def fact(key,relation,value,quote):
+            return dict(basis_id=key,verified=True,subject='取样',relation=relation,object=value,quote=quote)
+        prior=fact('a','原约','3月2日',old)
+        prior['time']=dict(role='event',start='2026-03-02')
+        op=dict(action='ADD',intent_id='a',kind='episode',state='plan',text='2026-03-09 取样交接探头',
+                event_start='2026-03-09',event_end='2026-03-09',quote='，'.join((old,new,detail)),search_terms=['取样'],
+                facts=[prior,fact('a','改为','3月9日',new),fact('b','交接','探头',detail)])
+        later=dict(action='ADD',intent_id='c',kind='semantic',text=note,quote=note,search_terms=['探头'],
+                   facts=[fact('c','包装','硬壳',note)])
+        review=dict(kind='reported_change',matched_ids=[],previous_quote=old,current_quote=new)
+        result,_=self.send(text,items,[op,later],[],repairs=[json.dumps(review)])
+        receipts=[r for r in result['receipts'] if r['action']=='ADD']
+        self.assertEqual([r['intent_id'] for r in receipts],['a','c'])
+        self.assertEqual(set(receipts[0]['covered_intents']),{'a','b'})
+        self.assertFalse(any(r['action']=='TASK_ASK' for r in result['receipts']))
+        for day,expected in [('2026-03-02',[]),('2026-03-09',[receipts[0]['id']])]:
+            p=parse_plan(dict(operation='list',filters={'state':'plan'},time_constraints=[
+                dict(role='event',start=day,end=day)]))
+            rows,_=execute(self.store,self.engine.index,p,'日程',False,(),{})
+            self.assertEqual([r['id'] for r in rows],expected)
+        # Now an existing target prevents confirming another fresh insertion.
+        rejected=dict(review,matched_ids=[receipts[0]['id']])
+        again,_=self.send(text,items,[op,later],[],repairs=[json.dumps(rejected)])
+        self.assertFalse(any(r['action'] in ('ADD','REPLACEMENT','UPDATE') for r in again['receipts']))
+        self.assertEqual(len(self.store.memories()),2)
+
+    def test_quote_repair_keeps_valid_sibling_grounding(self):
+        a,b='去港口检查设备','记录仪需要校时'
+        raw='上午'+a+'。'+b
+        items=[dict(id=k,kind='memory',purpose='assert',quote=v,goal=v) for k,v in [('a',a),('b',b)]]
+        bad=dict(subject='用户',relation='检查',object='设备',basis_id='a',verified=True,quote='上午'+a)
+        sibling=dict(subject='记录仪',relation='需要',object='校时',basis_id='b',verified=True,quote=b)
+        combined=dict(action='ADD',kind='episode',intent_id='a',text=raw,quote=raw,search_terms=['设备'],facts=[bad,sibling])
+        correction=dict(combined,facts=[dict(bad,quote=a)])
+        result,_=self.send(raw,items,[combined],[],repairs=[json.dumps(correction)])
+        receipt=next(r for r in result['receipts'] if r['action']=='ADD')
+        self.assertEqual(set(receipt['covered_intents']),{'a','b'})
+        self.assertFalse(any(r['action']=='TASK_ASK' for r in result['receipts']))
+        trace=json.loads(self.store.db.execute('SELECT trace FROM logs.turn_context ORDER BY turn_id DESC LIMIT 1').fetchone()[0])
+        self.assertFalse(any(m['messages'][0]['content'].startswith('只为 missing') for m in trace['model_calls'] if 'messages' in m))
+
+    def test_missing_assertion_gets_one_grounded_write(self):
+        first='轮胎需要换新'
+        second='备用轮胎放在仓库'
+        items=[dict(id=k,kind='memory',purpose='assert',quote=q,goal=q) for k,q in [('a',first),('b',second)]]
+        def op(k,q,relation,value):
+            return dict(action='ADD',kind='semantic',intent_id=k,text=q,quote=q,search_terms=['轮胎'],
+                        facts=[dict(basis_id=k,verified=True,subject='轮胎',relation=relation,object=value,quote=q)])
+        primary=op('a',first,'状态','需要换新')
+        supplementary=op('b',second,'位置','仓库')
+        result,_=self.send(first+'。'+second,items,[primary],[],repairs=[
+            json.dumps(dict(operations=[primary,supplementary]))])
+        self.assertEqual([r['intent_id'] for r in result['receipts'] if r['action']=='ADD'],['a','b'])
+        self.assertEqual(len(self.store.memories()),2)
+
+    def test_explicit_memory_save_only_confirms_committed_items(self):
+        raw='请帮我记住宁宁怕冷'
+        item=dict(id='a',kind='memory',purpose='assert',quote='宁宁怕冷',goal='保存偏好')
+        op=dict(action='ADD',kind='semantic',intent_id='a',text='宁宁怕冷',quote='宁宁怕冷',
+                facts=[dict(subject='宁宁',relation='偏好',object='保暖',quote='宁宁怕冷',verified=True,basis_id='a')])
+        result,calls=self.send(raw,[item],[op],[])
+        self.assertEqual(calls,2)
+        self.assertEqual(result['answer'],'我记下了。')
+        self.assertEqual(result['metrics']['answer_mode'],'memory_receipt')
+        self.assertTrue(result['receipts'][0]['id'])
+
+    def test_reader_effort_is_limited_only_for_supported_endpoint(self):
+        from unittest.mock import Mock
+        for host,configured,expected in [('api.deepseek.com',None,'low'),('api.deepseek.com','high','high'),('reader.invalid',None,None)]:
+            settings=dict(ANSWER_BASE_URL='https://'+host,ANSWER_MODEL='deepseek-flash')
+            if configured:settings['ANSWER_REASONING_EFFORT']=configured
+            client=Client(settings)
+            response=Mock(status_code=200)
+            response.json.return_value=dict(choices=[{'message':{'content':'已收到'}}],usage={})
+            with patch.object(client.session,'post',return_value=response) as post:
+                client.call('ANSWER',[dict(role='user',content='你好')])
+            self.assertEqual(post.call_args.kwargs['json'].get('reasoning_effort'),expected)
+
+    def test_all_selected_versions_reach_the_reader_without_a_default_cap(self):
+        from v3.src.backend.models import AnswerCapacityError
+        for n in range(55):
+            text=f'设备 {n} '+'资料'*140
+            self.store.commit('旧会话',text,[dict(action='ADD',kind='episode',text=text,quote=text)])
+        text='设备'
+        item=dict(id='q',kind='query',quote=text,goal=text)
+        q=dict(intent_id='q',query=text,plan=dict(operation='lookup',budget={'tokens':1,'followups':0}))
+        with patch.object(self.client,'reply',return_value=('查到了。',{})) as reader:
+            result,_=self.send(text,[item],[],[q])
+            blocks=reader.call_args.args[0][1]['content'].splitlines()[1:]
+            labels=[json.loads(line)['label'] for line in blocks]
+            self.assertEqual(labels,[f'M{i}' for i in range(1,56)])
+            self.assertGreater(result['metrics']['request_tokens_estimated'],32768)
+            self.assertEqual((result['metrics']['k_fetch'],result['metrics']['k_context'],result['metrics']['budget_omitted']),(55,55,0))
+            self.client.settings['ANSWER_CONTEXT_TOKENS']='4096'
+            with self.assertRaisesRegex(AnswerCapacityError,'完整回答请求'):
+                self.send(text,[item],[],[q])
+            self.assertEqual(reader.call_count,1)
+            log=json.loads(self.store.db.execute('SELECT trace FROM logs.turn_context ORDER BY turn_id DESC LIMIT 1').fetchone()[0])
+            self.assertEqual(len(log['selected_ids']),55)
+            self.assertEqual(log['evidence_ids'],[])
+
+    def test_multiple_score_prefixes_reach_the_reader_once_per_revision(self):
+        ids={}
+        for term in ('alpha','beta','alpha beta','unrelated'):
+            ids[term]=[]
+            for n in range(15):
+                text=f'{term} {n}'
+                receipts,_=self.store.commit('seed',text,[dict(action='ADD',kind='semantic',quote=text,text=text)])
+                ids[term].append(receipts[0]['id'])
+        # Separate searches and overlapping results; only documents before the
+        # natural boundary belong to the union, regardless of the old read cap.
+        items=[dict(id=k,kind='query',quote=k,goal=k) for k in ('alpha','beta')]
+        queries=[dict(intent_id=k,query=k,plan=dict(operation='lookup',budget={'followups':0})) for k in ('alpha','beta')]
+        with patch.object(self.client,'reply',return_value=('查询完成',{})) as reader:
+            result,_=self.send('alpha beta',items,[],queries)
+        steps=json.loads(self.store.db.execute('SELECT trace FROM logs.turn_context ORDER BY turn_id DESC LIMIT 1').fetchone()[0])['retrieval']['steps']
+        expected=set()
+        for step in steps:
+            hits=step['outcome']['hits']
+            score=step['outcome']['scoring']
+            self.assertEqual(score['cut_reason'],'score_drop')
+            self.assertEqual(len(hits),score['natural_cut'])
+            self.assertGreater(len(hits),8)
+            expected.update(hits)
+        wire=[json.loads(l)['label'] for l in reader.call_args.args[0][1]['content'].splitlines()[1:]]
+        self.assertEqual(len(wire),len(expected))
+        self.assertEqual(set(wire),{f'M{i}' for i in expected})
+        self.assertFalse(set(result['ids']) & set(ids['unrelated']))
+
+    def test_provider_capacity_error_is_reported_without_a_trimmed_retry(self):
+        from unittest.mock import Mock
+        from v3.src.backend.models import AnswerCapacityError
+        client=Client(dict(ANSWER_BASE_URL='https://reader.invalid',ANSWER_MODEL='test'))
+        refusal=Mock(status_code=400,text='{"error":{"code":"context_length_exceeded"}}')
+        with patch.object(client.session,'post',return_value=refusal) as post:
+            with self.assertRaisesRegex(AnswerCapacityError,'完整请求'):
+                client.call('ANSWER',[dict(role='user',content='查询')])
+            post.assert_called_once()
+
+    def test_explicit_token_limit_cannot_silently_prune(self):
+        from v3.src.backend.models import AnswerCapacityError
         self.seed()
-        for text,basis,limit in [('查作业截止',{},None),('查作业截止，证据最多100 tokens',{'tokens':'最多100 tokens'},100)]:
-            plan=dict(self.request['plan'],budget={'tokens':limit or 1,'followups':0},budget_basis=basis)
-            self.send(text,[self.query],[],[dict(self.request,plan=plan)])
-            trace=json.loads(self.store.db.execute('SELECT trace FROM logs.turn_context ORDER BY turn_id DESC LIMIT 1').fetchone()[0])
-            self.assertEqual(trace['query_plans'][0]['plan']['budget'].get('tokens'),limit)
-            if limit is None:self.assertEqual(trace['evidence_ids'],[1])
+        q=dict(self.request,plan=dict(self.request['plan'],budget={'tokens':1,'followups':0},budget_basis={'tokens':'最多1 token'}))
+        with patch.object(self.client,'reply') as reader:
+            with self.assertRaisesRegex(AnswerCapacityError,'本轮明确指定'):
+                self.send('查作业截止，证据最多1 token',[self.query],[],[q])
+            reader.assert_not_called()
 
     def test_parallel_and_dependent_reminder(self):
         self.seed()

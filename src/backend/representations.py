@@ -2,6 +2,17 @@
 import json
 import re
 
+FACT_FIELDS = ('subject', 'relation', 'object', 'time', 'condition', 'scope', 'certainty', 'negated')
+
+
+def fact_key(fact, *, include_object=True):
+    fields = (k for k in FACT_FIELDS if include_object or k != 'object')
+    values = {k: fact.get(k) for k in fields}
+    if values['negated'] is None:
+        values['negated'] = False
+    return json.dumps(values, ensure_ascii=False, sort_keys=True)
+
+
 SCHEMA = """
 CREATE VIEW IF NOT EXISTS memory_versions AS
 WITH RECURSIVE chain(revision_id,memory_id,version) AS (
@@ -50,7 +61,7 @@ def persist(db, revision, message, raw, quote, data):
             fields=[f[k] for k in ('subject','relation','object','quote')]
             if not all(isinstance(v,str) and v.strip() for v in fields) or fields[3] not in quote:
                 raise ValueError
-            qualifiers={k:f[k] for k in ('time','condition','scope','certainty','negated') if f.get(k) is not None}
+            qualifiers={k:f[k] for k in FACT_FIELDS[3:] if f.get(k) is not None}
             facts.append((revision,*fields[:3],message,raw.index(quote)+quote.index(fields[3]),fields[3],
                           json.dumps(qualifiers,ensure_ascii=False,sort_keys=True)))
     except (TypeError,KeyError,ValueError):
@@ -62,30 +73,53 @@ def persist(db, revision, message, raw, quote, data):
     db.executemany('INSERT OR IGNORE INTO memory_facts VALUES(?,?,?,?,?,?,?,?)',facts)
     return status=='ready'
 
+def load_representations(db, revision_ids, *, quotes=True, at=None):
+    """Read facts for the caller's eligible revisions at one recorded instant."""
+    revisions = list(dict.fromkeys(revision_ids))
+    result = {mid: dict(status='pending', search_terms=[], facts=[]) for mid in revisions}
+    fields = ('subject', 'relation', 'object', 'message_id', 'offset') + (('quote',) if quotes else ())
+    projection = ', '.join('f.' + field for field in fields)
+    status_quote = ', s.quote' if quotes else ''
+    # Only metadata is needed to enforce the date constraint on original sources.
+    source_filter = '' if at is None else """AND EXISTS (
+        SELECT 1 FROM sources src JOIN messages msg ON msg.id=src.message_id
+        WHERE src.memory_id=f.revision_id AND src.message_id=f.message_id
+        AND julianday(msg.created_at)<=julianday(?))"""
+    for start in range(0, len(revisions), 500):
+        ids = revisions[start:start + 500]
+        markers = ','.join('?' for _ in ids)
+        params = ids if at is None else [*ids, at]
+        for row in db.execute(f'SELECT revision_id, status, terms FROM representations WHERE revision_id IN ({markers})', ids):
+            rep = result[row['revision_id']]
+            rep.update(status=row['status'], search_terms=json.loads(row['terms']))
+        for row in db.execute(f"""SELECT f.revision_id, {projection}, f.qualifiers FROM memory_facts f
+            WHERE f.revision_id IN ({markers}) {source_filter}
+            ORDER BY f.revision_id, f.subject, f.relation, f.object, f.message_id, f.offset, f.qualifiers""", params):
+            fact = {field: row[field] for field in fields} | json.loads(row['qualifiers'])
+            result[row['revision_id']]['facts'].append(fact)
+        if at is None:
+            status_query = f"""SELECT v.revision_id, s.status, s.message_id{status_quote}
+                FROM current_plan_status s JOIN memory_versions v ON v.memory_id=s.memory_id
+                JOIN memories m ON m.id=v.revision_id WHERE v.revision_id IN ({markers}) AND m.active"""
+        else:
+            # Apply changes in recorded order, so each revision ends at its last visible status.
+            status_query = f"""SELECT v.revision_id, s.status, s.message_id{status_quote}
+                FROM plan_status s JOIN memory_versions v ON v.memory_id=s.memory_id
+                JOIN messages m ON m.id=s.message_id WHERE v.revision_id IN ({markers})
+                AND julianday(m.created_at)<=julianday(?) ORDER BY m.created_at, m.id"""
+        current = {row['revision_id']: row for row in db.execute(status_query, params)}
+        for mid, row in current.items():
+            facts = result[mid]['facts']
+            facts[:] = [fact for fact in facts if fact['relation'] != 'status']
+            status = dict(subject='日程', relation='status', object=row['status'], message_id=row['message_id'], offset=0)
+            if quotes:
+                status['quote'] = row['quote']
+            facts.append(status)
+    return result
+
+
 def representation(db,revision, *, quotes=True, at=None):
-    row=db.execute('SELECT * FROM representations WHERE revision_id=?',(revision,)).fetchone()
-    facts=[]
-    columns=('subject','relation','object','message_id','offset') + (('quote',) if quotes else ())
-    for f in db.execute('SELECT '+','.join(columns)+',qualifiers FROM memory_facts WHERE revision_id=?',(revision,)):
-        facts.append({k:f[k] for k in columns} | json.loads(f['qualifiers']))
-    projection='s.status,s.message_id'+(',s.quote' if quotes else '')
-    current=db.execute('SELECT '+projection+''' FROM current_plan_status s
-        JOIN memory_versions v ON v.memory_id=s.memory_id JOIN memories m ON m.id=v.revision_id
-        WHERE v.revision_id=? AND m.active''',(revision,)).fetchone()
-    if at is not None:
-        allowed={row[0] for row in db.execute("""SELECT s.message_id FROM sources s JOIN messages m
-                ON m.id=s.message_id WHERE s.memory_id=? AND julianday(m.created_at)<=julianday(?)""",(revision,at))}
-        facts=[f for f in facts if f['message_id'] in allowed]
-        current=db.execute("""SELECT s.* FROM plan_status s JOIN memory_versions v ON v.memory_id=s.memory_id
-            JOIN messages m ON m.id=s.message_id WHERE v.revision_id=? AND julianday(m.created_at)<=julianday(?)
-            ORDER BY m.created_at DESC,m.id DESC LIMIT 1""",(revision,at)).fetchone()
-    if current:
-        facts=[f for f in facts if f['relation']!='status']
-        facts.append(dict(subject='日程',relation='status',object=current['status'],
-                          message_id=current['message_id'],offset=0))
-        if quotes:
-            facts[-1]['quote']=current['quote']
-    return dict(status=row['status'] if row else 'pending',search_terms=json.loads(row['terms']) if row else [],facts=facts)
+    return load_representations(db, [revision], quotes=quotes, at=at)[revision]
 
 def version_info(db,revision):
     row=db.execute('SELECT memory_id,version FROM memory_versions WHERE revision_id=?',(revision,)).fetchone()
@@ -96,7 +130,7 @@ def excerpts(db,revision):
         return [dict(r) for r in db.execute("""SELECT id AS message_id,text AS quote FROM messages
             WHERE id=? AND usable AND role='user'""",(-revision,))]
     return [dict(r) for r in db.execute("""SELECT s.message_id,s.quote FROM sources s
-        JOIN readable_revisions a ON a.id=s.memory_id WHERE s.memory_id=? ORDER BY message_id""",(revision,))]
+        JOIN readable_revisions a ON a.id=s.memory_id WHERE s.memory_id=? ORDER BY message_id,s.rowid""",(revision,))]
 
 
 def source(db,revision):
@@ -106,7 +140,7 @@ def source(db,revision):
     return [dict(r) for r in db.execute("""SELECT s.message_id,s.quote,m.session,m.created_at,
        CASE WHEN k.active AND m.usable THEN m.text ELSE s.quote END AS text
        FROM sources s JOIN messages m ON m.id=s.message_id JOIN memories k ON k.id=s.memory_id
-       JOIN readable_revisions a ON a.id=k.id WHERE s.memory_id=? ORDER BY m.id""",(revision,))]
+       JOIN readable_revisions a ON a.id=k.id WHERE s.memory_id=? ORDER BY m.id,s.rowid""",(revision,))]
 
 def bubble_record(db,message):
     saved=db.execute('SELECT written,cited FROM bubble_details WHERE message_id=?',(message['id'],)).fetchone()

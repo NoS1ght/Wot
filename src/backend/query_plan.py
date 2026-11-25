@@ -3,6 +3,7 @@ import json
 import re
 from datetime import date, datetime, timezone, timedelta
 from . import representations as reps
+from .calendar_query import legacy_time
 
 OPS={'lookup','list','aggregate','relation','history','overview'}
 LOCAL=timezone(timedelta(hours=8))
@@ -96,7 +97,7 @@ def overview_scope(plan, rows, terms, ids, outcome):
     return (related,direct) if anchored else None
 
 
-def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cursor=0,*,review_scope=None):
+def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cursor=0,*,review_scope=None,commitment_checks=None):
     op=plan.get('operation')
     outcome=dict(answer_status='unknown',coverage='unknown',missing_facts=[],stop_reason='exhausted',
                  next_cursor=None,coverage_reasons=[],hits=[],operation=op)
@@ -132,7 +133,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
     if error:
         return unsupported(error)
     historical=op=='history' or mode in ('history','as_of') or (op=='aggregate' and filters.get('function')=='count_delays')
-    rows=[dict(r) for r in store.db.execute('SELECT m.* FROM memories m JOIN readable_revisions a ON a.id=m.id ORDER BY m.id')] if historical else store.memories()
+    rows=store.query_memories(historical)
     if mode=='as_of':
         if not isinstance(view,dict) or view.get('meaning')!='recorded' or not view.get('at'):
             return unsupported('as_of_requires_recorded_instant')
@@ -141,19 +142,25 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         latest={}
         for row in rows:
             if datetime.fromisoformat(row['created_at'])<=cutoff:
-                latest[reps.version_info(store.db,row['id'])['memory_id']]=row
+                latest[row['memory_id']]=row
         rows=list(latest.values())
     instant=cutoff.isoformat() if mode=='as_of' else None
+    representations = reps.load_representations(store.db, (r['id'] for r in rows), quotes=False, at=instant)
     terms=entity_terms(plan)
     ids={i for e in plan['entities'] if isinstance(e,dict) for i in [e.get('id'),*e.get('candidate_ids',[])] if type(i)==int}
     fields=plan['requested_fields']
     candidates=[]
+    unchecked=[]
+    unresolved_commitments=0
+    commitment_query=(op in ('list','aggregate') and mode=='current' and filters.get('relation')=='commitment'
+                      and bool(filters.get('subject')) and filters.get('object') in ('accepted','pending','declined'))
     scoped=[]
     uncertain=False
     matched_fact_ids={}
     for r in rows:
-        meta=store.time_details(r)
-        rep=reps.representation(store.db,r['id'],quotes=False,at=instant)
+        time_kind=r.pop('time_kind') or legacy_time(r['text'])[0]
+        has_source=r.pop('has_source')
+        rep=representations[r['id']]
         if not historical and op in ('list','aggregate') and filters.get('status')!='cancelled' and any(
                 f['relation']=='status' and f['object']=='cancelled' for f in rep['facts']):
             continue
@@ -165,9 +172,13 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                 intervals.append((recorded,recorded))
             else:
                 roles={'deadline','submission'} if role=='deadline' else {role}
-                if role=='event' or meta['time_kind'] in roles:
+                if role=='event' or time_kind in roles:
                     intervals.append((r['event_start'],r['event_end']))
-                for f in rep['facts']:
+                # For a dated current plan the authoritative event window binds
+                # an agenda query. Background facts can mention earlier dates.
+                date_bound=(op in ('list','aggregate') and not historical and r['state']=='plan'
+                            and r['event_start'] and role=='event')
+                for f in ([] if date_bound else rep['facts']):
                     t=f.get('time')
                     if isinstance(t,dict) and (role=='event' or t.get('role') in roles):
                         intervals.append((t.get('start'),t.get('end') or t.get('start')))
@@ -181,15 +192,14 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         focus=filters.get('time_kind')
         if focus:
             kinds={'deadline','submission'} if focus=='deadline' else {focus}
-            if meta['time_kind'] not in kinds and not any(f['relation'] in kinds for f in rep['facts']):
+            if time_kind not in kinds and not any(f['relation'] in kinds for f in rep['facts']):
                 continue
-        if not store.db.execute('SELECT 1 FROM sources WHERE memory_id=? LIMIT 1',(r['id'],)).fetchone():
+        if not has_source:
             continue
-        vi=reps.version_info(store.db,r['id'])
         subjects={f['subject'].casefold() for f in rep['facts']}
         objects={f['object'].casefold() for f in rep['facts']}
         aliases={v.strip().casefold() for v in rep['search_terms']}
-        direct=bool(subjects.intersection(terms) or vi['memory_id'] in ids or r['id'] in ids)
+        direct=bool(subjects.intersection(terms) or r['memory_id'] in ids or r['id'] in ids)
         named=direct or bool((objects | aliases).intersection(terms))
         matched=named or any(mentions_entity(r['text'],term) for term in terms)
         if filters.get('status') and not any(f['relation']=='status' and f['object']==filters['status'] and not f.get('negated') for f in rep['facts']):
@@ -198,12 +208,34 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         # Evaluate conjunctive fact predicates on the same fact before ranking.
         bound={k:filters[k].casefold() for k in ('subject','object','relation')
                if filters.get(k) and (k!='relation' or op!='relation')}
-        if bound and not any(all(f[k].casefold()==v for k,v in bound.items()) for f in rep['facts']):
+        if commitment_query:
+            if (terms or ids) and not matched:
+                continue
+            actor=bound['subject']
+            target=bound['object']
+            records=[f for f in rep['facts'] if f['subject'].casefold()==actor and f['relation']=='commitment']
+            if records:
+                values={f['object'].casefold() for f in records}
+                qualified=all(not any(f.get(k) for k in ('negated','condition','scope'))
+                              and f.get('certainty') not in ('tentative','unknown') for f in records)
+                if not qualified or len(values)!=1 or not values<={'accepted','pending','declined'}:
+                    unresolved_commitments+=1
+                    continue
+                if target not in values:continue
+            else:
+                verdict=(commitment_checks or {}).get((actor,target,r['id']))
+                if verdict!='match':
+                    if verdict!='other':
+                        unresolved_commitments+=1
+                        if verdict is None and len(unchecked)<12:
+                            unchecked.append(r['id'])
+                    continue
+        elif bound and not any(all(f[k].casefold()==v for k,v in bound.items()) for f in rep['facts']):
             uncertain |= rep['status']!='ready'
             continue
-        row=dict(r,**vi,as_of=instant,matched=matched,direct=direct,named=named,rep=rep)
+        row=dict(r,as_of=instant,matched=matched,direct=direct,named=named,rep=rep)
         scoped.append(row)
-        if ids and op in ('lookup','overview') and vi['memory_id'] not in ids and r['id'] not in ids:
+        if ids and op in ('lookup','overview') and r['memory_id'] not in ids and r['id'] not in ids:
             scoped.pop()
             continue
         if not terms and not ids or matched:
@@ -257,7 +289,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                 review_scope.intersection_update(allowed)
             exact={i:r for i,r in exact.items() if i in allowed}
             localized={i:r for i,r in localized.items() if i in allowed}
-        ranked,semantic=index.search(query,top_k=plan.get('_legacy_limit'),hybrid=hybrid,previous=previous,
+        ranked,semantic=index.search(query,hybrid=hybrid,previous=previous,
                                      allowed_ids=allowed,require_dated=plan.get('_require_dated',False),preselected_ids=direct_ids)
         by_id=limits(population)
         result_map={r['id']:by_id[r['id']] for r in ranked}
@@ -318,7 +350,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                     raw_only.append(dict(id=-msg['id'],memory_id=None,version=1,kind='source',state='fact',
                                          text=msg['text'],active=1,event_start=None,event_end=None))
         result=raw_only+result
-    unready=any(reps.representation(store.db,r['id'],quotes=False)['status']!='ready' for r in result)
+    unready=any(r.get('rep', {}).get('status')!='ready' for r in result)
     all_ids=[r['id'] for r in result]
     if op=='aggregate':
         method=filters.get('function','count')
@@ -356,7 +388,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         outcome['missing_facts'].append('只有弱候选，需要原句核验')
     elif result:
         outcome['answer_status']='found'
-    if not result:
+    if not result and not commitment_query:
         outcome['missing_facts'].extend(fields or terms or ['未找到匹配的原文'])
     if op in ('lookup','overview','relation') and fields:
         relations={f['relation'] for r in result for f in r.get('rep',{'facts':[]})['facts']
@@ -382,6 +414,9 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         reasons.append('尚未核验主题维度是否齐全')
     if unready and op in ('lookup','overview') and not outcome['missing_facts'] and structured and plan['completeness']=='sufficient':
         unready=any(r['rep']['status']!='ready' for r in structured)
+    if unresolved_commitments:
+        outcome['commitment_candidates']=unchecked
+        reasons.append(f'还有 {unresolved_commitments} 项缺少已核验的当事人承诺状态')
     if uncertain or unready:reasons.append('相关原文的结构化抽取尚不完整')
     if op=='relation' and frontier and filters.get('depth',1)>=2 and any(
             f['relation']==rel and not f.get('negated') and f['subject' if direction=='out' else 'object'].casefold() in frontier
@@ -390,6 +425,8 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
     if outcome['next_cursor'] is not None:reasons.append('仍有下一页')
     if semantic and plan['completeness']=='complete':reasons.append('语义召回不能证明已枚举全部匹配项')
     if outcome['missing_facts']:reasons.append('仍有字段或前提需要核验')
+    if commitment_query and not result and not reasons:
+        outcome['answer_status']='found'
     outcome.update(coverage='partial' if reasons else 'complete',hits=[r['id'] for r in page],
                    matched_count=len(all_ids),matched_facts=matched_fact_ids,exact_ids=[r['id'] for r in structured],
                    selection=semantic.get('selection','structured'),scoring=semantic)

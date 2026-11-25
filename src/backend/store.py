@@ -7,6 +7,11 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 
+SOURCE_TABLE = """CREATE TABLE IF NOT EXISTS sources(
+    memory_id INTEGER REFERENCES memories(id), message_id INTEGER REFERENCES messages(id),
+    quote TEXT NOT NULL, PRIMARY KEY(memory_id,message_id,quote))"""
+
+
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
@@ -50,9 +55,9 @@ class Store:
             reason TEXT NOT NULL DEFAULT '', supersedes INTEGER,
             content_hash TEXT NOT NULL);
         CREATE INDEX IF NOT EXISTS idx_memory_active ON memories(active,kind);
-        CREATE TABLE IF NOT EXISTS sources(
-            memory_id INTEGER REFERENCES memories(id), message_id INTEGER REFERENCES messages(id),
-            quote TEXT NOT NULL, PRIMARY KEY(memory_id,message_id));
+        CREATE INDEX IF NOT EXISTS idx_active_memory_hash ON memories(content_hash) WHERE active=1;
+        CREATE INDEX IF NOT EXISTS idx_active_memory_slot ON memories(slot) WHERE active=1 AND slot!='';
+        """ + SOURCE_TABLE + """;
         CREATE INDEX IF NOT EXISTS idx_sources_message ON sources(message_id);
         CREATE TABLE IF NOT EXISTS embeddings(
             memory_id INTEGER REFERENCES memories(id), model TEXT NOT NULL,
@@ -68,6 +73,21 @@ class Store:
         CREATE TABLE IF NOT EXISTS logs.turns(
             id INTEGER PRIMARY KEY, session TEXT, created_at TEXT, metrics TEXT NOT NULL);
         """ + SCHEMA + reps.SCHEMA + graph_review.SCHEMA)
+        self._upgrade_source_spans()
+
+    def _upgrade_source_spans(self):
+        def old_key():
+            return [r['name'] for r in self.db.execute('PRAGMA table_info(sources)') if r['pk']] == ['memory_id','message_id']
+
+        if old_key():
+            with self.db:
+                self.db.execute('BEGIN IMMEDIATE')
+                if old_key():  # Another connection may have upgraded while this one waited.
+                    self.db.execute('ALTER TABLE sources RENAME TO legacy_source_pairs')
+                    self.db.execute(SOURCE_TABLE)
+                    self.db.execute('INSERT INTO sources SELECT memory_id,message_id,quote FROM legacy_source_pairs ORDER BY rowid')
+                    self.db.execute('DROP TABLE legacy_source_pairs')
+                    self.db.execute('CREATE INDEX idx_sources_message ON sources(message_id)')
 
     def schedule_review(self, delay=60):
         with self.lock:
@@ -127,6 +147,15 @@ class Store:
     def memories(self):
         return [dict(r) for r in self.db.execute("SELECT * FROM memories WHERE active=1 ORDER BY id")]
 
+    def query_memories(self, historical):
+        """Read versions, indexed time roles and source presence together for one plan."""
+        visibility = ('JOIN readable_revisions a ON a.id=m.id' if historical else 'WHERE m.active=1')
+        return [dict(row) for row in self.db.execute(f"""
+            SELECT m.*, coalesce(v.memory_id,m.id) AS memory_id, coalesce(v.version,1) AS version,
+                   t.time_kind, EXISTS(SELECT 1 FROM sources s WHERE s.memory_id=m.id) AS has_source
+            FROM memories m LEFT JOIN memory_versions v ON v.revision_id=m.id
+            LEFT JOIN memory_times t ON t.memory_id=m.id {visibility} ORDER BY m.id""")]
+
     def time_details(self,row):
         saved=self.db.execute('SELECT time_kind,certainty FROM memory_times WHERE memory_id=?',(row['id'],)).fetchone()
         kind,certainty = saved if saved else legacy_time(row['text'])
@@ -163,8 +192,10 @@ class Store:
     def planning_history(self,session,limit=8):
         """Use derived context for earlier user turns; the chat screen still displays the originals."""
         rows=self.db.execute("""SELECT m.id,m.role,m.created_at,CASE WHEN m.role='assistant' THEN substr(m.text,1,1600)
-            ELSE coalesce((SELECT group_concat(k.text,'；') FROM sources s JOIN memories k ON k.id=s.memory_id
-                 JOIN readable_revisions a ON a.id=k.id WHERE s.message_id=m.id AND k.active),
+            ELSE coalesce((SELECT group_concat(text,'；') FROM (
+                SELECT k.text FROM sources s JOIN memories k ON k.id=s.memory_id
+                JOIN readable_revisions a ON a.id=k.id WHERE s.message_id=m.id AND k.active
+                GROUP BY k.id ORDER BY min(s.rowid))),
                  (SELECT details FROM logs.intent_details WHERE message_id=m.id),'先前对话') END AS text
             FROM messages m WHERE m.session=? AND m.usable ORDER BY m.id DESC LIMIT ?""",(session,limit)).fetchall()
         return [dict(r) for r in reversed(rows)]
@@ -176,7 +207,7 @@ class Store:
                    m.created_at,m.session
             FROM sources s JOIN messages m ON m.id=s.message_id
             JOIN memories k ON k.id=s.memory_id
-            WHERE s.memory_id=? AND k.active=1 ORDER BY m.id
+            WHERE s.memory_id=? AND k.active=1 ORDER BY m.id,s.rowid
         """, (memory_id,))]
 
     def _revoke(self, memory_ids=(), message_ids=(), reason="forgotten", source_quote=None):
@@ -232,6 +263,69 @@ class Store:
                 self.bump(privacy=True)
             return ids
 
+    @staticmethod
+    def _fingerprint(op):
+        data = {k: op[k] for k in ('kind', 'text', 'state', 'event_start', 'event_end', 'expires_at')}
+        return digest(json.dumps(data, ensure_ascii=False, sort_keys=True))
+
+    def _match_add(self, op, fingerprint, source_text):
+        """Return an equivalent active revision, or an unambiguous conflicting slot."""
+        incoming = op.get('facts') or []
+        terms = op.get('search_terms', [])
+        if not isinstance(terms, list) or not all(isinstance(term, str) for term in terms):
+            return None, None
+        if not isinstance(incoming, list) or not all(
+            isinstance(f, dict) and all(isinstance(f.get(k), str) and f[k].strip()
+                                        for k in ('subject', 'relation', 'object', 'quote'))
+            and f['quote'] in op['quote'] and f.get('verified', True) is True for f in incoming
+        ):
+            return None, None
+        keys = {reps.fact_key(f) for f in incoming}
+        scopes = {reps.fact_key(f, include_object=False) for f in incoming}
+        # Two undated accounts of an event can describe separate occurrences.
+        cross_summary = bool(incoming) and (op['kind'] == 'semantic' or bool(op['event_start']))
+        candidates = ['SELECT id FROM memories WHERE active=1 AND content_hash=?']
+        params = [fingerprint]
+        if cross_summary:
+            candidates.append('SELECT revision_id FROM memory_facts WHERE subject=? AND relation=? AND object=?')
+            params.extend(incoming[0][key] for key in ('subject', 'relation', 'object'))
+        if op['slot']:
+            candidates.append("SELECT id FROM memories WHERE active=1 AND slot!='' AND slot=?")
+            params.append(op['slot'])
+        rows = self.db.execute(f"""WITH candidates(id) AS ({' UNION '.join(candidates)})
+            SELECT m.id,m.text,t.time_kind,t.certainty,s.summary AS style
+            FROM candidates c JOIN memories m ON m.id=c.id
+            LEFT JOIN memory_times t ON t.memory_id=m.id LEFT JOIN styles s ON s.memory_id=m.id
+            WHERE m.active=1 AND (m.expires_at IS NULL OR julianday(m.expires_at)>julianday('now'))
+              AND m.kind=? AND m.state=? AND m.slot=? AND m.event_start IS ? AND m.event_end IS ?
+              AND m.expires_at IS ? ORDER BY (m.text=?) DESC,m.id""",
+            [*params, *(op[k] for k in ('kind', 'state', 'slot', 'event_start', 'event_end', 'expires_at', 'text'))]).fetchall()
+        stored = reps.load_representations(self.db, (row['id'] for row in rows), quotes=False)
+        conflicts = []
+        for row in rows:
+            if op['kind'] == 'episode':
+                timing = (row['time_kind'], row['certainty']) if row['time_kind'] else legacy_time(row['text'])
+                if timing != (op['time_kind'], op['certainty']):
+                    continue
+            mid = row['id']
+            old = stored[mid]
+            same_text = row['text'] == op['text']
+            if row['style'] == (op.get('style') or None):
+                if keys and old['status'] == 'ready':
+                    if (same_text or cross_summary) and keys == {reps.fact_key(f) for f in old['facts']}:
+                        return mid, None
+                elif same_text and self._same_source_wording(mid, op['quote'], source_text):
+                    # Legacy entries have no complete fact set; require the same source wording.
+                    return mid, None
+            if op['slot'] and not same_text:
+                if scopes == {reps.fact_key(f, include_object=False) for f in old['facts']}:
+                    conflicts.append(mid)
+        return None, conflicts[0] if len(conflicts) == 1 else None
+
+    def _same_source_wording(self, mid, quote, text):
+        return self.db.execute("""SELECT 1 FROM sources s JOIN messages m ON m.id=s.message_id
+            WHERE s.memory_id=? AND s.quote=? AND m.text=? LIMIT 1""", (mid, quote, text)).fetchone() is not None
+
     def validate(self, operations, user_text):
         if not isinstance(operations, list) or len(operations) > 1000:
             raise ValueError("operations 必须是数组，且不能超过 1000 项。")
@@ -246,6 +340,8 @@ class Store:
                 quote = op.get('quote')
                 if op.get('target_id') not in active or not isinstance(quote,str) or not quote.strip() or quote not in user_text:
                     raise ValueError('合并来源缺少有效目标或原文。')
+                if not self._same_source_wording(op['target_id'], quote, user_text):
+                    raise ValueError('LINK 需要相同原始消息和引文；新的措辞请用 ADD 提供事实与限定，交由存储层核对。')
                 clean.append(dict(action=action,target_id=op['target_id'],quote=quote) |
                              ({'intent_id':op['intent_id']} if op.get('intent_id') else {}))
                 continue
@@ -301,13 +397,6 @@ class Store:
             slot = op.get('slot','')
             if not isinstance(slot,str) or len(slot)>120:
                 raise ValueError("slot 无效。")
-            if action=='ADD' and slot:
-                prior = next((r for r in active.values() if r['slot']==slot),None)
-                if prior and prior['text']!=text.strip():
-                    if prior['id'] in touched:
-                        raise ValueError('本轮对同一属性给出了多种修改。')
-                    touched.add(prior['id'])
-                    item.update(action='UPDATE',target_id=prior['id'])
             if kind=='episode':
                 inferred_kind,inferred_certainty=legacy_time(text)
                 time_kind=op.get('time_kind') or inferred_kind
@@ -341,6 +430,13 @@ class Store:
                     raise ValueError("过期时间已经过去。")
             item['expires_at'] = expiry or None
             item.update(facts=op.get('facts'),search_terms=op.get('search_terms',[]))
+            if action == 'ADD' and slot:
+                _, conflict = self._match_add(item, self._fingerprint(item), user_text)
+                if conflict is not None:
+                    if conflict in touched:
+                        raise ValueError('本轮对同一属性给出了多种修改。')
+                    touched.add(conflict)
+                    item.update(action='UPDATE', target_id=conflict)
             clean.append(item)
         return clean
 
@@ -358,13 +454,14 @@ class Store:
             task_ops = [op for op in operations if isinstance(op,dict) and str(op.get('action')).startswith('TASK_')]
             if not independent_tasks and any(op['action']=='TASK_ASK' for op in task_ops):
                 task_ops = [op for op in task_ops if op['action']=='TASK_ASK']
-            operations = self.validate([op for op in operations if not (isinstance(op,dict) and str(op.get('action')).startswith('TASK_'))], confirmation['text'] if confirmation else text)
-            mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
+            memory_ops = [op for op in operations if not (isinstance(op,dict) and str(op.get('action')).startswith('TASK_'))]
             receipts = []
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
                 if expected_revision is not None and self.revision()!=expected_revision:
                     raise ValueError('条件核验后记忆已更新')
+                operations = self.validate(memory_ops, confirmation['text'] if confirmation else text)
+                mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
                 if source_message is not None and not self.db.execute(
                         "SELECT 1 FROM messages WHERE id=? AND session=? AND role='user' AND text=?",
                         (source_message,session,text)).fetchone():
@@ -411,7 +508,8 @@ class Store:
                 writes = False
                 for op in operations:
                     if op['action']=='LINK':
-                        self.db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?)',(op['target_id'],source,op['quote']))
+                        added = self.db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?)',(op['target_id'],source,op['quote']))
+                        writes |= added.rowcount > 0
                         receipts.append(dict(action='DEDUP',id=op['target_id']) |
                                         ({'intent_id':op['intent_id']} if op.get('intent_id') else {}))
                     if op['action']!='PLAN_STATUS':
@@ -427,17 +525,10 @@ class Store:
                 for op in operations:
                     if op['action'] not in ('ADD','UPDATE'):
                         continue
-                    fingerprint = digest(json.dumps({k:op[k] for k in ('kind','text','state','event_start','event_end','expires_at')}, ensure_ascii=False, sort_keys=True))
-                    duplicate = self.db.execute("SELECT id FROM memories WHERE active=1 AND content_hash=?", (fingerprint,)).fetchone()
-                    if duplicate and op.get('facts'):
-                        def signature(f):
-                            return json.dumps({k:v for k,v in f.items() if k not in ('message_id','offset','quote')},sort_keys=True,ensure_ascii=False)
-                        old=reps.representation(self.db,duplicate[0])
-                        if old['status']=='ready' and isinstance(op['facts'],list) and all(isinstance(f,dict) for f in op['facts']):
-                            if {signature(f) for f in old['facts']}!={signature(f) for f in op['facts']}:
-                                duplicate=None
-                    if duplicate and op['action']!='UPDATE':
-                        mid = duplicate[0]
+                    fingerprint = self._fingerprint(op)
+                    duplicate = self._match_add(op, fingerprint, text)[0] if op['action']=='ADD' else None
+                    if duplicate is not None:
+                        mid = duplicate
                         action = 'DEDUP'
                     else:
                         mid = self.db.execute("""INSERT INTO memories
@@ -445,7 +536,8 @@ class Store:
                             VALUES(?,?,?,?,?,?,?,?,?,?)""", (op['kind'],op['text'],op['slot'],op['state'],op['event_start'],op['event_end'],op['expires_at'],now(),op.get('target_id'),fingerprint)).lastrowid
                         writes = True
                         action = 'ADD' if op['action']=='ADD' else 'REPLACEMENT'
-                    self.db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid,source,op['quote']))
+                    added=self.db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid,source,op['quote']))
+                    writes |= added.rowcount > 0
                     if reps.persist(self.db,mid,source,text,op['quote'],op):
                         writes=True
                     if op['kind']=='episode':
@@ -453,7 +545,19 @@ class Store:
                     if op.get('style'):
                         self.db.execute('INSERT OR REPLACE INTO styles VALUES(?,?)',(mid,op['style']))
                     receipt=dict(action=action,id=mid,kind=op['kind'])
-                    if op.get('intent_id'):receipt['intent_id']=op['intent_id']
+                    if op.get('intent_id'):
+                        receipt['intent_id']=op['intent_id']
+                        # A memory can contain several validated assertion items. Only
+                        # acknowledge contributions whose facts exist in this revision.
+                        facts=op.get('facts') or []
+                        if any(f.get('basis_id')!=op['intent_id'] for f in facts if isinstance(f,dict)):
+                            stored={reps.fact_key(f) for f in reps.representation(self.db,mid,quotes=False)['facts']}
+                            basis={}
+                            for f in facts:
+                                if (isinstance(f,dict) and f.get('verified') is True and f.get('basis_id')
+                                        and isinstance(f.get('quote'),str) and f['quote'] and f['quote'] in op['quote']):
+                                    basis.setdefault(f['basis_id'],set()).add(reps.fact_key(f))
+                            receipt['covered_intents']=[k for k,values in basis.items() if values<=stored]
                     receipts.append(receipt)
                 if writes or mutating:
                     self.bump(privacy=mutating)

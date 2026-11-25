@@ -13,9 +13,9 @@ def main():
     reports=[]
     with tempfile.TemporaryDirectory() as tmp:
         store=Store(Path(tmp)/'live-check.db')
-        engine=Engine(store,Client(settings),settings.get('BGE_MODEL','BAAI/bge-small-zh-v1.5'))
+        engine=Engine(store,Client(settings))
         def run(session,text):
-            result=engine.turn(session,text,hybrid=True,top_k=10)
+            result=engine.turn(session,text,hybrid=True)
             reports.append({'input':text,'answer':result['answer'],'metrics':result['metrics'],
                             'kinds':[m['kind'] for m in result['memories']]})
             print(json.dumps({'input':text,'answer':result['answer'],'receipts':result['receipts']},ensure_ascii=False),flush=True)

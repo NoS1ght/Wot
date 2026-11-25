@@ -10,7 +10,7 @@ import numpy as np
 
 from v3.src.backend.engine import Engine
 from v3.src.backend.models import Client, clock
-from v3.src.backend.retrieval import Index, ordered
+from v3.src.backend.retrieval import Index, ORIGINAL_BGE, QWEN_MODEL, QWEN_QUERY_PREFIX, ordered
 from v3.src.backend.store import Store, digest
 
 
@@ -138,7 +138,7 @@ class MemoryTests(unittest.TestCase):
         for n in (91,90,89,88,87,86,85,60,59):
             value=str(n/100)
             self.store.commit('a',value,[fact(value)])
-        index=Index(self.store,embedder=Encoder())
+        index=Index(self.store,model=ORIGINAL_BGE,embedder=Encoder())
         rows,stats=index.search('xyz')
         self.assertEqual(len(rows),7)
         self.assertEqual(stats['cut_reason'],'score_drop')
@@ -147,6 +147,40 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(stats['cut_reason'],'all_zero')
         self.assertEqual(stats['fallback_ids'],[r['id'] for r in fallback])
         self.assertEqual(len(index.search('xyz',top_k=2)[0]),2)
+
+    def test_qwen_cosine_and_original_hybrid_use_separate_cached_vectors(self):
+        class Encoder:
+            def __init__(self):
+                self.texts = []
+            def encode(self, texts, **kwargs):
+                self.texts.extend(texts)
+                values = {'查询词': 0.3, '直接证据': 0.9, '间接证据': 0.8}
+                return [[score, (1 - score ** 2) ** 0.5] for score in
+                        (values.get(text, 1.0) for text in texts)]
+
+        for text in ('查询词', '直接证据', '间接证据'):
+            self.store.commit('s', text, [fact(text)])
+        qwen_encoder, bge_encoder = Encoder(), Encoder()
+        qwen = Index(self.store, embedder=qwen_encoder)
+        bge = Index(self.store, ORIGINAL_BGE, embedder=bge_encoder)
+        rows, metrics = qwen.search('查询词')
+        self.assertEqual([r['text'] for r in rows], ['直接证据', '间接证据', '查询词'])
+        self.assertEqual(qwen_encoder.texts[-1], QWEN_QUERY_PREFIX + '查询词')
+        self.assertEqual(metrics['scoring_profile'], 'dense-cosine')
+        self.assertTrue(all(r['bm25'] is None and r['strength'] == round(r['cosine'], 6)
+                            for r in metrics['distribution']))
+        fixed, boundary = qwen.search('查询词', top_k=1)
+        self.assertEqual(fixed[0]['text'], '直接证据')
+        self.assertAlmostEqual(boundary['last_cosine'], 0.9)
+        old, _ = bge.search('查询词', top_k=1)
+        self.assertEqual(old[0]['text'], '查询词')
+        self.assertTrue(bge_encoder.texts[-1].startswith('为这个句子'))
+        cached = dict(self.store.db.execute('SELECT model,count(*) FROM embeddings GROUP BY model'))
+        self.assertEqual(cached, {QWEN_MODEL: 3, ORIGINAL_BGE: 3})
+        again = Index(self.store, embedder=Encoder())
+        self.assertEqual(again.search('查询词')[1]['document_encodes'], 0)
+        lexical, _ = again.search('查询词', hybrid=False, top_k=1)
+        self.assertEqual(lexical[0]['text'], '查询词')
 
     def test_distribution_relative_cutoff(self):
         from v3.src.backend.retrieval import cutoff

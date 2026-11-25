@@ -66,6 +66,23 @@ class EvidenceTests(unittest.TestCase):
         self.assertIn('cancelled',[f['object'] for f in current['facts']])
         past=reps.representation(self.s.db,i,at=before)
         self.assertNotIn('cancelled',[f['object'] for f in past['facts']])
+    def test_structured_read_count_is_independent_of_rows_within_one_batch(self):
+        counts = []
+        for i in range(16):
+            self.write(f'库房设备 {i}', '库房', '库存', str(i))
+            if i not in (0, 15):
+                continue
+            statements = []
+            self.s.db.set_trace_callback(statements.append)
+            try:
+                rows, report = self.query('list', entities=['库房'])
+            finally:
+                self.s.db.set_trace_callback(None)
+            self.assertEqual([r['id'] for r in rows], list(range(1, i + 2)))
+            self.assertEqual(report['coverage'], 'complete')
+            counts.append(len(statements))
+        self.assertEqual(counts[0], counts[1])
+
     def test_page_ambiguity_unknown_operation(self):
         for x in ('甲','乙'):
             self.write(x+'需签字',x,'requires','签字')
@@ -89,17 +106,15 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(len(stats['steps']),2)
         self.assertIn(2,stats['steps'][1]['outcome']['exact_ids'])
 
-    def test_calibrated_budget_and_exact_override(self):
-        for i in range(12):
+    def test_old_read_caps_cannot_shorten_the_score_prefix(self):
+        for i in range(30):
             self.write(f'Atlas 计划第{i}项','Atlas','item',str(i))
-        with patch.dict('os.environ',{'MEMORY_SCORE_LOW':'0.99','MEMORY_SCORE_HIGH':'1'}):
-            low,stats=self.index.search('Atlas',hybrid=False)
-            self.assertEqual(len(low),3)
-            rows,r=self.query('lookup',entities=['Atlas'],requested_fields=['item'])
-            self.assertEqual(len(r['exact_ids']),12)
-        with patch.dict('os.environ',{'MEMORY_SCORE_LOW':'0','MEMORY_SCORE_HIGH':'0.01'}):
-            high,stats=self.index.search('Atlas',hybrid=False)
-            self.assertEqual(len(high),12)
+        with patch.dict('os.environ',{'MEMORY_DEFAULT_READ':'1','MEMORY_HIGH_READ':'2',
+                                     'MEMORY_SCORE_LOW':'0.99','MEMORY_SCORE_HIGH':'1'}):
+            rows,stats=self.index.search('Atlas',hybrid=False)
+            self.assertEqual((stats['cut_reason'],stats['natural_cut'],len(rows)),('no_drop',30,30))
+            _,report=self.query('lookup',entities=['Atlas'],requested_fields=['item'])
+            self.assertEqual(len(report['exact_ids']),30)
             self.assertIsNone(stats['distribution'][0]['cosine'])
 
     def test_nearby_turn_can_fill_field_only_inside_filtered_scope(self):
@@ -136,12 +151,11 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual(outcome['scoring']['cut_reason'],'score_drop')
         self.assertEqual(outcome['scoring']['candidates'],len(events+other_events))
         self.assertNotIn(unrelated,outcome['hits'])
-        # More strongly scoring events must not take a direct fact's place when space is tight.
         packets={r['id']:({'id':r['id']},{'label':f"M{r['id']}"}) for r in rows}
-        size=max(len(json.dumps(p,separators=(',',':')))+1 for _,p in packets.values())
-        evidence,_=arrange(packets,{'q':outcome['hits']},{'q':plan},{'q':outcome},
-                          [dict(intent_id='q',outcome=outcome)],size*2,len)
-        self.assertEqual({item['id'] for item,_ in evidence},set(direct))
+        evidence,_=arrange(packets,{'q':outcome['hits']},{'q':plan},[dict(intent_id='q',outcome=outcome)],len)
+        ordered=[item['id'] for item,_ in evidence]
+        self.assertEqual(set(ordered[:len(direct)]),set(direct))
+        self.assertEqual(set(ordered[len(direct):]),set(events))
 
     def test_entity_overview_requires_evidence_of_identity(self):
         alias='晚星'
@@ -157,14 +171,102 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn('overview_direct_ids',shared)
         self.assertEqual(shared['answer_status'],'ambiguous')
 
-    def test_budget_same_config_different_signal(self):
+    def test_planned_wording_finds_complementary_eligible_evidence(self):
+        seed=self.write('记录一次会议','团队','note','开会',kind='episode',state='plan')
+        extra=self.write('约在北站换乘','团队','place','北站',kind='episode',state='plan')
+        other=self.write('以前在南站换乘','团队','place','南站')
+        query=parse_plan(dict(operation='lookup',entities=['团队'],requested_fields=['交通'],
+                              filters={'state':'plan'},budget={'followups':1}))
+        query['_reformulation']='换乘安排'
+        def search(q,**options):
+            self.assertNotIn(other,options['allowed_ids'])
+            mid=seed if q=='怎么过去' else extra
+            return [dict(id=mid,score=.7)],dict(selection='adaptive')
+        class Review:
+            def review(self,p,outcome):
+                assert extra in outcome['alternative_hits']
+                return dict(action='verify',supports={'交通':[extra]})
+        with patch.object(self.index,'search',side_effect=search) as searcher:
+            rows,stats,_=run(self.s,self.index,Review(),query,'怎么过去',False,(),{},None,None)
+        self.assertEqual(searcher.call_count,2)
+        self.assertEqual({r['id'] for r in rows},{seed,extra})
+        self.assertEqual(stats['steps'][1]['phase'],'计划改写词补查')
+
+    def test_commitment_scopes_person_and_state_before_paging(self):
+        def write(title,actor,relation,value,day,**kwargs):
+            return self.write(title,actor,relation,value,kind='episode',state='plan',
+                event_start=day,event_end=day,**kwargs)
+        a=write('我已确认参观','用户','commitment','accepted','2099-03-05')
+        write('我还没答应聚餐','用户','commitment','pending','2099-03-03')
+        write('我谢绝了演讲邀请','用户','commitment','declined','2099-03-03')
+        other=write('周老师答应主持','周老师','commitment','accepted','2099-03-04')
+        legacy=write('我已答应交报告','用户','已答应提交','报告','2099-03-02')
+        loose=write('有空的话我愿意出席','用户','commitment','accepted','2099-03-03',qualifiers={'condition':'有空'})
+        class Checker:
+            def check_commitments(self,actor,value,records):
+                self.seen=[r['id'] for r in records]
+                return {other:'unknown',legacy:'match'}
+        checker=Checker()
+        p=parse_plan(dict(operation='list',filters=dict(state='plan',subject='用户',relation='commitment',object='accepted'),
+                     time_constraints=[dict(role='event',start='2099-03-01',end='2099-03-06')],
+                     budget=dict(followups=1,page_size=1)))
+        rows,stats,receipt=run(self.s,self.index,checker,p,'已确认的安排',False,(),{},None,None)
+        self.assertEqual(set(checker.seen),{other,legacy})
+        self.assertEqual([r['id'] for r in rows],[legacy])
+        self.assertEqual(receipt['coverage'],'partial')
+        self.assertEqual(receipt['next_cursor'],1)
+        rows,r=execute(self.s,self.index,p,'已确认的安排',False,(),{},None,None)
+        self.assertEqual([row['id'] for row in rows],[a])
+        self.assertNotIn(loose,r['commitment_candidates'])
+
+    def test_wider_candidate_requires_review_and_keeps_joint_evidence(self):
+        from v3.src.backend.evidence import arrange
+        from v3.src.backend.retrieval import tokenize
+        self.assertIn('delivery',tokenize('Deliveries'))
+        a=self.write('修理在新址进行','送修','地点','新址',kind='episode')
+        # A different session has the key to the reference; it is not adjacent.
+        raw='新址是东楼'
+        b=self.s.commit('另一场对话',raw,[dict(action='ADD',text=raw,quote=raw,kind='episode',
+            facts=[dict(subject='新址',relation='名称',object='东楼',quote=raw)])])[0][0]['id']
+        p=parse_plan(dict(operation='lookup',requested_fields=['交接地点'],budget={'followups':1}))
+        def search(q,**opts):
+            return [dict(id=a,score=.8)],dict(selection='adaptive',
+                distribution=[dict(id=a,strength=.8),dict(id=b,strength=.4)])
+        class Review:
+            def review(self,plan,feedback):
+                assert b in feedback['additional_candidates']
+                return dict(action='verify',supports={'交接地点':[a,b]},evidence_groups=[[a,b]])
+        with patch.object(self.index,'search',side_effect=search):
+            rows,stats,report=run(self.s,self.index,Review(),p,'在哪交接',False,(),{},None,None)
+        packets={r['id']:(dict(id=r['id']),dict(label=f"M{r['id']}",summary=r['text'])) for r in rows}
+        evidence,_=arrange(packets,{'root':[a,b]},{'root':p},stats['steps'],len)
+        self.assertEqual({item['id'] for item,_ in evidence},{a,b})
+        self.assertEqual({r['id'] for r in rows},{a,b})
+
+    def test_legacy_review_cannot_attribute_another_persons_commitment_to_user(self):
+        from v3.src.backend.models import Client
+        client=Client({})
+        records=[dict(id=5,facts=[dict(subject='同学',relation='答应主持',object='讨论会')])]
+        with patch.object(client,'call',return_value=(json.dumps(dict(rows=[dict(id=5,verdict='match',fact=0)])),{})):
+            self.assertEqual(client.check_commitments('用户','accepted',records),{5:'unknown'})
+
+    def test_list_credits_the_date_bounds_actually_in_the_packet(self):
+        from v3.src.backend.evidence import arrange
+        plan=parse_plan(dict(operation='list',requested_fields=['event_start','event_end','end_time']))
+        packet=dict(label='M1',summary='设备验收',event_start='2099-02-18',event_end='2099-02-18')
+        evidence,decisions=arrange({1:({'id':1},packet)},{'q':[1]},{'q':plan},[],len)
+        self.assertEqual([item['id'] for item,_ in evidence],[1])
+        self.assertEqual(decisions[0]['supports_fields']['q'],['event_end','event_start'])
+
+    def test_all_zero_retains_only_weak_fallback(self):
         for i in range(12):
             self.write(f'Atlas {i}', 'Atlas','item',str(i))
         with patch.dict('os.environ',{'MEMORY_SCORE_LOW':'0.01','MEMORY_SCORE_HIGH':'0.03'}):
             strong=self.index.search('Atlas',hybrid=False)[1]
             weak=self.index.search('nooverlap',hybrid=False)[1]
         self.assertGreater(strong['raw_peak'],weak['raw_peak'])
-        self.assertGreater(strong['read_limit'],weak['read_limit'])
+        self.assertEqual((weak['cut_reason'],weak['retained']),('all_zero',3))
+        self.assertEqual(len(weak['fallback_ids']),3)
         self.assertGreater(strong['retained'],weak['retained'])
 
     def test_filter_before_cut_and_cache_independence(self):
@@ -180,34 +282,29 @@ class EvidenceTests(unittest.TestCase):
         self.assertEqual([r['id'] for r in repeated],[r['id'] for r in rows])
         self.assertEqual(stats['k_fetch'],len(rows))
 
-    def test_field_budget_compression_and_shared_revision(self):
+    def test_full_packets_keep_shared_revision_once(self):
         from v3.src.backend.evidence import arrange
         packets={i:({'id':i},{'label':f'M{i}','facts':[dict(subject='样件',relation=field,object='甲')],
                                 'summary':'冗长背景'*100}) for i,field in ((1,'owner'),(2,'deadline'))}
         plans={k:parse_plan(dict(operation='lookup',requested_fields=fields))
                for k,fields in [('a',['owner','deadline']),('b',['owner'])]}
         groups={'a':[1,2],'b':[1]}
-        reports={k:{'answer_status':'found'} for k in plans}
         steps=[dict(intent_id=k,outcome=dict(hits=ids,matched_facts={i:[] for i in ids})) for k,ids in groups.items()]
-        evidence,log=arrange(packets,groups,plans,reports,steps,180,len)
+        evidence,log=arrange(packets,groups,plans,steps,len)
         self.assertEqual(len(evidence),2)
         self.assertEqual(log[0]['supports_fields'],{'a':['owner'],'b':['owner']})
-        self.assertTrue(all('summary' not in json.loads(block) for _,block in evidence))
-        reports['a']['answer_status']='conflict'
-        evidence,log=arrange(packets,groups,plans,reports,steps,90,len)
-        self.assertEqual(evidence,[])
-        self.assertTrue(all(d['exit_reason']=='evidence_budget' for d in log))
+        self.assertEqual([json.loads(block) for _,block in evidence],[p for _,p in packets.values()])
+        self.assertTrue(all(d['in_context'] for d in log))
 
-    def test_current_scores_take_both_places(self):
+    def test_current_scores_order_all_selected_packets(self):
         from v3.src.backend.evidence import arrange
         packets={i:({'id':i},{'label':f'M{i}','summary':'甲'}) for i in range(1,5)}
-        size=len(json.dumps(packets[1][1],ensure_ascii=False,separators=(',',':')))+1
         scores=[{'id':i,'strength':v} for i,v in ((3,.9),(4,.8),(1,.4),(2,.3))]
         for ids in ([1,2,3,4],[4,3,2,1]):
             step=dict(intent_id='q',outcome=dict(hits=ids,scoring={'distribution':scores}))
             picked,_=arrange({i:packets[i] for i in ids},{'q':ids},{'q':parse_plan({'operation':'lookup'})},
-                             {'q':{'answer_status':'found'}},[step],size*2,len)
-            self.assertEqual([item['id'] for item,_ in picked],[3,4])
+                             [step],len)
+            self.assertEqual([item['id'] for item,_ in picked],[3,4,1,2])
 
     def test_bubble_provenance_and_citations(self):
         i=self.write('仅工作时使用中文','我','language','中文')

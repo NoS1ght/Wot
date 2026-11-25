@@ -2,7 +2,7 @@
 import hashlib
 import os
 import re
-from .representations import representation
+from .representations import load_representations
 import time
 from functools import lru_cache
 
@@ -10,15 +10,42 @@ import numpy as np
 from rank_bm25 import BM25Plus
 
 
+QWEN_MODEL = 'Qwen/Qwen3-Embedding-0.6B'
+ORIGINAL_BGE = 'BAAI/bge-small-zh-v1.5'
+QWEN_QUERY_PREFIX = ('Instruct: Given a question about a conversation, retrieve passages '
+                     'that provide evidence to answer it.\nQuery:')
+BGE_QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：'
+
+
+def lexical_forms(word):
+    # Preserve literal names/codes. Add a common lexical key for regular plural
+    # forms so BM25 can match inflections without altering entity identity.
+    if len(word)>4 and word.isascii() and word.isalpha():
+        if word.endswith('ies'):
+            return (word,word[:-3]+'y')
+        if word.endswith(('ches','shes','sses','xes','zes')):
+            return (word,word[:-2])
+        if word.endswith('s') and not word.endswith(('ss','us','is','ous','ics')):
+            return (word,word[:-1])
+    return (word,)
+
+
 def tokenize(text):
     words = re.findall(r'[a-z0-9_]+|[\u4e00-\u9fff]', text.lower())
-    return words + [a+b for a,b in zip(words,words[1:]) if re.fullmatch(r'[\u4e00-\u9fff]{2}',a+b)] or ['<empty>']
+    tokens=[token for word in words for token in lexical_forms(word)]
+    return tokens + [a+b for a,b in zip(words,words[1:]) if re.fullmatch(r'[\u4e00-\u9fff]{2}',a+b)] or ['<empty>']
 
 
 @lru_cache(maxsize=2)
-def encoder(model):
-    from sentence_transformers import SentenceTransformer
-    return SentenceTransformer(model, device='cpu')
+def encoder(model, weights=None):
+    from sentence_transformers import SentenceTransformer, models
+    if model == QWEN_MODEL:
+        # A local snapshot may contain just the Transformer weights and tokenizer.
+        # Set the official last-token pooling explicitly even for those snapshots.
+        transformer = models.Transformer(weights or model)
+        pooling = models.Pooling(transformer.get_word_embedding_dimension(), pooling_mode='lasttoken')
+        return SentenceTransformer(modules=[transformer, pooling])
+    return SentenceTransformer(weights or model, device='cpu')
 
 
 def cutoff(values, gap_fraction=0.25, typical_multiple=2):
@@ -36,8 +63,12 @@ def cutoff(values, gap_fraction=0.25, typical_multiple=2):
 
 
 class Index:
-    def __init__(self, store, model='BAAI/bge-small-zh-v1.5', embedder=None):
+    def __init__(self, store, model=QWEN_MODEL, embedder=None):
         self.store, self.model, self.embedder = store, model, embedder
+        self.weights = model
+        if model == QWEN_MODEL and embedder is None:
+            from .models import config
+            self.weights = config().get('V3_QWEN_PATH') or model
         self.revision = -1
         self.rows, self.corpus = [], []
         self.bm25 = None
@@ -45,15 +76,18 @@ class Index:
         self.counts = {'document_encodes':0,'query_encodes':0,'bm25_rebuilds':0}
 
     def _encode(self, texts):
-        return np.asarray((self.embedder or encoder(self.model)).encode(texts, normalize_embeddings=True, show_progress_bar=False), dtype=np.float32)
+        embed = self.embedder or encoder(self.model, self.weights)
+        return np.asarray(embed.encode(texts, batch_size=4 if self.model == QWEN_MODEL else 32,
+                                      normalize_embeddings=True, show_progress_bar=False), dtype=np.float32)
 
     def sync(self, hybrid=True):
         self.store.expire()
         revision = self.store.revision()
         if revision != self.revision:
             self.rows = self.store.memories()
+            representations = load_representations(self.store.db, (row['id'] for row in self.rows), quotes=False)
             for row in self.rows:
-                rep=representation(self.store.db,row['id'],quotes=False)
+                rep=representations[row['id']]
                 parts=[row['text'],*rep['search_terms']]
                 parts.extend(' '.join(str(f[k]) for k in ('subject','relation','object','condition','scope') if f.get(k)) for f in rep['facts'])
                 row['index_text']=' '.join(parts)
@@ -77,6 +111,36 @@ class Index:
                     self.store.db.execute('INSERT OR REPLACE INTO embeddings VALUES(?,?,?,?)',(row['id'],self.model,row['content_hash'],blob))
                     persisted[row['id']] = {'vector':blob}
         self.matrix = np.stack([np.frombuffer(persisted[r['id']]['vector'],dtype=np.float32) for r in self.rows])
+
+    def _lexical_scores(self, query, eligible, similarities, *, adaptive):
+        tokens = tokenize(query)
+        token_set = set(tokens)
+        bm25 = self.bm25.get_scores(tokens)
+        lexical = sorted((i for i in eligible if token_set.intersection(self.corpus[i])),
+                         key=lambda i: (-bm25[i], self.rows[i]['id']))
+        rrf = {i: 1 / (60 + rank) for rank, i in enumerate(lexical, 1)}
+        if similarities is not None:
+            vector_order = sorted(eligible, key=lambda i: (-similarities[i], self.rows[i]['id']))
+            for rank, i in enumerate(vector_order, 1):
+                rrf[i] = rrf.get(i, 0) + 1 / (60 + rank)
+        strengths, raw, signals = {}, {}, {}
+        if adaptive:
+            # BM25Plus adds a constant even when a document has no matching terms.
+            baseline = self.bm25.delta * sum(self.bm25.idf.get(t, 0) for t in tokens)
+            peak = max((bm25[i] - baseline for i in lexical), default=0)
+            for i in eligible:
+                evidence = max(0, bm25[i] - baseline)
+                lexical_strength = evidence / peak if peak > 0 else 0
+                cosine = float(similarities[i]) if similarities is not None else None
+                strengths[i] = lexical_strength
+                raw[i] = float(evidence / (1 + evidence))
+                if cosine is not None:
+                    vector_strength = max(0, (cosine - 0.45) / 0.55)
+                    strengths[i] = max(vector_strength, 0.7 * lexical_strength + 0.3 * vector_strength)
+                    raw[i] = (raw[i] + max(0, cosine)) / 2
+                signals[i] = dict(bm25=float(bm25[i]), cosine=cosine, raw_fusion=raw[i],
+                                  rrf=round(rrf.get(i, 0), 6))
+        return rrf, strengths, raw, signals
 
     def search(self, query, top_k=None, hybrid=True, kind=None, start=None, end=None, previous=(), require_dated=False, allowed_ids=None, preselected_ids=()):
         began = time.perf_counter()
@@ -102,87 +166,61 @@ class Index:
                 return [], {'selection':'adaptive' if top_k is None else 'fixed_limit',
                             'candidates':0,'retained':0,'k_fetch':0,'exhausted':True,'stop_reason':'exhausted','cut_reason':'no_candidates',
                             'retrieval_ms':(time.perf_counter()-began)*1000, **{k:self.counts[k]-before[k] for k in before}}
-            query_tokens = tokenize(query)
-            lexical_scores = self.bm25.get_scores(query_tokens)
-            lexical = sorted((i for i in eligible if set(query_tokens)&set(self.corpus[i])), key=lambda i:(-lexical_scores[i],self.rows[i]['id']))
-            scores = {}
-            for rank,i in enumerate(lexical,1):
-                scores[i] = 1/(60+rank)
+            dense_only = hybrid and self.model == QWEN_MODEL
+            similarities = None
             if hybrid:
-                q = self._encode(['为这个句子生成表示以用于检索相关文章：'+query])[0]
+                prefix = QWEN_QUERY_PREFIX if dense_only else BGE_QUERY_PREFIX
+                q = self._encode([prefix + query])[0]
                 self.counts['query_encodes'] += 1
                 similarities = self.matrix @ q
-                for rank,i in enumerate(sorted(eligible,key=lambda i:(-similarities[i],self.rows[i]['id'])),1):
-                    scores[i] = scores.get(i,0)+1/(60+rank)
-            metrics = {'candidates':len(scores),'selection':'fixed_limit','cut_reason':'limit'}
+
+            # Both profiles share the eligibility, natural cutoff and weak fallback below.
+            if dense_only:
+                scores = {i: float(similarities[i]) for i in eligible}
+                strengths = scores
+                raw_scores = scores
+                signals = {i: dict(cosine=s, bm25=None, raw_fusion=None, rrf=None)
+                           for i, s in scores.items()} if top_k is None else {}
+                profile = 'dense-cosine'
+            else:
+                scores, strengths, raw_scores, signals = self._lexical_scores(
+                    query, eligible, similarities, adaptive=top_k is None)
+                profile = 'bm25-saturation-cosine-v1' if hybrid else 'bm25'
+            metrics = dict(candidates=len(scores), selection='fixed_limit', cut_reason='limit',
+                           scoring_profile=profile, embedding_model=self.model if hybrid else None)
             if top_k is None:
-                # BM25Plus gives every document a constant delta for known query terms.
-                # Remove that baseline before comparing lexical evidence across documents.
-                baseline = self.bm25.delta * sum(self.bm25.idf.get(t,0) for t in query_tokens)
-                peak = max((lexical_scores[i]-baseline for i in lexical),default=0)
-                strengths = {}
-                for i in eligible:
-                    lexical_strength = max(0,lexical_scores[i]-baseline)/peak if peak>0 else 0
-                    if hybrid:
-                        # Compare distances on actual signal values; RRF only carries ranks.
-                        vector_strength = max(0,(float(similarities[i])-0.45)/0.55)
-                        strengths[i] = max(vector_strength,0.7*lexical_strength+0.3*vector_strength)
-                    else:
-                        strengths[i] = lexical_strength
                 score_order=sorted(eligible,key=lambda i:(-strengths[i],self.rows[i]['id']))
                 # Direct overview facts are assembled separately. Find the gap
                 # only among the remaining entity-linked candidates.
                 by_strength=[i for i in score_order if self.rows[i]['id'] not in preselected_ids]
                 natural,reason = cutoff([strengths[i] for i in by_strength],
                     float(os.getenv('MEMORY_GAP_FRACTION','0.25')),float(os.getenv('MEMORY_GAP_MULTIPLE','2')))
-                raw_fusion={i:(max(0,lexical_scores[i]-baseline)/(1+max(0,lexical_scores[i]-baseline))+
-                              (max(0,float(similarities[i])) if hybrid else 0))/(2 if hybrid else 1) for i in eligible}
-                raw_peak=max((raw_fusion[i] for i in by_strength),default=0)
-                read_limit=int(os.getenv('MEMORY_DEFAULT_READ','8'))
-                low,high=os.getenv('MEMORY_SCORE_LOW'),os.getenv('MEMORY_SCORE_HIGH')
-                if low is not None and high is not None and float(low)<float(high):
-                    if raw_peak<=float(low):
-                        read_limit=3
-                    elif raw_peak>=float(high):
-                        read_limit=int(os.getenv('MEMORY_HIGH_READ','24'))
-                supplemental_order=by_strength
-                if natural>read_limit:
-                    # Spend surplus semantic capacity on distinct evidence.
-                    seen=set()
-                    diverse=[]
-                    for i in by_strength[:natural]:
-                        signature=self.rows[i]['index_text'].strip().casefold()
-                        if signature not in seen:
-                            diverse.append(i)
-                            seen.add(signature)
-                    diverse_set=set(diverse)
-                    by_strength=diverse+[i for i in by_strength if i not in diverse_set]
-                metrics.update(raw_peak=raw_peak,read_limit=read_limit,scoring_profile='bm25-saturation-cosine-v1')
-                count = min(len(by_strength),max(3,min(read_limit,natural)))
+                metrics['raw_peak'] = max((raw_scores[i] for i in by_strength), default=0)
+                count = min(len(by_strength),max(3,natural))
                 ranked = by_strength[:count]
                 weak = set(by_strength[natural:count])
                 metrics['boundary'] = {
                     'last': float(strengths[ranked[-1]]) if ranked else None,
                     'next': float(strengths[by_strength[count]]) if count < len(by_strength) else None,
                     'fallback_scores': [float(strengths[i]) for i in ranked if i in weak],
-                    'diversified': by_strength != supplemental_order,
+                    'diversified': False,
                 }
                 if not ranked:
                     metrics.pop('boundary')
                     reason='no_candidates'
                 metrics.update(selection='adaptive',cut_reason=reason,candidates=len(by_strength),
                                natural_cut=natural,retained=count,k_fetch=count,eligible=len(by_strength),
-                               exhausted=count==len(by_strength),stop_reason='exhausted' if count==len(by_strength) else ('read_limit' if natural>read_limit else reason),fallback_ids=[self.rows[i]['id'] for i in ranked if i in weak],
+                               exhausted=count==len(by_strength),stop_reason='exhausted' if count==len(by_strength) else reason,fallback_ids=[self.rows[i]['id'] for i in ranked if i in weak],
                                distribution=[{'id':self.rows[i]['id'],'strength':round(float(strengths[i]),6),
-                                              'bm25':float(lexical_scores[i]),'cosine':float(similarities[i]) if hybrid else None,
-                                              'raw_fusion':float(raw_fusion[i]),'rrf':round(scores.get(i,0),6)} for i in score_order])
+                                              **signals[i]} for i in score_order])
             else:
                 ordered_scores=sorted(scores,key=lambda i:(-scores[i],self.rows[i]['id']))
                 ranked=ordered_scores[:top_k]
                 metrics.update(retained=len(ranked),k_fetch=len(ranked),exhausted=len(ranked)==len(scores),
                                stop_reason='exhausted' if len(ranked)==len(scores) else 'fixed_limit')
-                metrics['last_rrf']=scores[ranked[-1]] if ranked else None
-                metrics['next_rrf']=scores[ordered_scores[len(ranked)]] if len(ranked)<len(ordered_scores) else None
+                metric = 'cosine' if dense_only else 'rrf'
+                metrics['last_' + metric] = scores[ranked[-1]] if ranked else None
+                metrics['next_' + metric] = scores[ordered_scores[len(ranked)]] if len(ranked)<len(ordered_scores) else None
             result = [{**self.rows[i],'score':round(scores.get(i,0),6)} for i in ranked]
         return result, {**metrics, 'retrieval_ms':round((time.perf_counter()-began)*1000,2), **{k:self.counts[k]-before[k] for k in before}}
 

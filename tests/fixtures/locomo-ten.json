@@ -1,0 +1,106 @@
+{
+  "dataset": "LoCoMo",
+  "source": "https://github.com/snap-research/LoCoMo",
+  "sample_id": "conv-50",
+  "seed": 2108917509,
+  "description": "Python QA indices are zero-based. Gold evidence belongs only to evaluation; keep it out of retrieval and prompt construction.",
+  "cases": [
+    {
+      "qa_index": 11,
+      "question": "What mishaps has Calvin run into?",
+      "reference": "flooding of his mansion, car accident",
+      "evidence": [
+        "D6:1",
+        "D9:1"
+      ],
+      "split": "development"
+    },
+    {
+      "qa_index": 156,
+      "question": "Where did Dave take a stunning photo of a waterfall?",
+      "reference": "Nearby park",
+      "evidence": [
+        "D30:15"
+      ],
+      "split": "development"
+    },
+    {
+      "qa_index": 109,
+      "question": "What is Calvin excited about after the tour?",
+      "reference": "exploring and growing his brand",
+      "evidence": [
+        "D18:7"
+      ],
+      "split": "development"
+    },
+    {
+      "qa_index": 0,
+      "question": "When did Calvin first travel to Tokyo?",
+      "reference": "between 26 March and 20 April 2023",
+      "evidence": [
+        "D3:1"
+      ],
+      "split": "development"
+    },
+    {
+      "qa_index": 12,
+      "question": "When was Calvin's concert in Tokyo?",
+      "reference": "last week of May 2023",
+      "evidence": [
+        "D6:11",
+        "D7:1"
+      ],
+      "split": "development"
+    },
+    {
+      "qa_index": 22,
+      "question": "Does Calvin want to expand his brand?",
+      "reference": "yes",
+      "evidence": [
+        "D12:11",
+        "D18:7"
+      ],
+      "split": "development"
+    },
+    {
+      "qa_index": 102,
+      "question": "Where did Calvin start shooting a video for his new album?",
+      "reference": "Miami",
+      "evidence": [
+        "D16:8"
+      ],
+      "split": "holdout"
+    },
+    {
+      "qa_index": 30,
+      "question": "What kind of music does Dave listen to?",
+      "reference": "classic rock, Japanese music",
+      "evidence": [
+        "D2:10",
+        "D28:40",
+        "D10:11"
+      ],
+      "split": "holdout"
+    },
+    {
+      "qa_index": 61,
+      "question": "How long did Dave's work on the Ford Mustang take?",
+      "reference": "nearly two months",
+      "evidence": [
+        "D14:11",
+        "D20:1",
+        "D21:4"
+      ],
+      "split": "holdout"
+    },
+    {
+      "qa_index": 7,
+      "question": "Does Dave's shop employ a lot of people?",
+      "reference": "Yes",
+      "evidence": [
+        "D4:17"
+      ],
+      "split": "holdout"
+    }
+  ]
+}

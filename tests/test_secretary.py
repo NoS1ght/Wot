@@ -82,6 +82,41 @@ class SecretaryTests(unittest.TestCase):
         self.assertIn('已取消',self.turn('取消提醒 #1',dict(action='TASK_CANCEL',id=1))['answer'])
         self.assertEqual(tasks(self.store.db),[])
 
+    def test_reminders_with_identical_titles_and_times_keep_their_own_plans(self):
+        ids=[]
+        for title in ('工作坊','研讨课'):
+            r,_=self.store.commit('s',title,[dict(action='ADD',kind='episode',state='plan',text=title,quote=title)])
+            ids.append(r[0]['id'])
+        for linked in [ids[0],ids[1],None,ids[1]]:
+            op=dict(self.create_reminder,title='带材料')
+            if linked is not None:op['plan_id']=linked
+            self.store.commit('s','提醒我',[op])
+        self.assertEqual(len(tasks(self.store.db)),3)
+        self.store.commit('s','取消工作坊',[dict(action='PLAN_STATUS',target_id=ids[0],status='cancelled',quote='取消工作坊')])
+        self.assertEqual([r['id'] for r in tasks(self.store.db)],[2,3])
+
+    def test_relative_reminder_requires_one_plan_even_when_deadlines_match(self):
+        from v3.src.backend.secretary import apply_after_lookup
+        ids=[]
+        for title in ('采购表','签到表'):
+            raw=title+'在2099-03-03 10:00截止'
+            receipts,_=self.store.commit('seed',raw,[dict(action='ADD',kind='episode',state='plan',text=raw,
+                quote=raw,event_start='2099-03-03',event_end='2099-03-03',time_kind='deadline',certainty='confirmed',
+                facts=[dict(subject=title,relation='deadline',object='2099-03-03',quote=raw)])])
+            ids.append(receipts[0]['id'])
+        op=dict(action='TASK_CREATE',title='提醒交表',offset_minutes=-30)
+        reports={'q':dict(answer_status='found',coverage='complete')}
+        def apply(action,targets):
+            return apply_after_lookup(self.store,'s',action,['q'],reports,[dict(intent_id='q',outcome={'exact_ids':targets})])
+        self.assertEqual(apply(op,ids)['action'],'TASK_ASK')
+        self.assertEqual(tasks(self.store.db),[])
+        self.assertEqual(apply(op,ids[:1])['action'],'TASK_CREATE')
+        self.assertEqual(apply(dict(op,action='TASK_MOVE',id=1),ids[1:])['action'],'TASK_MOVE')
+        self.store.commit('s','取消采购表',[dict(action='PLAN_STATUS',target_id=ids[0],status='cancelled',quote='取消采购表')])
+        self.assertEqual(len(tasks(self.store.db)),1)
+        self.store.commit('s','取消签到表',[dict(action='PLAN_STATUS',target_id=ids[1],status='cancelled',quote='取消签到表')])
+        self.assertEqual(tasks(self.store.db),[])
+
     def test_background_delivery_after_restart(self):
         when = datetime.now(LOCAL)+timedelta(days=1)
         self.turn('明天 09:00 提醒我交周报',self.create_reminder)

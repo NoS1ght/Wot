@@ -1,2 +1,7 @@
-# 使用与旧版相同的环境，不额外安装框架。
--r ../requirements.txt
+streamlit==1.41.1
+sentence-transformers==3.4.1
+transformers==4.51.3
+rank-bm25==0.2.2
+python-dotenv==1.0.1
+numpy>=1.24,<2
+requests>=2.28,<3

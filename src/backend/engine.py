@@ -9,8 +9,8 @@ import time
 from .query_plan import parse_plan, execute
 from .calendar_query import calendar_window, calendar_question, requested_kind
 from .secretary import profile, tasks, apply_after_lookup
-from .models import ANSWER, clock, forgetting, model_calls, turn_clock
-from .retrieval import Index
+from .models import ANSWER, AnswerCapacityError, answer_output_reserve, clock, forgetting, model_calls, turn_clock
+from .retrieval import Index, QWEN_MODEL
 
 
 def standalone_episode(op, references):
@@ -30,15 +30,16 @@ def standalone_episode(op, references):
 
 
 class Engine:
-    def __init__(self, store, client, model='BAAI/bge-small-zh-v1.5', embedder=None):
+    def __init__(self, store, client, model=QWEN_MODEL, embedder=None):
         self.store, self.client = store, client
         self.index = Index(store,model,embedder)
 
     def turn(self, session, text, previous=(), hybrid=True, top_k=None, strategy='stable', start=None, end=None, progress=lambda stage: None):
+        """Answer retrieval is adaptive; top_k remains an accepted legacy argument."""
         began = time.perf_counter()
         stage_start = began
         stage = '等待处理'
-        trace={'input':text,'model_calls':[], 'stage_times':[]}
+        trace={'input':text,'model_calls':[], 'stage_times':[], 'embedding_model':self.index.model if hybrid else None}
         def advance(label):
             nonlocal stage,stage_start
             current=time.perf_counter()
@@ -51,7 +52,7 @@ class Engine:
             clock_token=turn_clock.set(datetime.now(timezone.utc))
             token=model_calls.set(trace['model_calls'])
             try:
-                return self._turn(session,text,previous,hybrid,top_k,strategy,start,end,trace,advance)
+                return self._turn(session,text,previous,hybrid,strategy,start,end,trace,advance)
             except Exception as exc:
                 trace['error_type']=type(exc).__name__
                 trace.update(error_stage=stage,error_message=str(exc)[:500])
@@ -107,7 +108,7 @@ class Engine:
         self.store.log_metrics(session,metrics,None if mutated else trace)
         return dict(answer=result,memories=[],ids=[],receipts=receipts,messages=[],metrics=metrics,mutated=mutated,epoch=self.store.epoch())
 
-    def _turn(self,session,text,previous,hybrid,top_k,strategy,start,end,trace,progress):
+    def _turn(self,session,text,previous,hybrid,strategy,start,end,trace,progress):
         if not text.strip() or len(text)>6000:
             raise ValueError('请输入 1～6000 字符。')
         began = time.perf_counter()
@@ -127,7 +128,7 @@ class Engine:
                         confirmation=self._confirm_pending(session,pair[1],dict(trace))
                         if confirmation is not None:
                             # Both are durable turns. The response to this request includes both receipts.
-                            remaining=self._turn(session,pair[2],(),hybrid,top_k,strategy,start,end,trace,progress)
+                            remaining=self._turn(session,pair[2],(),hybrid,strategy,start,end,trace,progress)
                             remaining['answer']=confirmation['answer']+'\n\n'+remaining['answer']
                             remaining['receipts']=confirmation['receipts']+remaining['receipts']
                             remaining['mutated'] |= confirmation['mutated']
@@ -143,9 +144,11 @@ class Engine:
             trail = []
             def record(stage,rows,stats=None):
                 summary = recall_summary(stats,len(rows)) if stats and stats.get('selection')=='adaptive' else ''
-                if stats and stats.get('last_rrf') is not None:
-                    following=stats.get('next_rrf')
-                    summary=f"入选边界 RRF {stats['last_rrf']:.4f}"+(f'，下一条 {following:.4f}' if following is not None else '，已到末条')
+                if stats and stats.get('selection') == 'fixed_limit':
+                    metric = 'cosine' if stats.get('scoring_profile') == 'dense-cosine' else 'rrf'
+                    last, following = stats.get('last_' + metric), stats.get('next_' + metric)
+                    if last is not None:
+                        summary=f"入选边界 {metric} {last:.4f}"+(f'，下一条 {following:.4f}' if following is not None else '，已到末条')
                 trail.append(dict(stage=stage,count=len(rows),ids=[r['id'] for r in rows],summary=summary))
             trace_epoch=self.store.epoch()
             maintenance = [i for i in items if i.get('purpose') in ('update','progress','cancel','forget')]
@@ -219,6 +222,7 @@ class Engine:
                 if any(k in blocked for k in item.get('depends_on',[])):
                     blocked.add(item['id'])
             operations=[o for o in operations if o.get('intent_id') not in blocked]
+            trace['planned_operations']=[op for m in managers for op in m.get('planned_operations',[])]
             trace['operation_repairs']=[repair for m in managers for repair in m.get('operation_repairs',[])]
             trace['plan_repairs']=[repair for m in managers for repair in m.get('plan_repairs',[])]
             trace['validation_failures']=failures
@@ -274,11 +278,12 @@ class Engine:
                     operations=[op for op in operations if op not in group]
                     note=next((q for q in questions if q),None)
                     maintenance_notes.append(note or ('我找到了多个可能的条目：'+options(targets)+'。你指的是哪一项？' if len(targets)>1 else '我在记忆里没找到对应的那一项。能再给我一点信息吗？'))
-            prior_slots={r['slot']:r for r in all_rows if r['slot'] and r['active']}
+            prior_slots={r['slot'] for r in all_rows if r['slot'] and r['active']}
             for op in operations[:]:
                 if item_map.get(op.get('intent_id'),{}).get('purpose')=='assert':
-                    prior=prior_slots.get(op.get('slot'))
-                    if op['action']=='UPDATE' or (op['action']=='ADD' and prior and prior['text']!=op['text']):
+                    replaces_slot = (op['action']=='ADD' and op.get('slot') in prior_slots
+                                     and self.store.validate([op],text)[0]['action']=='UPDATE')
+                    if op['action']=='UPDATE' or replaces_slot:
                         maintenance_notes.append('这项信息和已有记录不同，是否要更正原记录？')
                         operations.remove(op)
             maintenance_notes.extend(op.get('question','请确认要修改的条目。') for op in operations if op['action']=='MEMORY_ASK')
@@ -371,6 +376,8 @@ class Engine:
                 trail=[dict(stage=s['stage'].split(' · ')[0],count=s['count'],ids=[],summary='维护前的来源快照已清理') for s in trail]
             fulfilled = {op.get('intent_id') for op in operations if not op['action'].startswith('TASK_')}
             saved_assertions={r['intent_id'] for r in receipts if r.get('intent_id') and r['action'] in ('ADD','DEDUP')}
+            saved_assertions.update(k for r in receipts for k in r.get('covered_intents',[]))
+            fulfilled.update(saved_assertions)
             fulfilled.update(r['intent_id'] for r in receipts if r.get('intent_id') and
                              r['action'] in ('TASK_CREATE','TASK_MOVE','TASK_CANCEL','TASK_LIST'))
             user_message=self.store.db.execute("SELECT id FROM messages WHERE session=? AND role='user' ORDER BY id DESC LIMIT 1",(session,)).fetchone()[0]
@@ -435,6 +442,9 @@ class Engine:
                         receipts.extend(extra)
                         fulfilled.add(op['intent_id'])
                         saved_assertions.update(r['intent_id'] for r in extra if r.get('intent_id') and r['action'] in ('ADD','DEDUP'))
+                        for receipt in extra:
+                            saved_assertions.update(receipt.get('covered_intents',[]))
+                        fulfilled.update(saved_assertions)
                         mutated |= changed
                 if not valid:
                     receipts.append(dict(action='TASK_ASK',intent_id=item['id'],
@@ -445,7 +455,10 @@ class Engine:
             trace['receipts']=receipts
             # 维护已提交；后续接口失败不能回滚已经承诺的遗忘。
             try:
-                receipt_only = mutated or (not ranges and any(r['action'].startswith('TASK_') for r in receipts))
+                saved_only=(queries==[] and bool(items) and all(i['kind']=='memory' and i.get('purpose')=='assert'
+                    and i['id'] in saved_assertions for i in items) and
+                    re.match(r'^\s*(?:请|麻烦)?(?:你)?(?:帮我)?(?:记住|记一下|记下来|记录一下|记下)',text))
+                receipt_only = saved_only or mutated or (not ranges and any(r['action'].startswith('TASK_') for r in receipts))
                 if queries is not None:
                     receipt_only = not queries and (receipt_only or any(r['action']=='PLAN_STATUS' for r in receipts))
                 if receipt_only:
@@ -489,7 +502,7 @@ class Engine:
                 else:
                     progress('检索模块 · 检索相关记忆')
                     plan=parse_plan(dict(operation='lookup',budget={'followups':0}))
-                    plan.update(_current_message=user_message,_legacy_limit=top_k,_require_dated=require_dated)
+                    plan.update(_current_message=user_message,_require_dated=require_dated)
                     selected,search_metrics,report=run_plan(self.store,self.index,self.client,plan,lookup,hybrid,
                         previous,clock(),start,end)
                     trace['compatibility_query']=report
@@ -512,7 +525,6 @@ class Engine:
                 elif not receipt_only and not steps:
                     record('回答检索 · '+lookup,selected,search_metrics)
                 progress('上下文模块 · 整理证据与操作回执')
-                evidence = []
                 packets={}
                 groups={}
                 plans={}
@@ -526,9 +538,7 @@ class Engine:
                 for step in steps:
                     key=step.get('intent_id','root')
                     if key in plans:
-                        group=groups.setdefault(key,[])
-                        group.extend(i for i in step['outcome']['hits'] if i not in group)
-                budget=min(4000,sum(p['budget'].get('tokens',4000) for p in plans.values())) if plans else 4000
+                        groups.setdefault(key,set()).update(step['outcome']['hits'])
                 for row in selected:
                     mid=row['id']
                     version=reps.version_info(self.store.db,mid)
@@ -579,13 +589,13 @@ class Engine:
                     packets[mid]=(item,packet)
                 search_metrics['source_reads']=[dict(ids=s['ids'],reason=s['stage'],detail=s.get('summary',''))
                     for s in trail if s['stage'].startswith(('原文核验','读取来源'))]
-                trace.update(retrieval=search_metrics,evidence_ids=[item['id'] for item,_ in evidence])
+                trace.update(retrieval=search_metrics,evidence_ids=[])
                 # history 是本轮写入前的快照。
                 fresh_history = [] if mutated or queries else history
                 personality, learned = profile(self.store.db)
                 guidance = json.dumps({'长期风格':personality,'学习到的交流偏好':learned},ensure_ascii=False)
                 messages = [{'role':'system','content':ANSWER+'\n以下配置仅用于措辞。事实、操作和引用以证据和程序回执为准。\n'+guidance},
-                            {'role':'system','content':'记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)}]
+                            {'role':'system','content':''}]
                 for h in fresh_history:
                     messages.append({'role':h['role'],'content':h['text']})
                 answer_text = '\n'.join(item['quote'] for item in items if item['kind']=='query') if mutated and queries else text
@@ -599,8 +609,7 @@ class Engine:
                 answer_receipts=[r for r in receipts if r['action']=='QUERY_RESULT' and r.get('answer_status')!='unsupported'] if split_reply else receipts
                 if 'compatibility_query' in trace:
                     answer_receipts=[*answer_receipts,trace['compatibility_query']]
-                messages.append({'role':'user','content':answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)
-                                 +'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)})
+                messages.append({'role':'user','content':''})
                 if split_reply:
                     messages[0]['content'] += '\n只处理末条消息列出的提问。写入和维护的确认及追问由程序单独呈现，不要重复总结操作。'
                 unsupported = [r for r in receipts if r.get('answer_status')=='unsupported']
@@ -619,46 +628,35 @@ class Engine:
                 tokenizer=request_tokenizer(settings.get('ANSWER_MODEL',''),settings.get('ANSWER_TOKENIZER_PATH'))
                 def count(value):
                     return len(tokenizer.encode(value,add_special_tokens=False).ids) if tokenizer else len(value.encode('utf-8'))
-                window=int(settings.get('ANSWER_CONTEXT_TOKENS',32768))
-                reserve=int(settings.get('ANSWER_OUTPUT_RESERVE',2048))
-                if not 0<reserve<window:raise ValueError('回答窗口须大于输出预留')
-                snapshots={k:dict(r) for k,r in reports.items()}
-                for _ in range(4):
-                    evidence,decisions=arrange(packets,groups,plans,reports,steps,max(0,budget),count)
-                    sent={item['id'] for item,_ in evidence}
-                    for key,ids in groups.items():
-                        r=reports[key]
-                        r.update(snapshots[key])
-                        omitted=set(ids)-sent
-                        requested=set(plans[key]['requested_fields'])
-                        supported={field for d in decisions if d['in_context'] for field in d['supports_fields'].get(key,[])}
-                        r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in decisions
-                            if d['in_context'] and field in d['supports_fields'].get(key,[])] for field in sorted(supported)}
-                        r['context_missing_fields']=sorted(requested-supported)
-                        r['context_coverage']=r['coverage']
-                        shortened=any(i in search_metrics.get('full_ids',[]) and
-                            any(src.get('raw_text') for src in packets[i][1].get('sources',[])) and
-                            not any(src.get('raw_text') for src in json.loads(block).get('sources',[]))
-                            for item,block in evidence for i in [item['id']] if i in ids)
-                        if omitted or shortened or r['context_missing_fields']:
-                            r['coverage']=r['context_coverage']='partial'
-                            r['coverage_reasons']=list(dict.fromkeys(snapshots[key]['coverage_reasons']+
-                                (['预算省略部分依据'] if omitted else [])+(['完整原文未能入模'] if shortened else [])+
-                                (['字段缺少已核验的入模依据'] if r['context_missing_fields'] else [])))
-                            if omitted:r['stop_reason']='evidence_budget'
-                    messages[1]['content']='记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)
-                    messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
-                    prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
-                    excess=prompt_cost+reserve-window
-                    if excess<=0:break
-                    if budget<=0 or not evidence:
-                        raise ValueError('当前问题与必需指令已超出回答窗口')
-                    budget=max(0,budget-excess)
-                else:raise ValueError('完整请求超出回答窗口')
+                evidence,decisions=arrange(packets,groups,plans,steps,count)
+                trace['selected_ids']=[item['id'] for item,_ in evidence]
+                for key,ids in groups.items():
+                    r=reports[key]
+                    requested=set(plans[key]['requested_fields'])
+                    supported={field for d in decisions for field in d['supports_fields'].get(key,[])}
+                    r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in decisions
+                        if field in d['supports_fields'].get(key,[])] for field in sorted(supported)}
+                    r['context_missing_fields']=sorted(requested-supported)
+                    r['context_coverage']=r['coverage']
+                    if r['context_missing_fields']:
+                        r['coverage']=r['context_coverage']='partial'
+                        r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'字段缺少已核验的入模依据']))
+                    limit=plans[key]['budget'].get('tokens')
+                    basis=plans[key].get('budget_basis',{}).get('tokens')
+                    if limit is not None and basis and basis in text:
+                        cost=sum(d['token_cost'] for d in decisions if d['version_id'] in ids)
+                        if cost>limit:
+                            raise AnswerCapacityError(f'本项 {len(ids)} 条入选证据估计需要 {cost} token，'
+                                                      f'超过本轮明确指定的 {limit} token；未发送删减版。')
+                messages[1]['content']='记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)
+                messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
+                prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
                 search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in decisions),
-                    budget_omitted=len(packets)-len(evidence),k_context=len(evidence),request_tokens_estimated=prompt_cost,
+                    budget_omitted=0,k_context=len(evidence),request_tokens_estimated=prompt_cost,
                     token_counter='local_tokenizer' if tokenizer else 'utf8_upper_bound')
-                trace.update(evidence_ids=[item['id'] for item,_ in evidence],evidence_selection=decisions)
+                if not receipt_only:
+                    answer_output_reserve(settings,prompt_cost)
+                trace.update(evidence_selection=decisions)
                 if mutated:
                     # 维护确认由程序生成，避免模型看到 DELETE 回执仍声称“没找到”。
                     actions={r['action'] for r in receipts}
@@ -686,8 +684,8 @@ class Engine:
                     reply, answer_metric = self.client.reply(messages)
                     result += '\n\n' + reply
                 elif receipt_only and not mutated:
-                    result = ''
-                    answer_metric={'model_ms':0,'usage':{},'skipped':'task_receipt'}
+                    result = '我记下了。' if saved_only else ''
+                    answer_metric={'model_ms':0,'usage':{},'skipped':'memory_receipt' if saved_only else 'task_receipt'}
                 elif not mutated:
                     progress('回答助手 · 生成回复')
                     result, answer_metric = self.client.reply(messages)
@@ -715,10 +713,14 @@ class Engine:
                 cited=list(dict.fromkeys(cited+[c['op']['target_id'] for c in choices]))
                 progress('记录模块 · 保存回复与召回摘要')
                 sent_ids=[] if 'skipped' in answer_metric else [item['id'] for item,_ in evidence]
+                search_metrics['k_context']=len(sent_ids)
+                if 'skipped' in answer_metric:
+                    for decision in decisions:
+                        decision.update(in_context=False,exit_reason='answer_skipped')
                 trace['retrieval_trail']=trail
                 self.store.add_answer(session,result,written,cited,user_message,recall_summary(search_metrics,len(selected)),
                     [i['goal'] for i in items] if not mutated else None,topic,dict(steps=trail,sent=sent_ids),choices if not mutated else ())
-                trace.update(written=written,cited=cited)
+                trace.update(written=written,cited=cited,evidence_ids=sent_ids)
                 metrics = {'total_ms':round((time.perf_counter()-began)*1000,2),
                     'intent_ms':split_metric.get('model_ms',0),'intent_usage':split_metric.get('usage',{}),
                     'manager_calls':len(managers),'manager_ms':sum(m.get('model_ms',0) for m in managers),
@@ -728,11 +730,19 @@ class Engine:
                     'answer_input_chars':0 if answer_metric.get('skipped') else sum(len(m['content']) for m in messages),
                     'manager_usage':[m.get('usage',{}) for m in managers], 'answer_usage':answer_metric.get('usage',{}),
                     **{k:v for k,v in search_metrics.items() if k not in ('steps','followups')}}
-                trace.update(answer=result,answer_messages=[] if receipt_only else messages)
+                trace.update(answer=result,answer_messages=[] if 'skipped' in answer_metric else messages)
                 self.store.log_metrics(session,metrics,trace if self.store.epoch()==trace_epoch and not mutated else None)
                 if intent:
                     metrics['retrieval_intent']=intent
                 return {'answer':result,'memories':[item for item,_ in evidence], 'ids':[item['id'] for item,_ in evidence],
                         'receipts':receipts,'messages':messages,'metrics':metrics,'mutated':mutated,'epoch':self.store.epoch()}
+            except AnswerCapacityError as exc:
+                trace['capacity_error']=str(exc)
+                search_metrics.update(k_context=0,stop_reason='answer_capacity')
+                for decision in trace.get('evidence_selection',[]):
+                    decision.update(in_context=False,exit_reason='answer_capacity')
+                if mutated or any(r['action'] in ('ADD','PLAN_STATUS','TASK_CREATE','TASK_MOVE','TASK_CANCEL') for r in receipts):
+                    raise AnswerCapacityError(f'{exc} 本轮已提交的操作仍然生效。') from exc
+                raise
             except Exception as exc:
                 raise RuntimeError(f'记忆管理已提交，回答阶段失败：{exc}。删除/更新仍然生效，可重新提问。') from None

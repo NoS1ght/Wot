@@ -4,7 +4,7 @@ import json
 from functools import lru_cache
 import re
 from . import representations as reps
-from .query_plan import execute,parse_plan
+from .query_plan import execute,parse_plan,entity_terms,mentions_entity
 
 def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=lambda stage: None):
     selected={}
@@ -12,9 +12,32 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
     followups=[]
     reports=[]
     allowed_by_report={}
+    commitment_checks={}
+    max_rounds=min(2,max(0,int(plan['budget'].get('followups',2))))
     def retrieve(p,q,cursor=0,phase='查询'):
         scope=set()
-        rows,report=execute(store,index,p,q,hybrid,previous,anchor,start,end,cursor,review_scope=scope)
+        while True:
+            rows,report=execute(store,index,p,q,hybrid,previous,anchor,start,end,cursor,
+                                review_scope=scope,commitment_checks=commitment_checks)
+            pending=report.get('commitment_candidates',[])
+            if not pending or len(followups)>=max_rounds:break
+            actor=p['filters']['subject'].casefold()
+            target=p['filters']['object'].casefold()
+            records=[]
+            for mid in pending:
+                facts=reps.representation(store.db,mid,quotes=False)['facts']
+                records.append(dict(id=mid,facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')} for f in facts]))
+            followups.append(dict(action='check_commitments',ids=pending))
+            try:
+                progress('管理助手 · 核验当事人的承诺')
+                decisions=client.check_commitments(actor,target,records)
+            except (ValueError,RuntimeError):
+                report['coverage_reasons'].append('承诺核验未完成')
+                break
+            for mid in pending:
+                commitment_checks[actor,target,mid]=decisions.get(mid,'unknown')
+            # Re-evaluate the whole qualified set before taking a page or count.
+            scope.clear()
         allowed_by_report[id(report)]=scope
         selected.update((r['id'],r) for r in rows)
         steps.append(dict(plan=p,query=q,cursor=cursor,outcome=report,phase=phase))
@@ -42,7 +65,6 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
         report=retrieve(parse_plan(p),child.get('query',query),phase='子查询')
         completed[child['id']]=report
         reports.append(report)
-    max_rounds=min(2,max(0,int(plan['budget'].get('followups',2))))
     current=root
     active_plan,active_query,report_index=plan,query,0
     raw_ids=set()
@@ -51,6 +73,8 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
     full_ids=set()
     visited={(query,0)}
     for _ in range(max_rounds):
+        if len(followups)>=max_rounds:break
+        if 'commitment_candidates' in current and current['next_cursor'] is None:break
         if current['answer_status']=='unsupported' or not (current['missing_facts'] or current['next_cursor'] is not None or current['coverage']=='partial'):
             break
         feedback={k:v for k,v in current.items() if k!='scoring'}
@@ -61,11 +85,55 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
         nearby={}
         seeds=current['hits'][:3]
         head=current['hits'][:12]
+        source_window_budget=32-len(head)
+        reformulated=active_plan.get('_reformulation','').strip()
+        def words(text):
+            return re.findall(r'\w+',text.casefold())
+        if words(reformulated)==words(active_query):
+            fields=[f.replace('_',' ') for f in active_plan['requested_fields']
+                    if f.casefold() not in ('answer','value','答案','值','信息')]
+            if fields and entity_terms(active_plan):
+                reformulated=' '.join(dict.fromkeys([*entity_terms(active_plan),*fields]))
+        if (active_plan['operation'] in ('lookup','overview') and active_plan['view']=='current'
+                and current['missing_facts'] and reformulated and (reformulated,0) not in visited):
+            # A plan can resolve a reference or use the vocabulary of the stored
+            # facts. Both adaptive searches use the same eligibility rules;
+            # neither semantic match certifies the requested field by itself.
+            alt=retrieve(active_plan,reformulated,phase='计划改写词补查')
+            visited.add((reformulated,0))
+            head+= [i for i in alt['hits'] if i not in head][:8]
+            feedback['alternative_hits']=alt['hits']
+        wider={}
         if (seeds and active_plan['operation'] in ('lookup','overview') and current['missing_facts']
                 and active_plan['view']=='current'):
+            # Give the verifier some distinct, next-ranked sources as well as
+            # adjacent turns. They are not answer evidence until it verifies them.
+            score=current.get('scoring',{})
+            limit=source_window_budget//2
+            tail=[d['id'] for d in score.get('distribution',[]) if d['strength']>0 and
+                  d['id'] in allowed_by_report[id(current)] and d['id'] not in head][:2*limit]
+            if tail:
+                marks=','.join('?' for _ in tail)
+                sql=f"""SELECT m.*,x.session AS source_session
+                    FROM memories m JOIN readable_revisions v ON v.id=m.id JOIN sources s ON s.memory_id=m.id
+                    JOIN messages x ON x.id=s.message_id WHERE m.active AND m.id IN ({marks})
+                    ORDER BY m.id,x.id"""
+                rows={r['id']:dict(r) for r in store.db.execute(sql,tuple(tail))}
+                terms=entity_terms(active_plan)
+                order=sorted((i for i in tail if i in rows),key=lambda i:-sum(
+                    mentions_entity(rows[i]['text'],t) for t in terms))
+                seen=set()
+                for i in order:
+                    session=rows[i]['source_session']
+                    if session not in seen and len(wider)<limit:
+                        wider[i]=rows[i]
+                        seen.add(session)
+                for i in order:
+                    if len(wider)>=limit:break
+                    wider[i]=rows[i]
             # Share a bounded review batch between the original hits and their
             # preceding/following turns. Only qualified versions may enter it.
-            per_side=max(1,(32-len(head))//(2*len(seeds)))
+            per_side=max(1,source_window_budget//(2*len(seeds)))
             for seed in seeds:
                 for src in store.db.execute("""SELECT m.id,m.session FROM sources s JOIN messages m
                         ON s.message_id=m.id WHERE s.memory_id=? AND m.usable""",(seed,)):
@@ -76,7 +144,12 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
                             JOIN memories k ON k.id=s.memory_id JOIN readable_revisions v ON v.id=k.id
                             WHERE k.active""",(src['session'],src['id'],per_side)):
                             if row['id'] in allowed_by_report[id(current)]:nearby[row['id']]=dict(row)
-        reviewed=list(dict.fromkeys(head+list(nearby)))[:32]
+        # Keep the immediate neighbourhood of the first topical hit reachable.
+        neighbours=list(nearby)
+        first_window=2*per_side if neighbours else 0
+        reviewed=list(dict.fromkeys(head+neighbours[:first_window]+list(wider)+neighbours[first_window:]))[:32]
+        nearby.update(wider)
+        feedback['additional_candidates']=[i for i in wider if i in reviewed]
         feedback['fact_evidence']=[dict(id=i,summary=(selected.get(i) or nearby[i])['text'],
             facts=[{k:v for k,v in f.items() if k not in ('offset','message_id')}
                    for f in reps.representation(store.db,i,quotes=False,at=(selected.get(i) or nearby[i]).get('as_of'))['facts']]) for i in reviewed]
@@ -99,7 +172,8 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
             for i in verified:
                 if i not in selected:selected[i]=nearby[i]
             steps.append(dict(phase='核验字段依据',query=active_query,
-                outcome=dict(hits=verified,exact_ids=verified,supports_fields=supports)))
+                outcome=dict(hits=verified,exact_ids=verified,supports_fields=supports,
+                             evidence_groups=decision.get('evidence_groups',[]))))
             current['missing_facts']=[f for f in current['missing_facts'] if f not in supports]
             if not current['missing_facts']:
                 current['coverage_reasons']=[r for r in current['coverage_reasons'] if r!='仍有字段或前提需要核验']
@@ -343,19 +417,22 @@ def request_tokenizer(model, path):
     return None
 
 
-def arrange(packets, groups, plans, reports, steps, budget, count):
-    """Select compact, version-bound facts first; spend the balance on detail."""
+def arrange(packets, groups, plans, steps, count):
+    """Order and serialize every selected revision. Retrieval owns membership."""
     def encode(packet):
         return json.dumps(packet,ensure_ascii=False,separators=(',',':'))
     relevance={}
     overview_direct=set()
     supports={mid:{} for mid in packets}
-    atomic=[]
+    stage_hits={mid:[] for mid in packets}
     for step in steps:
         outcome=step['outcome']
         key=step.get('intent_id','root')
         hits=outcome['hits']
         overview_direct.update(outcome.get('overview_direct_ids',[]))
+        for rank,mid in enumerate(hits,1):
+            if mid in stage_hits:
+                stage_hits[mid].append(dict(phase=step.get('phase'),query_id=key,rank=rank))
         for d in outcome.get('scoring',{}).get('distribution',[]):
             if d['id'] in packets:
                 relevance[d['id']]=max(relevance.get(d['id'],0),d['strength'])
@@ -371,66 +448,29 @@ def arrange(packets, groups, plans, reports, steps, budget, count):
                     facts=next((v['facts'] for v in body['views'] if key in v['query_ids']),[])
                 supports[mid].setdefault(key,set()).update(f['relation'] for f in facts if f['relation'] in fields)
     for key,ids in groups.items():
-        if reports[key].get('answer_status')=='conflict' or plans[key]['operation'] in ('relation','history'):
-            unit=set(ids)&packets.keys()
-            if unit:atomic.append(unit)
-    # Merge overlapping dependency sets so a shared revision is charged once.
-    units=[]
-    for mid in packets:
-        unit={mid}
-        for bundle in atomic:
-            if mid in bundle:unit.update(bundle)
-        intersect=[u for u in units if u & unit]
-        for u in intersect:
-            unit.update(u)
-            units.remove(u)
-        units.append(unit)
+        if plans[key]['operation'] in ('list','history','aggregate'):
+            # These scalar fields survive compact serialization. An event's
+            # dated bounds need no redundant fact with the same predicate.
+            requested=set(plans[key].get('requested_fields',[])) & {'event_start','event_end','state','time_kind','certainty'}
+            for mid in ids:
+                if mid in packets:
+                    present={field for field in requested if packets[mid][1].get(field) not in (None,'unknown')}
+                    if present:supports[mid].setdefault(key,set()).update(present)
     positions={mid:i for i,mid in enumerate(packets)}
     def priority(mid):
         return (not any(supports[mid].values()),mid not in overview_direct,-relevance.get(mid,0),positions[mid])
     ordered_ids=sorted(packets,key=priority)
     if len(plans)==1 and next(iter(plans.values()))['operation'] in ('list','history','relation','aggregate'):
         ordered_ids=list(packets)
-    chosen={}
-    costs={}
-    covered=set()
-    def wanted(unit):
-        return {(key,field) for i in unit for key,fields in supports[i].items() for field in fields}
-    ranks={mid:i for i,mid in enumerate(ordered_ids)}
-    while units:
-        unit=min(units,key=lambda u:(not bool(wanted(u)-covered),min(ranks[i] for i in u)))
-        units.remove(unit)
-        trial={}
-        for i in unit:
-            packet=dict(packets[i][1])
-            if packet.get('facts') and not any(i in v for step in steps for v in step['outcome'].get('supports_fields',{}).values()):
-                packet.pop('summary',None)
-            if packet.get('sources'):
-                packet['sources']=[{k:v for k,v in source.items() if k!='raw_text'} for source in packet['sources']]
-            trial[i]=encode(packet)
-        sizes={i:count(block+'\n') for i,block in trial.items()}
-        if sum(sizes.values())<=budget:
-            budget-=sum(sizes.values())
-            chosen.update(trial)
-            costs.update(sizes)
-            covered.update(wanted(unit))
-    for i in ordered_ids:
-        if i not in chosen:continue
-        full=encode(packets[i][1])
-        size=count(full+'\n')
-        if size-costs[i]<=budget:
-            budget-=size-costs[i]
-            chosen[i]=full
-            costs[i]=size
-    evidence=[({**{k:v for k,v in packets[i][0].items() if k not in packets[i][1]},
-                **json.loads(chosen[i])},chosen[i]) for i in ordered_ids if i in chosen]
-    log=[dict(version_id=i,query_ids=[k for k,g in groups.items() if i in g],
-              supports_fields={k:sorted(v) for k,v in supports[i].items()},rank=ranks[i]+1,
-              overview_direct=i in overview_direct,relevance=relevance.get(i),in_context=i in chosen,token_cost=costs.get(i,0),
-              representation=('full' if chosen[i]==encode(packets[i][1]) else 'compact') if i in chosen else None,
-              exit_reason=None if i in chosen else 'evidence_budget') for i in ordered_ids]
-    for d in log:
-        mid=d['version_id']
-        d['stage_hits']=[dict(phase=step.get('phase'),query_id=step.get('intent_id','root'),rank=rank)
-            for step in steps for rank,i in enumerate(step['outcome']['hits'],1) if i==mid]
-    return evidence,log
+    evidence=[]
+    decisions=[]
+    for rank,mid in enumerate(ordered_ids,1):
+        item,packet=packets[mid]
+        block=encode(packet)
+        cost=count(block+'\n')
+        evidence.append((item,block))
+        decisions.append(dict(version_id=mid,query_ids=[k for k,g in groups.items() if mid in g],
+            supports_fields={k:sorted(v) for k,v in supports[mid].items()},rank=rank,
+            overview_direct=mid in overview_direct,relevance=relevance.get(mid),in_context=True,
+            token_cost=cost,representation='full',exit_reason=None,stage_hits=stage_hits[mid]))
+    return evidence,decisions

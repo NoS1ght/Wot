@@ -24,7 +24,7 @@ def profile(db):
 def tasks(db):
     return [dict(r) for r in db.execute("SELECT id,title,due,repeat FROM tasks WHERE status='pending' ORDER BY due,id")]
 
-def apply_task(db, session, op):
+def apply_task(db, session, op, *, relink=False):
     action = op['action']
     if action == 'TASK_ASK':
         question = op.get('question')
@@ -61,17 +61,18 @@ def apply_task(db, session, op):
     if due.tzinfo is None or due <= datetime.now(LOCAL):
         raise ValueError('请指定未来的提醒时间（含时区）。')
     due = due.astimezone(LOCAL).isoformat(timespec='seconds')
+    linked_plan = op.get('plan_id') if action=='TASK_CREATE' or relink else None
+    if linked_plan is not None and not db.execute('''SELECT 1 FROM memory_versions v JOIN memories m ON m.id=v.revision_id
+                WHERE v.memory_id=? AND m.active AND m.state='plan' AND NOT EXISTS
+                (SELECT 1 FROM current_plan_status s WHERE s.memory_id=v.memory_id AND s.status='cancelled')''',(linked_plan,)).fetchone():
+        raise ValueError('关联日程已失效。')
     if action=='TASK_CREATE':
         title, repeat = op.get('title'), op.get('repeat','once')
         if not isinstance(title,str) or not (1<=len(title.strip())<=200) or repeat not in ('once','daily','weekly'):
             raise ValueError('提醒需要简短事项，周期支持单次、每天或每周。')
-        linked_plan = op.get('plan_id')
-        if linked_plan is not None and not db.execute('''SELECT 1 FROM memory_versions v JOIN memories m ON m.id=v.revision_id
-                WHERE v.memory_id=? AND m.active AND m.state='plan' AND NOT EXISTS
-                (SELECT 1 FROM current_plan_status s WHERE s.memory_id=v.memory_id AND s.status='cancelled')''',(linked_plan,)).fetchone():
-            raise ValueError('关联日程已失效。')
-        existing = db.execute("SELECT * FROM tasks WHERE status='pending' AND session=? AND title=? AND due=? AND repeat=?",
-                              (session,title.strip(),due,repeat)).fetchone()
+        existing = db.execute("""SELECT t.* FROM tasks t LEFT JOIN reminder_plans p ON p.task_id=t.id
+            WHERE t.status='pending' AND t.session=? AND t.title=? AND t.due=? AND t.repeat=?
+            AND p.memory_id IS ? ORDER BY t.id LIMIT 1""",(session,title.strip(),due,repeat,linked_plan)).fetchone()
         if existing:
             return dict(action=action,message='已有相同安排 '+describe(existing))
         tid = db.execute('INSERT INTO tasks(session,title,due,repeat) VALUES(?,?,?,?)',
@@ -81,6 +82,10 @@ def apply_task(db, session, op):
     else:
         tid = row['id']
         db.execute('UPDATE tasks SET due=? WHERE id=?',(due,tid))
+        if relink:
+            db.execute('DELETE FROM reminder_plans WHERE task_id=?',(tid,))
+            if linked_plan is not None:
+                db.execute('INSERT INTO reminder_plans(task_id,memory_id) VALUES(?,?)',(tid,linked_plan))
     saved = db.execute('SELECT * FROM tasks WHERE id=?',(tid,)).fetchone()
     return dict(action=action,message=('已安排 ' if action=='TASK_CREATE' else '已改期 ')+describe(saved))
 
@@ -162,14 +167,15 @@ def apply_after_lookup(store, session, op, dependencies, reports, steps):
         if len(matched)!=1:
             return ask
         instants.update(matched)
-    if len(instants)!=1:
+    if len(instants)!=1 or len(plan_ids)>1:
         return ask
     try:
         due = instants.pop() + timedelta(minutes=op['offset_minutes'])
         with store.db:
             scheduled=dict(op,due=due.isoformat())
+            scheduled.pop('plan_id',None)
             if len(plan_ids)==1:
                 scheduled['plan_id']=next(iter(plan_ids))
-            return apply_task(store.db,session,scheduled)
+            return apply_task(store.db,session,scheduled,relink=True)
     except (ValueError,OverflowError) as exc:
         return dict(action='TASK_FAILED',message=f'提醒未完成：{exc}')
