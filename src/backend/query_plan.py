@@ -156,11 +156,16 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                       and bool(filters.get('subject')) and filters.get('object') in ('accepted','pending','declined'))
     scoped=[]
     uncertain=False
+    unfinished = set()
+    if plan['completeness']=='complete' or op=='aggregate':
+        unfinished = {r[0] for r in store.db.execute(
+            "SELECT revision_id FROM derivation_jobs WHERE state IN ('pending','running','failed')")}
     matched_fact_ids={}
     for r in rows:
         time_kind=r.pop('time_kind') or legacy_time(r['text'])[0]
         has_source=r.pop('has_source')
         rep=representations[r['id']]
+        incomplete = rep['status'] != 'ready' or r['id'] in unfinished
         if not historical and op in ('list','aggregate') and filters.get('status')!='cancelled' and any(
                 f['relation']=='status' and f['object']=='cancelled' for f in rep['facts']):
             continue
@@ -183,7 +188,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                     if isinstance(t,dict) and (role=='event' or t.get('role') in roles):
                         intervals.append((t.get('start'),t.get('end') or t.get('start')))
             if not any(a and b and (not lower or b>=lower) and (not upper or a<=upper) for a,b in intervals):
-                if role!='recorded' and r['kind']=='episode' and rep['status']!='ready' and not r['event_start']:
+                if role!='recorded' and r['kind']=='episode' and incomplete and not r['event_start']:
                     uncertain=True
                 timing_ok=False
                 break
@@ -193,6 +198,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         if focus:
             kinds={'deadline','submission'} if focus=='deadline' else {focus}
             if time_kind not in kinds and not any(f['relation'] in kinds for f in rep['facts']):
+                uncertain |= incomplete and r['kind'] == 'episode' and not r['event_start']
                 continue
         if not has_source:
             continue
@@ -203,7 +209,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         named=direct or bool((objects | aliases).intersection(terms))
         matched=named or any(mentions_entity(r['text'],term) for term in terms)
         if filters.get('status') and not any(f['relation']=='status' and f['object']==filters['status'] and not f.get('negated') for f in rep['facts']):
-            uncertain |= rep['status']!='ready'
+            uncertain |= incomplete
             continue
         # Evaluate conjunctive fact predicates on the same fact before ranking.
         bound={k:filters[k].casefold() for k in ('subject','object','relation')
@@ -231,7 +237,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                             unchecked.append(r['id'])
                     continue
         elif bound and not any(all(f[k].casefold()==v for k,v in bound.items()) for f in rep['facts']):
-            uncertain |= rep['status']!='ready'
+            uncertain |= incomplete
             continue
         row=dict(r,as_of=instant,matched=matched,direct=direct,named=named,rep=rep)
         scoped.append(row)
@@ -240,7 +246,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
             continue
         if not terms and not ids or matched:
             candidates.append(row)
-        elif rep['status']!='ready' and plan['completeness']=='complete':
+        elif incomplete and plan['completeness']=='complete':
             uncertain=True
     if review_scope is not None:
         review_scope.update(r['id'] for r in scoped)

@@ -6,6 +6,19 @@ import re
 from . import representations as reps
 from .query_plan import execute,parse_plan,entity_terms,mentions_entity
 
+def fact_snapshots(db, revision_views, cache=None):
+    """Batch facts by their recorded cutoff. A cache belongs to one read phase only."""
+    result = {} if cache is None else cache
+    groups = {}
+    for mid, instant in revision_views:
+        if (mid, instant) not in result:
+            groups.setdefault(instant, set()).add(mid)
+    for instant, ids in groups.items():
+        snapshots = reps.load_representations(db, sorted(ids), quotes=False, at=instant)
+        result.update(((mid, instant), rep) for mid, rep in snapshots.items())
+    return result
+
+
 def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=lambda stage: None):
     selected={}
     steps=[]
@@ -24,8 +37,9 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
             actor=p['filters']['subject'].casefold()
             target=p['filters']['object'].casefold()
             records=[]
+            pending_reps = reps.load_representations(store.db, pending, quotes=False)
             for mid in pending:
-                facts=reps.representation(store.db,mid,quotes=False)['facts']
+                facts=pending_reps[mid]['facts']
                 records.append(dict(id=mid,facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')} for f in facts]))
             followups.append(dict(action='check_commitments',ids=pending))
             try:
@@ -78,8 +92,10 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
         if current['answer_status']=='unsupported' or not (current['missing_facts'] or current['next_cursor'] is not None or current['coverage']=='partial'):
             break
         feedback={k:v for k,v in current.items() if k!='scoring'}
-        feedback['linked_entities']=sorted({f[k] for i in current['hits'] for f in reps.representation(store.db,i,quotes=False,at=selected[i].get('as_of'))['facts']
-                                           for k in ('subject','object')})
+        hit_views = [(mid, selected[mid].get('as_of')) for mid in current['hits']]
+        snapshots = fact_snapshots(store.db, hit_views)
+        feedback['linked_entities'] = sorted({fact[key] for view in hit_views
+            for fact in snapshots[view]['facts'] for key in ('subject','object')})
         if excerpts_seen:
             feedback['checked_excerpts']=[dict(id=i,quotes=q) for i,q in excerpts_seen.items()]
         nearby={}
@@ -150,9 +166,11 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
         reviewed=list(dict.fromkeys(head+neighbours[:first_window]+list(wider)+neighbours[first_window:]))[:32]
         nearby.update(wider)
         feedback['additional_candidates']=[i for i in wider if i in reviewed]
-        feedback['fact_evidence']=[dict(id=i,summary=(selected.get(i) or nearby[i])['text'],
+        review_rows = [selected.get(mid) or nearby[mid] for mid in reviewed]
+        fact_snapshots(store.db, ((r['id'], r.get('as_of')) for r in review_rows), snapshots)
+        feedback['fact_evidence'] = [dict(id=r['id'], summary=r['text'],
             facts=[{k:v for k,v in f.items() if k not in ('offset','message_id')}
-                   for f in reps.representation(store.db,i,quotes=False,at=(selected.get(i) or nearby[i]).get('as_of'))['facts']]) for i in reviewed]
+                   for f in snapshots[r['id'],r.get('as_of')]['facts']]) for r in review_rows]
         try:
             progress("管理助手 · 判断是否需要补查")
             decision=client.review(active_plan,feedback)
@@ -252,7 +270,7 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
                 q=decision.get('query')
                 field=decision.get('field')
                 if not isinstance(q,str) or not q or not field or not current['missing_facts']:break
-                linked={f[k].casefold() for i in current['hits'] for f in reps.representation(store.db,i,quotes=False,at=selected[i].get('as_of'))['facts'] for k in ('subject','object')}
+                linked={entity.casefold() for entity in feedback['linked_entities']}
                 entity=decision.get('entity') or q
                 if not isinstance(entity,str) or entity.casefold() not in linked:break
                 p.update(operation='lookup',requested_fields=[field],entities=[entity])
@@ -266,12 +284,18 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
             current=retrieve(p,q,phase='别名补查' if action=='aliases' else '前提补查')
             active_plan,active_query,report_index=p,q,len(reports)
             reports.append(current)
-            if action=='prerequisite' and any(f['subject'].casefold()==entity.casefold() and f['relation']==field
-                    for i in current['exact_ids'] for f in reps.representation(store.db,i,quotes=False)['facts']):
-                root['missing_facts']=[k for k in root['missing_facts'] if k!=field]
-                if not root['missing_facts']:
-                    root['coverage_reasons']=[r for r in root['coverage_reasons'] if r!='仍有字段或前提需要核验']
-                    if not root['coverage_reasons']:root['coverage']='complete'
+            if action=='prerequisite':
+                # A lookup returns all exact hits in its selected rows; their resolved
+                # as_of values already include the planner's timezone interpretation.
+                exact = fact_snapshots(store.db, ((mid, selected[mid].get('as_of'))
+                    for mid in current['exact_ids'] if mid in selected))
+                supported=any(f['subject'].casefold()==entity.casefold() and f['relation']==field
+                              for rep in exact.values() for f in rep['facts'])
+                if supported:
+                    root['missing_facts']=[k for k in root['missing_facts'] if k!=field]
+                    if not root['missing_facts']:
+                        root['coverage_reasons']=[r for r in root['coverage_reasons'] if r!='仍有字段或前提需要核验']
+                        if not root['coverage_reasons']:root['coverage']='complete'
         else:break
     main=reports[0]
     issues=list(dict.fromkeys(x for r in reports for x in r['coverage_reasons']))

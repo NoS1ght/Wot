@@ -7,11 +7,6 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 
 
-SOURCE_TABLE = """CREATE TABLE IF NOT EXISTS sources(
-    memory_id INTEGER REFERENCES memories(id), message_id INTEGER REFERENCES messages(id),
-    quote TEXT NOT NULL, PRIMARY KEY(memory_id,message_id,quote))"""
-
-
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="microseconds")
 
@@ -20,7 +15,7 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-from . import graph_review, representations as reps
+from . import graph_review, provenance, representations as reps
 from .calendar_query import KINDS, CERTAINTIES, legacy_time
 from .secretary import SCHEMA, apply_task
 
@@ -57,8 +52,6 @@ class Store:
         CREATE INDEX IF NOT EXISTS idx_memory_active ON memories(active,kind);
         CREATE INDEX IF NOT EXISTS idx_active_memory_hash ON memories(content_hash) WHERE active=1;
         CREATE INDEX IF NOT EXISTS idx_active_memory_slot ON memories(slot) WHERE active=1 AND slot!='';
-        """ + SOURCE_TABLE + """;
-        CREATE INDEX IF NOT EXISTS idx_sources_message ON sources(message_id);
         CREATE TABLE IF NOT EXISTS embeddings(
             memory_id INTEGER REFERENCES memories(id), model TEXT NOT NULL,
             content_hash TEXT NOT NULL, vector BLOB NOT NULL,
@@ -73,21 +66,13 @@ class Store:
         CREATE TABLE IF NOT EXISTS logs.turns(
             id INTEGER PRIMARY KEY, session TEXT, created_at TEXT, metrics TEXT NOT NULL);
         """ + SCHEMA + reps.SCHEMA + graph_review.SCHEMA)
-        self._upgrade_source_spans()
-
-    def _upgrade_source_spans(self):
-        def old_key():
-            return [r['name'] for r in self.db.execute('PRAGMA table_info(sources)') if r['pk']] == ['memory_id','message_id']
-
-        if old_key():
-            with self.db:
-                self.db.execute('BEGIN IMMEDIATE')
-                if old_key():  # Another connection may have upgraded while this one waited.
-                    self.db.execute('ALTER TABLE sources RENAME TO legacy_source_pairs')
-                    self.db.execute(SOURCE_TABLE)
-                    self.db.execute('INSERT INTO sources SELECT memory_id,message_id,quote FROM legacy_source_pairs ORDER BY rowid')
-                    self.db.execute('DROP TABLE legacy_source_pairs')
-                    self.db.execute('CREATE INDEX idx_sources_message ON sources(message_id)')
+        try:
+            provenance.migrate(self.db)
+            from . import derive_queue
+            derive_queue.install(self.db)
+        except Exception:
+            self.db.close()
+            raise
 
     def schedule_review(self, delay=60):
         with self.lock:
@@ -105,6 +90,9 @@ class Store:
 
     def close(self):
         with self.lock:
+            worker = getattr(self, '_derivation_worker', None)
+            if worker:
+                worker.close()
             timer = getattr(self,'_review_timer',None)
             if timer:
                 timer.cancel()
@@ -158,10 +146,33 @@ class Store:
 
     def time_details(self,row):
         saved=self.db.execute('SELECT time_kind,certainty FROM memory_times WHERE memory_id=?',(row['id'],)).fetchone()
+        return self._format_time(row,saved)
+
+    @staticmethod
+    def _format_time(row,saved):
         kind,certainty = saved if saved else legacy_time(row['text'])
         if not row['event_start']:
             certainty='unknown'
         return {'time_kind':kind,'certainty':certainty}
+
+    def packet_metadata(self, rows):
+        """Fetch version and episode timing in the same read for each batch of selected IDs."""
+        by_id = {row['id']: row for row in rows}
+        result = {mid: (dict(memory_id=mid,version=1), {}) for mid in by_id}
+        ids = [mid for mid in by_id if mid > 0]
+        for start in range(0,len(ids),500):
+            batch = ids[start:start+500]
+            marks = ','.join('?' for _ in batch)
+            records = self.db.execute(f"""SELECT m.id,coalesce(v.memory_id,m.id),coalesce(v.version,1),
+                t.time_kind,t.certainty FROM memories m
+                LEFT JOIN memory_versions v ON v.revision_id=m.id
+                LEFT JOIN memory_times t ON t.memory_id=m.id WHERE m.id IN ({marks})""",batch)
+            for mid, logical, version, kind, certainty in records:
+                row = by_id[mid]
+                saved = (kind,certainty) if kind is not None else None
+                timing = self._format_time(row,saved) if row['kind']=='episode' else {}
+                result[mid] = (dict(memory_id=logical,version=version),timing)
+        return result
 
     def plans(self, start=None, end=None):
         sql = "SELECT * FROM memories WHERE active=1 AND state='plan'"
@@ -193,9 +204,9 @@ class Store:
         """Use derived context for earlier user turns; the chat screen still displays the originals."""
         rows=self.db.execute("""SELECT m.id,m.role,m.created_at,CASE WHEN m.role='assistant' THEN substr(m.text,1,1600)
             ELSE coalesce((SELECT group_concat(text,'；') FROM (
-                SELECT k.text FROM sources s JOIN memories k ON k.id=s.memory_id
+                SELECT k.text FROM source_ranges s JOIN memories k ON k.id=s.memory_id
                 JOIN readable_revisions a ON a.id=k.id WHERE s.message_id=m.id AND k.active
-                GROUP BY k.id ORDER BY min(s.rowid))),
+                GROUP BY k.id ORDER BY min(s.source_id))),
                  (SELECT details FROM logs.intent_details WHERE message_id=m.id),'先前对话') END AS text
             FROM messages m WHERE m.session=? AND m.usable ORDER BY m.id DESC LIMIT ?""",(session,limit)).fetchall()
         return [dict(r) for r in reversed(rows)]
@@ -205,40 +216,46 @@ class Store:
             SELECT s.message_id,s.quote,
                    CASE WHEN m.usable=1 THEN m.text ELSE s.quote END AS text,
                    m.created_at,m.session
-            FROM sources s JOIN messages m ON m.id=s.message_id
-            JOIN memories k ON k.id=s.memory_id
-            WHERE s.memory_id=? AND k.active=1 ORDER BY m.id,s.rowid
+            FROM source_ranges s JOIN messages m ON m.id=s.message_id
+            JOIN memories k ON k.id=s.memory_id JOIN readable_revisions a ON a.id=k.id
+            WHERE s.memory_id=? AND k.active=1 ORDER BY m.id,s.source_id
         """, (memory_id,))]
 
     def _revoke(self, memory_ids=(), message_ids=(), reason="forgotten", source_quote=None):
         """撤销目标及原句重叠的派生记忆；原始整段隐藏，独立原句的事实保留。"""
         ids = set(memory_ids)
-        ranges = {}
-        def add_range(sid, quote):
-            raw = self.db.execute('SELECT text FROM messages WHERE id=?',(sid,)).fetchone()[0]
-            spans = []
-            if quote:
-                pos = raw.find(quote)
-                while pos >= 0:
-                    spans.append((pos,pos+len(quote)))
-                    pos = raw.find(quote,pos+1)
-            ranges.setdefault(sid,[]).extend(spans or [(0,len(raw))])
+        pending = []
+        sources = set()
+        def include_memory(mid):
+            rows = self.db.execute('SELECT message_id,starts,char_length FROM source_ranges WHERE memory_id=?',(mid,))
+            for sid, starts, length in rows:
+                pending.extend((sid,p,p+length) for p in json.loads(starts))
         for mid in ids:
-            for row in self.db.execute('SELECT message_id,quote FROM sources WHERE memory_id=?',(mid,)):
-                add_range(row['message_id'],row['quote'])
+            include_memory(mid)
         for sid in message_ids:
-            add_range(sid,source_quote)
-        sources = set(ranges)
-        for sid,spans in ranges.items():
             raw = self.db.execute('SELECT text FROM messages WHERE id=?',(sid,)).fetchone()[0]
-            if reason=='superseded':
+            if source_quote:
+                pending.extend((sid,p,p+len(source_quote)) for p in provenance.occurrences(raw,source_quote))
+            else:
+                pending.append((sid,0,len(raw)))
+        seen = set()
+        linked = {}
+        while pending:
+            sid, start, end = pending.pop()
+            sources.add(sid)
+            if reason=='superseded' or (sid,start,end) in seen:
                 continue
-            for row in self.db.execute('SELECT memory_id,quote FROM sources WHERE message_id=?',(sid,)):
-                pos = raw.find(row['quote'])
-                while pos >= 0:
-                    if any(pos < b and pos+len(row['quote']) > a for a,b in spans):
-                        ids.add(row['memory_id'])
-                    pos = raw.find(row['quote'],pos+1)
+            seen.add((sid,start,end))
+            if sid not in linked:
+                linked[sid] = [(mid,json.loads(starts),length) for mid,starts,length in self.db.execute(
+                    'SELECT memory_id,starts,char_length FROM source_ranges WHERE message_id=?',(sid,))]
+            for mid, starts, length in linked[sid]:
+                if mid not in ids and any(p<end and start<p+length for p in starts):
+                    ids.add(mid)
+                    # A broad overlapping summary may also cover independent sibling facts.
+                    # Hide its other complete messages without extending the user's forgotten span.
+                    sources.update(r[0] for r in self.db.execute(
+                        'SELECT message_id FROM source_ranges WHERE memory_id=?',(mid,)))
         if sources:
             q = ','.join('?' * len(sources))
             self.db.execute(f"UPDATE messages SET usable=0 WHERE id IN ({q})", tuple(sources))
@@ -246,9 +263,14 @@ class Store:
             q = ','.join('?' * len(ids))
             self.db.execute(f"UPDATE memories SET active=0,reason=? WHERE id IN ({q}) AND (active=1 OR reason='superseded')", (reason, *ids))
             if reason!='superseded':
-                self.db.execute(f'DELETE FROM plan_status WHERE memory_id IN (SELECT memory_id FROM memory_versions WHERE revision_id IN ({q}))',tuple(ids))
-                self.db.execute(f'DELETE FROM memory_facts WHERE revision_id IN ({q})',tuple(ids))
+                self.db.execute(f'DELETE FROM plan_status_entries WHERE memory_id IN (SELECT memory_id FROM memory_versions WHERE revision_id IN ({q}))',tuple(ids))
+                self.db.execute(f'DELETE FROM fact_entries WHERE revision_id IN ({q})',tuple(ids))
                 self.db.execute(f'DELETE FROM representations WHERE revision_id IN ({q})',tuple(ids))
+                self.db.execute(f'DELETE FROM source_links WHERE memory_id IN ({q})',tuple(ids))
+                self.db.execute(f'DELETE FROM derivation_jobs WHERE revision_id IN ({q})',tuple(ids))
+                self.db.execute('''DELETE FROM quote_refs WHERE NOT EXISTS(SELECT 1 FROM source_links WHERE ref_id=quote_refs.id)
+                    AND NOT EXISTS(SELECT 1 FROM fact_entries WHERE ref_id=quote_refs.id)
+                    AND NOT EXISTS(SELECT 1 FROM plan_status_entries WHERE ref_id=quote_refs.id)''')
             self.db.execute(f"DELETE FROM embeddings WHERE memory_id IN ({q})", tuple(ids))
         # 助手回复可能转述了任意旧记忆，全部退出上下文。原始用户片段按来源组撤销。
         self.db.execute("UPDATE messages SET usable=0 WHERE role='assistant'")
@@ -300,7 +322,7 @@ class Store:
               AND m.kind=? AND m.state=? AND m.slot=? AND m.event_start IS ? AND m.event_end IS ?
               AND m.expires_at IS ? ORDER BY (m.text=?) DESC,m.id""",
             [*params, *(op[k] for k in ('kind', 'state', 'slot', 'event_start', 'event_end', 'expires_at', 'text'))]).fetchall()
-        stored = reps.load_representations(self.db, (row['id'] for row in rows), quotes=False)
+        stored = reps.load_representations(self.db, (row['id'] for row in rows), quotes=False, core_only=True)
         conflicts = []
         for row in rows:
             if op['kind'] == 'episode':
@@ -508,16 +530,16 @@ class Store:
                 writes = False
                 for op in operations:
                     if op['action']=='LINK':
-                        added = self.db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?)',(op['target_id'],source,op['quote']))
-                        writes |= added.rowcount > 0
+                        _, added = provenance.link(self.db, op['target_id'], source, op['quote'])
+                        writes |= added
                         receipts.append(dict(action='DEDUP',id=op['target_id']) |
                                         ({'intent_id':op['intent_id']} if op.get('intent_id') else {}))
                     if op['action']!='PLAN_STATUS':
                         continue
                     target = op['target_id']
                     logical = reps.version_info(self.db,target)['memory_id']
-                    self.db.execute('INSERT INTO plan_status VALUES(?,?,?,?)',(logical,source,op['status'],op['quote']))
-                    self.db.execute('INSERT OR IGNORE INTO sources VALUES(?,?,?)',(target,source,op['quote']))
+                    ref, _ = provenance.link(self.db, target, source, op['quote'])
+                    self.db.execute('INSERT INTO plan_status_entries VALUES(?,?,?,?)',(logical,source,op['status'],ref))
                     if op['status']=='cancelled':
                         self.db.execute("UPDATE tasks SET status='cancelled' WHERE status='pending' AND id IN (SELECT task_id FROM reminder_plans WHERE memory_id=?)",(logical,))
                     receipts.append(dict(action='PLAN_STATUS',id=target,status=op['status']))
@@ -536,14 +558,16 @@ class Store:
                             VALUES(?,?,?,?,?,?,?,?,?,?)""", (op['kind'],op['text'],op['slot'],op['state'],op['event_start'],op['event_end'],op['expires_at'],now(),op.get('target_id'),fingerprint)).lastrowid
                         writes = True
                         action = 'ADD' if op['action']=='ADD' else 'REPLACEMENT'
-                    added=self.db.execute("INSERT OR IGNORE INTO sources VALUES(?,?,?)", (mid,source,op['quote']))
-                    writes |= added.rowcount > 0
+                    _, added = provenance.link(self.db, mid, source, op['quote'])
+                    writes |= added
                     if reps.persist(self.db,mid,source,text,op['quote'],op):
                         writes=True
                     if op['kind']=='episode':
                         self.db.execute('INSERT OR REPLACE INTO memory_times VALUES(?,?,?)',(mid,op['time_kind'],op['certainty']))
                     if op.get('style'):
                         self.db.execute('INSERT OR REPLACE INTO styles VALUES(?,?)',(mid,op['style']))
+                    from . import derive_queue
+                    derive_queue.enqueue(self.db, mid)
                     receipt=dict(action=action,id=mid,kind=op['kind'])
                     if op.get('intent_id'):
                         receipt['intent_id']=op['intent_id']

@@ -63,7 +63,7 @@ context_refs 只指向本条陈述引用的同轮原话，用来解析指代、�
 operation 选 lookup/list/aggregate/relation/history/overview。entities 只放要定位的具体对象，按日期列举全部考试等类别时留空，类型单独置 filters.time_kind=exam。不要把用户、所有、任务等无区分度的词当作日程实体。已定位可带 id。多个候选未消歧时写 ambiguities。
 requested_fields 使用事实关系名；filters 只允许有证据的 kind/state/time_kind/status/relation/direction/depth/function/subject/object。截止类 time_kind=deadline；聚合 function=count 或 count_delays；依赖关系用 relation=requires，subject 为依赖方，object 为前提。统计次数由程序计算。view 专指记忆版本范围：当前状态用 current，历史版本用 history，指定记录时点用带 mode/meaning/at 的 as_of 对象。operation 和 view 独立填写。默认省略 budget，由程序按缺口决定证据预算。若用户明确指定 token 数或页长，budget_basis 中相应键须给出包含该单位与数值的连续原文；followups 为补查上限；time_constraints 中 basis 必须是用户输入中的连续原句。按记录时间回看使用 {"mode":"as_of","at":"带时区时间","meaning":"recorded"}。
 time_constraints 各项 role 选 recorded/event/deadline/submission/exam/reminder/answer/ignore，附 start/end、timezone=Asia/Shanghai 和 basis（本轮支持该限制的原话）。只有可靠解析的范围可作硬约束。completeness 只允许 sufficient（普通查询）或 complete（要求列全）；evidence_detail 默认为 facts。检索词使用用户提问的语言，保留有区分度的动作、对象和限定。自由表述的关系是检索词或所求字段；lookup/overview 的 subject/object/relation 默认是文本检索线索。用户明确要求精确匹配时在 filter_basis 提供相应键和表达精确约束的原文；只有用户明确要求精确相等的三元式值才用 subject/object/relation 硬过滤。先定位实体，再按关系和限定条件查事实；只有用户明确要原话才建议 raw。subqueries 是按顺序的子计划，含 id、depends_on 和 query。仅用于必要的前提。
-每个 ADD/UPDATE 同时生成 search_terms 数组（名称、别名、代码编号）和 facts 数组，每个事实包含 subject、relation、object、quote；quote 必须是该操作 quote 内连续原句。可附 time（对象，role/start/end，日期 YYYY-MM-DD）、condition、scope、certainty、negated；保留条件、否定、时刻和未确定性。summary 沿用 text。昵称用 relation=name，截止/提交用 deadline/submission，依赖用 requires。检索线索不能充当事实。
+每个 ADD/UPDATE 立即给出独立摘要与足以核对每个事项的核心 facts，时间、条件、否定、范围均在前台保留。扩展别名、更多检索词及辅助关系可留待后台补提取，此时 search_terms 填 []。已有完整检索线索可直接给出 search_terms 数组。每个事实包含 subject、relation、object、quote；quote 必须是该操作 quote 内连续原句。可附 time（对象，role/start/end，日期 YYYY-MM-DD）、condition、scope、certainty、negated；保留条件、否定、时刻和未确定性。summary 沿用 text。昵称用 relation=name，截止/提交用 deadline/submission，依赖用 requires。检索线索不能充当事实。
 每条 ADD 或 UPDATE 必须包含 kind、text、quote；quote 必须是本轮用户消息的连续原句。
 将每个事件写成能独立理解的一条记忆：在 text 和核心动作三元式中，用本轮有依据的实体替换指代，写清谁、何时、在哪里、对谁或哪个具体对象做什么。对象源自前一事件且其来历有助于辨认时，保留前一事件的当事人、动作和已知时间。当前事件的 event_start/end 只表示本事件时间，背景日期保留在对象描述或摘要中。原话不足的细节留空；quote 及 basis_id 仍指向真实原句。不要把多项无关经历合并。
 日程列表按本轮 time_context.today 解释日期。明确询问未来七天时包括今天至第六天；对相对范围同时考虑动作时态，询问接下来要做什么优先按将来的计划理解。
@@ -764,7 +764,7 @@ page 仅在 next_cursor 非空时使用。full 仅限 checked_excerpts 中已核
         return self.checked('MANAGER',messages,validate,'补查决策')[0]
 
     def derive(self,items):
-        instruction="""用给定原句补齐旧记忆。只输出 {"items":[{"id":整数,"search_terms":[],"facts":[{"subject":"主体","relation":"属性","object":"值","quote":"原句连续子串"}]}]}。保留否定、条件、scope、certainty、时间限定；交流名字用 name，截止用 deadline，依赖用 requires。不可加入来源中没有的信息。"""
+        instruction="""用每条记忆自己的来源原句补充关键词与可逐字追溯的事实；若提供 summary 和 known_facts，保持同一记忆范围，保留原有限定，避免把同一文本中无关事件混入。只输出 {"items":[{"id":整数,"search_terms":[],"facts":[{"subject":"主体","relation":"属性","object":"值","quote":"原句连续子串"}]}]}。同一主体明确并列的多个值分别提取；有不同条件、范围或时间的值分别保留限定，并让各自的引文覆盖该限定和取值。更正和二选一不要当成并列。保留否定、条件、scope、certainty、时间限定；交流名字用 name，截止用 deadline，依赖用 requires。不可加入来源中没有的信息。"""
         quotes={i['id']:i['quote'] for i in items}
         def validate(out):
             extracted=decode_object(out).get('items')

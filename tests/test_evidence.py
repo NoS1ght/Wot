@@ -83,6 +83,75 @@ class EvidenceTests(unittest.TestCase):
             counts.append(len(statements))
         self.assertEqual(counts[0], counts[1])
 
+    def test_feedback_and_answer_source_reads_do_not_scale_with_each_selected_row(self):
+        from v3.src.backend.engine import Engine
+        from v3.src.backend.models import Client
+        query='Atlas 的复核地点'
+        engine=Engine(self.s, Client({}))
+        reviews=[]
+        def call(channel,messages):
+            prompt=messages[0]['content']
+            if channel=='ANSWER':
+                packets=[json.loads(line) for line in messages[1]['content'].splitlines()[1:]]
+                self.assertTrue(all('sources' not in packet for packet in packets))
+                return '已核对 [M1]',{}
+            if '你负责理解请求' in prompt:
+                out=dict(items=[dict(id='q',kind='query',quote=query,goal=query)])
+            elif '你是长期记忆管理员' in prompt:
+                out=dict(check=dict(restated=query,covered=True,grounded=True),operations=[],queries=[
+                    dict(intent_id='q',query=query,plan=dict(operation='lookup',entities=['Atlas'],
+                         requested_fields=['location'],budget={'followups':1}))])
+            elif '根据检索结果' in prompt:
+                reviews.append(json.loads(messages[1]['content'])['outcome'])
+                out=dict(action='finish')
+            else:
+                self.fail(prompt[:64])
+            return json.dumps(out),{}
+        counts=[]
+        for i in range(64):
+            self.write(f'Atlas 设备 {i} 需要复核','Atlas','item',f'设备{i}',kind='episode',state='plan')
+            if i not in (11,63):continue
+            statements=[]
+            self.s.db.set_trace_callback(statements.append)
+            try:
+                with patch.object(engine.client,'call',side_effect=call):
+                    result=engine.turn(str(i),query,hybrid=False)
+            finally:
+                self.s.db.set_trace_callback(None)
+            self.assertEqual(len(result['ids']), i+1)
+            self.assertTrue(all('quote' not in f for r in reviews[-1]['fact_evidence'] for f in r['facts']))
+            counts.append(sum('FROM fact_entries f' in sql for sql in statements))
+            self.assertFalse(any('SELECT time_kind,certainty FROM memory_times WHERE memory_id=' in sql
+                                 for sql in statements))
+        self.assertGreater(counts[0],0)
+        self.assertEqual(counts[0],counts[1])
+
+    def test_request_snapshots_keep_instants_distinct_and_read_new_status(self):
+        from v3.src.backend.evidence import fact_snapshots
+        mid=self.write('项目等待签字','项目','requires','签字',kind='episode',state='plan')
+        at=self.s.db.execute('SELECT created_at FROM memories WHERE id=?',(mid,)).fetchone()[0]
+        original=fact_snapshots(self.s.db,[(mid,None),(mid,at)])
+        self.s.commit('s','取消项目',[dict(action='PLAN_STATUS',target_id=mid,status='cancelled',quote='取消项目')])
+        snapshots=fact_snapshots(self.s.db,[(mid,None),(mid,at),(mid,None)])
+        self.assertEqual(snapshots[mid,at],original[mid,at])
+        self.assertNotEqual(snapshots[mid,None],original[mid,None])
+        self.assertEqual(snapshots[mid,None]['facts'][-1]['object'],'cancelled')
+        self.assertNotIn('quote',snapshots[mid,None]['facts'][-1])
+
+    def test_raw_derivation_refreshes_followup_reads(self):
+        text='样本装在密封箱里'
+        self.s.commit('s',text,[dict(action='ADD',kind='semantic',text='样本收纳',quote=text)])
+        class Manager:
+            def review(self,plan,feedback):
+                return dict(action='raw',ids=[1],field='容器')
+            def derive(self,items):
+                return [dict(id=1,search_terms=['样本'],facts=[dict(subject='样本',relation='容器',
+                                                                 object='密封箱',quote=text)])]
+        plan=parse_plan(dict(operation='lookup',entities=['样本'],requested_fields=['容器'],budget={'followups':2}))
+        rows, stats, _=run(self.s,self.index,Manager(),plan,'样本在哪',False,(),{},None,None)
+        self.assertTrue(any(s['phase']=='补抽取后重查' and 1 in s['outcome']['exact_ids'] for s in stats['steps']))
+        self.assertEqual(rows[0]['rep']['facts'][0]['object'],'密封箱')
+
     def test_page_ambiguity_unknown_operation(self):
         for x in ('甲','乙'):
             self.write(x+'需签字',x,'requires','签字')

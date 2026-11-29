@@ -20,10 +20,12 @@
 
 **迁移。** 初次使用已有 v2 数据时，在启动 v3 之前执行 `python -m v3.tools.migrate`。它读取 v2 的一致快照，核对、拆出日志，并保留原记忆编号。目标 `v3/runtime/` 须尚未创建；需要另一份副本时通过 `--destination` 指定新目录。应用可用环境变量 `MEMORY_V3_RUNTIME` 指向该目录。单独启动空目录会初始化新库。迁移后两个版本各自记录新对话与提醒。
 
+写入时，来源链接、事实和日程状态通过消息编号与原文范围取回引文。首次打开旧业务库会在一个事务中迁移引用；无法还原的旧引文会使迁移回滚。摘要、事实及其限定按版本保存。核心事实先同步提交，将扩展检索词留空可触发后台补提取。等待提取时，摘要和已绑定的原文片段可在本机检索。后台仅在版本与输入指纹仍有效时发布，详情页可重试失败任务。
+
 使用 DeepSeek 官方接口的 Flash 或 V4 Pro 生成最终回答时，默认推理强度为 low。需要调整时可设置 `ANSWER_REASONING_EFFORT`（none、low、high、max）。拆解和管理模型仍沿用其原配置。
 
 v3 的「模型与检索设置」默认使用本地 Qwen3-Embedding-0.6B，以末词元生成单向量，按余弦相似度排序。原版 BM25 + BGE 和纯关键词检索仍可切换。两款模型按各自名称独立缓存文档向量。安装依赖使用 `python -m pip install -r v3/requirements.txt`。本机权重目录可在根目录 `.env` 设为 `V3_QWEN_PATH`，未设置时加载 Hugging Face 模型 `Qwen/Qwen3-Embedding-0.6B`。原版继续读取 `BGE_MODEL`。
 
-普通语义检索只按相关度断层确定数量。没有断层时保留全部合格候选；全零或断层前不足三条时沿用弱候选保底。原句、改写及核验结果按版本去重，全部以事实、摘要或本轮核准的来源片段送入回答。日志中的 `selected_ids` 可与回答请求的证据标签核对。若完整请求超出显式设置的 `ANSWER_CONTEXT_TOKENS` 或服务商窗口，会报告超限。模型的输出预留由 `ANSWER_OUTPUT_RESERVE` 配置。
+普通语义检索只按相关度断层确定数量。没有断层时保留全部合格候选；全零或断层前不足三条时沿用弱候选保底。原句、改写及核验结果按版本合并为候选。管理模型分批判定与本轮任一问题相关、待定或无关，保留相关与待定项。程序保护结构化命中、已核准的原文和冲突依据。单批校验失败会保留该批，服务不可用时保留未核验候选。在「模型与检索设置 → 送入回答的证据」切换分批筛选、跨批复核或完整候选。服务配置为 `MEMORY_EVIDENCE_FILTER=llm|joint|all`，默认 `llm`。跨批复核仅重判待定项；无法一并核验或响应无效时沿用第一轮清单。模型调用次数、耗时及两阶段的清单可以在逐轮日志查看。逐轮日志的 `candidate_ids`、`evidence_filter`、`selected_ids` 和 `evidence_ids` 分别记录原始候选、分批结果、入选顺序和实际送入回答的版本。若完整请求超出显式设置的 `ANSWER_CONTEXT_TOKENS` 或服务商窗口，会报告超限。模型的输出预留由 `ANSWER_OUTPUT_RESERVE` 配置。
 
 **开发验证。** `python -m unittest discover -s v3/tests -t .` 运行离线回归。`python -m v3.tools.verify_live` 调用真实模型并消耗 API 额度；`python -m v3.tools.benchmark` 运行 BGE 基准。两者均使用临时业务数据并把报告写入默认的 `v3/runtime/reports/`。

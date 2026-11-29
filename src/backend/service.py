@@ -4,7 +4,7 @@ import json
 import os
 from pathlib import Path
 
-from . import models, representations, store as storage
+from . import derive_queue, models, representations, store as storage
 from .engine import Engine
 from .retrieval import ORIGINAL_BGE
 from .scheduler import start_worker
@@ -15,7 +15,7 @@ RUNTIME = Path(__file__).resolve().parents[2] / 'runtime'
 
 def configuration():
     settings = models.config()
-    relevant = {k: v for k, v in settings.items() if k.startswith(('MANAGER_', 'ANSWER_')) or k in ('BGE_MODEL', 'V3_QWEN_PATH')}
+    relevant = {k: v for k, v in settings.items() if k.startswith(('MANAGER_', 'ANSWER_')) or k in ('BGE_MODEL', 'V3_QWEN_PATH', 'MEMORY_EVIDENCE_FILTER')}
     # Streamlit can reload backend modules without clearing cached resources.
     # Invalidate a service which still holds instances of the previous classes.
     generation=(id(SecretaryService),id(Engine),id(models.Client))
@@ -34,6 +34,11 @@ class SecretaryService:
         self._engine = Engine(self._store, client)
         self._comparison_engine = Engine(self._store, client, settings.get('BGE_MODEL') or ORIGINAL_BGE)
         self._worker = None
+        self._derivations = None
+        if settings.get('MANAGER_MODEL') and settings.get('MANAGER_BASE_URL'):
+            self._derivations = derive_queue.DerivationWorker(self._store, models.Client(settings))
+            self._store._derivation_worker = self._derivations
+            self._derivations.wake()
         self._store.schedule_review()
 
     def epoch(self):
@@ -51,6 +56,8 @@ class SecretaryService:
             return engine.turn(*args, **kwargs)
         finally:
             self._store.schedule_review()
+            if self._derivations:
+                self._derivations.wake()
             self.pending_tasks()
 
     def pending_tasks(self):
@@ -77,7 +84,21 @@ class SecretaryService:
         with self._store.lock:
             self._store.expire()
             db = self._store.db
+            if self._derivations and revision > 0:
+                with db:
+                    queued = derive_queue.enqueue(db, revision)
+                if queued:
+                    self._derivations.wake()
             return representations.source(db, revision), representations.version_info(db, revision)
+
+    def retry_derivation(self, revision):
+        if not self._derivations:
+            return False
+        with self._store.lock, self._store.db:
+            queued = derive_queue.retry(self._store.db, revision)
+        if queued:
+            self._derivations.wake()
+        return bool(queued)
 
     def review_report(self):
         with self._store.lock:
@@ -97,7 +118,10 @@ class SecretaryService:
                 WHERE ma.active AND mb.active AND a.revision_id!=b.revision_id AND a.object!=b.object'''):
                 related.setdefault(source,[]).append(target)
             statuses = dict(self._store.db.execute('SELECT memory_id,status FROM current_plan_status'))
-            return [dict(row, agenda_status=statuses.get(representations.version_info(self._store.db,row['id'])['memory_id']),
+            derivations = dict(self._store.db.execute(
+                "SELECT revision_id,state FROM derivation_jobs WHERE state!='done'"))
+            return [dict(row, derivation_state=derivations.get(row['id']),
+                         derivation_available=bool(self._derivations), agenda_status=statuses.get(representations.version_info(self._store.db,row['id'])['memory_id']),
                          related=related.get(row['id'],[]),version=representations.version_info(self._store.db, row['id']),
                          sources=self._store.evidence(row['id'])) for row in self._store.memories()]
 
@@ -110,6 +134,8 @@ class SecretaryService:
             op = {key: row[key] for key in ('kind', 'state', 'slot', 'event_start', 'event_end', 'expires_at')}
             op.update(action='UPDATE', target_id=row['id'], text=value, quote=value)
             self._store.commit(session, value, [op])
+            if self._derivations:
+                self._derivations.wake()
 
     def history(self, session):
         with self._store.lock:

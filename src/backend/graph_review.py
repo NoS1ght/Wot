@@ -6,11 +6,6 @@ from datetime import datetime, timedelta, timezone
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS graph_review(person TEXT PRIMARY KEY, support TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS review_questions(person TEXT PRIMARY KEY, asked_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS plan_status(memory_id INTEGER REFERENCES memories(id), message_id INTEGER REFERENCES messages(id),
-    status TEXT NOT NULL, quote TEXT NOT NULL, PRIMARY KEY(memory_id,message_id));
-CREATE VIEW IF NOT EXISTS current_plan_status AS
-SELECT s.* FROM plan_status s WHERE s.message_id=(SELECT max(x.message_id) FROM plan_status x
-  WHERE x.memory_id=s.memory_id);
 CREATE TABLE IF NOT EXISTS reminder_plans(task_id INTEGER PRIMARY KEY REFERENCES tasks(id),memory_id INTEGER REFERENCES memories(id));
 CREATE TABLE IF NOT EXISTS logs.intent_details(message_id INTEGER PRIMARY KEY, details TEXT NOT NULL);
 """

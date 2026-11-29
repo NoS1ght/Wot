@@ -123,11 +123,12 @@ class StoredFactTests(unittest.TestCase):
             old.commit('s', text, [first])
             # Reconstruct the source key shipped before multiple spans per message.
             with old.db:
-                old.db.execute('ALTER TABLE sources RENAME TO span_fixture')
-                old.db.execute('CREATE TABLE sources(memory_id INTEGER REFERENCES memories(id),'
+                old.db.execute('CREATE TABLE legacy_pairs(memory_id INTEGER REFERENCES memories(id),'
                                'message_id INTEGER REFERENCES messages(id), quote TEXT NOT NULL,PRIMARY KEY(memory_id,message_id))')
-                old.db.execute('INSERT INTO sources SELECT * FROM span_fixture')
-                old.db.execute('DROP TABLE span_fixture')
+                old.db.execute('INSERT INTO legacy_pairs SELECT * FROM sources')
+                old.db.execute('DROP VIEW sources')
+                old.db.execute('ALTER TABLE legacy_pairs RENAME TO sources')
+                old.db.execute('DELETE FROM source_links')
                 old.db.execute('CREATE INDEX idx_sources_message ON sources(message_id)')
         with patch.object(Store, 'schedule_review'), patch('v3.src.backend.service.models.config', return_value={}):
             service = SecretaryService(runtime)

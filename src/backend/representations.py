@@ -1,6 +1,9 @@
 """Versioned representations and provenance. A revision id always identifies one original row."""
 import json
 import re
+from datetime import datetime, time, timezone, timedelta
+
+from . import provenance
 
 FACT_FIELDS = ('subject', 'relation', 'object', 'time', 'condition', 'scope', 'certainty', 'negated')
 
@@ -11,6 +14,114 @@ def fact_key(fact, *, include_object=True):
     if values['negated'] is None:
         values['negated'] = False
     return json.dumps(values, ensure_ascii=False, sort_keys=True)
+
+
+def _time_window(fact):
+    timing = fact.get('time')
+    if not isinstance(timing, dict) or not timing.get('role') or not timing.get('start'):
+        return None
+    bounds = []
+    for i, value in enumerate((timing['start'], timing.get('end') or timing['start'])):
+        try:
+            dt = datetime.fromisoformat(value.replace('Z','+00:00'))
+        except (ValueError, TypeError, AttributeError):
+            return None
+        if i == 1 and len(value) == 10:
+            dt = datetime.combine(dt.date(),time.max)
+        bounds.append(dt if dt.tzinfo else dt.replace(tzinfo=timezone(timedelta(hours=8))))
+    return (timing['role'], *bounds) if bounds[0] <= bounds[1] else None
+
+
+def _listed_values(group, source):
+    """Find affirmative literal lists whose members can be traced to their own quotes."""
+    values = {f['object'] for f in group if f['quote'] in source and f['object'].casefold() in f['quote'].casefold()}
+    if len(values)<2:
+        return []
+    def word(value):
+        left = r'(?<![a-z0-9_])' if value[0].isascii() and value[0].isalnum() else ''
+        right = r'(?![a-z0-9_])' if value[-1].isascii() and value[-1].isalnum() else ''
+        return left+re.escape(value)+right
+    member = '(?:'+'|'.join(word(v) for v in sorted(values,key=len,reverse=True))+')'
+    relation = re.escape(group[0]['relation'])
+    strong = rf'(?:、|和|与|及|以及|&|\band\b|(?:也|还|同时){relation})'
+    sep = rf'\s*(?:[,，]\s*(?:{strong})?|{strong})\s*'
+    pattern = rf'{member}(?:{sep}{member})+'
+    groups = []
+    for clause in re.split(r'[。！？；;.!?\n]',source):
+        if re.search(r'[不没未非或]|替代|取代|改[为成]|二选一|\b(?:no|not|never|instead|either|or|replaced?)\b',clause,re.I):
+            continue
+        for match in re.finditer(pattern,clause,re.I):
+            text = match.group()
+            # A comma alone can also separate an old value from its correction.
+            if re.search(strong,re.sub(member,'',text,flags=re.I),re.I):
+                groups.append({x.group().casefold() for x in re.finditer(member,text,re.I)})
+    return groups
+
+
+def _compatible_supplements(left, right, listed):
+    # left is the proposed assertion. Its new qualifier cannot compensate for a
+    # restriction silently removed from another dimension of the same assertion.
+    same_value = (left['object']==right['object']
+                  and bool(left.get('negated'))==bool(right.get('negated')))
+    a_time,b_time = _time_window(left),_time_window(right)
+    if same_value:
+        if right.get('certainty') and left.get('certainty')!=right['certainty']:
+            return False
+        for field in ('condition','scope'):
+            old, new = right.get(field), left.get(field)
+            if old and old!=new:
+                if not (isinstance(old,str) and isinstance(new,str) and old in new and new in left['quote']):
+                    return False
+                addition = new.replace(old,'',1)
+                if re.search(r'[或和与及、非不]|\b(?:or|and|except|not)\b',addition,re.I):
+                    return False
+        if right.get('time') and left.get('time')!=right['time']:
+            if not a_time or not b_time or a_time[0]!=b_time[0]:
+                return False
+            overlaps = a_time[1]<=b_time[2] and b_time[1]<=a_time[2]
+            if overlaps and not (b_time[1]<=a_time[1] and a_time[2]<=b_time[2]):
+                return False
+    same_assertion = same_value and left.get('certainty')==right.get('certainty')
+    for field in ('condition','scope'):
+        a,b = left.get(field),right.get(field)
+        if (isinstance(a,str) and isinstance(b,str) and a and b and a!=b
+                and a in left['quote'] and b in right['quote']):
+            return True
+        if same_assertion and not b and isinstance(a,str) and a and a in left['quote']:
+            return True
+    a,b = a_time,b_time
+    if a and b and a[0]==b[0] and (a[2]<b[1] or b[2]<a[1]):
+        return True
+    if same_assertion and a and (not right.get('time') or
+            (b and a[0]==b[0] and b[1]<=a[1] and a[2]<=b[2] and a[1:]!=b[1:])):
+        return True
+    if (left['object']==right['object'] or left.get('negated') or right.get('negated')
+            or any(left.get(k)!=right.get(k) for k in ('time','condition','scope','certainty'))):
+        return False
+    pair = {left['object'].casefold(),right['object'].casefold()}
+    return any(pair<=members for members in listed)
+
+
+def _new_supplements(existing, incoming, source):
+    known = {fact_key(f) for f in existing}
+    by_relation = {}
+    for f in existing:
+        by_relation.setdefault((f['subject'],f['relation']),[]).append(f)
+    proposals = {}
+    for f, starts in incoming:
+        key = fact_key(f)
+        if key not in known:
+            known.add(key)
+            proposals.setdefault((f['subject'],f['relation']),[]).append((f,starts))
+    accepted = []
+    for pair, group in proposals.items():
+        prior = by_relation.get(pair,[])
+        listed = _listed_values(prior+[f for f,_ in group],source)
+        compatible = [(f,s) for f,s in group if all(_compatible_supplements(f,x,listed) for x in prior)]
+        # Decide simultaneously so input order cannot pick the winner of a conflict.
+        accepted.extend((f,s) for f,s in compatible
+                        if all(f is x or _compatible_supplements(f,x,listed) for x,_ in compatible))
+    return accepted
 
 
 SCHEMA = """
@@ -28,62 +139,83 @@ WITH RECURSIVE allowed(id) AS (
 ) SELECT id FROM allowed;
 CREATE TABLE IF NOT EXISTS representations(
  revision_id INTEGER PRIMARY KEY REFERENCES memories(id), terms TEXT NOT NULL, status TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS memory_facts(
- revision_id INTEGER REFERENCES memories(id),subject TEXT NOT NULL,relation TEXT NOT NULL,
- object TEXT NOT NULL,message_id INTEGER REFERENCES messages(id),offset INTEGER NOT NULL,
- quote TEXT NOT NULL,qualifiers TEXT NOT NULL,UNIQUE(revision_id,subject,relation,object,message_id,offset,qualifiers));
-CREATE INDEX IF NOT EXISTS facts_subject_relation ON memory_facts(subject,relation);
-CREATE INDEX IF NOT EXISTS facts_relation_object ON memory_facts(relation,object);
 CREATE TABLE IF NOT EXISTS bubble_details(message_id INTEGER PRIMARY KEY REFERENCES messages(id),
  written TEXT NOT NULL,cited TEXT NOT NULL);
 """
 
-def persist(db, revision, message, raw, quote, data):
-    """Only publish a complete validated extraction bound to this revision and source span."""
-    if not db.execute('SELECT 1 FROM memories WHERE id=? AND active=1',(revision,)).fetchone():
+def persist(db, revision, message, raw, quote, data, *, supplement=False):
+    """Bind extracted facts to the exact source; keep supplemental facts outside write identity."""
+    linked = db.execute("""SELECT m.text,s.starts FROM source_ranges s JOIN messages m ON m.id=s.message_id
+        JOIN memories k ON k.id=s.memory_id WHERE k.active AND s.memory_id=? AND s.message_id=? AND s.quote=?
+        AND (k.expires_at IS NULL OR julianday(k.expires_at)>julianday('now'))""",(revision,message,quote)).fetchone()
+    if not linked:
         return False
-    linked=db.execute('SELECT m.text FROM sources s JOIN messages m ON m.id=s.message_id WHERE s.memory_id=? AND s.message_id=? AND s.quote=?',
-                      (revision,message,quote)).fetchone()
-    if not linked:return False
-    raw=linked[0]
-    entries=data.get('facts')
-    terms=data.get('search_terms',[])
-    if not entries and not terms:
+    raw, source_starts = linked[0], json.loads(linked[1])
+    prior = db.execute('SELECT status,terms FROM representations WHERE revision_id=?',(revision,)).fetchone()
+    ready = prior is not None and prior['status']=='ready'
+    if ready and not supplement:
         return False
-    status='ready'
-    facts=[]
+    terms = data.get('search_terms', [])
+    entries = data.get('facts', [])
+    if not terms and not entries:
+        return False
+    facts = []
     try:
         if not isinstance(terms,list) or any(not isinstance(t,str) for t in terms):
             raise ValueError
-        if not isinstance(entries,list) or not entries:
+        if not isinstance(entries,list) or (not entries and not ready):
             raise ValueError
         for f in entries:
-            fields=[f[k] for k in ('subject','relation','object','quote')]
-            if not all(isinstance(v,str) and v.strip() for v in fields) or fields[3] not in quote:
+            fields = [f[k] for k in ('subject','relation','object','quote')]
+            if not all(isinstance(v,str) and v.strip() for v in fields):
                 raise ValueError
-            qualifiers={k:f[k] for k in FACT_FIELDS[3:] if f.get(k) is not None}
-            facts.append((revision,*fields[:3],message,raw.index(quote)+quote.index(fields[3]),fields[3],
-                          json.dumps(qualifiers,ensure_ascii=False,sort_keys=True)))
-    except (TypeError,KeyError,ValueError):
-        status,terms,facts='failed',[],[]
-    prior=db.execute('SELECT status FROM representations WHERE revision_id=?',(revision,)).fetchone()
-    if prior and prior[0]=='ready':
+            starts = provenance.bound_starts(fields[3], [(quote,source_starts)])
+            if not starts:
+                raise ValueError
+            if f.get('offset') is not None:
+                offset = f['offset']
+                if type(offset) is not int or offset not in starts:
+                    raise ValueError
+                starts = [offset]
+            facts.append((f, starts))
+    except (KeyError, TypeError, ValueError):
+        if not ready:
+            db.execute("INSERT OR REPLACE INTO representations VALUES(?, '[]','failed')",(revision,))
         return False
-    db.execute('INSERT OR REPLACE INTO representations VALUES(?,?,?)',(revision,json.dumps(terms,ensure_ascii=False),status))
-    db.executemany('INSERT OR IGNORE INTO memory_facts VALUES(?,?,?,?,?,?,?,?)',facts)
-    return status=='ready'
+    known_terms = json.loads(prior['terms']) if ready else []
+    merged_terms = list(dict.fromkeys([*known_terms,*terms]))
+    changed = not ready or known_terms!=merged_terms
+    if changed:
+        db.execute("INSERT OR REPLACE INTO representations VALUES(?,?,'ready')",
+                   (revision,json.dumps(merged_terms,ensure_ascii=False)))
+    if ready:
+        facts = _new_supplements(representation(db,revision,quotes=True)['facts'], facts, quote)
+    for f, starts in facts:
+        key = (f['subject'], f['relation'])
+        q = f['quote']
+        ref = provenance.reference(db,message,raw,q,starts)
+        qualifiers = {k:f[k] for k in FACT_FIELDS[3:] if f.get(k) is not None}
+        added = db.execute('INSERT OR IGNORE INTO fact_entries VALUES(?,?,?,?,?,?,?)',
+            (revision,*key,f['object'],ref,json.dumps(qualifiers,ensure_ascii=False,sort_keys=True),
+             'derived' if ready else 'core'))
+        changed |= added.rowcount>0
+    return changed
 
-def load_representations(db, revision_ids, *, quotes=True, at=None):
+
+def load_representations(db, revision_ids, *, quotes=True, at=None, core_only=False):
     """Read facts for the caller's eligible revisions at one recorded instant."""
     revisions = list(dict.fromkeys(revision_ids))
     result = {mid: dict(status='pending', search_terms=[], facts=[]) for mid in revisions}
     fields = ('subject', 'relation', 'object', 'message_id', 'offset') + (('quote',) if quotes else ())
-    projection = ', '.join('f.' + field for field in fields)
-    status_quote = ', s.quote' if quotes else ''
+    ref_table = 'quoted_ranges' if quotes else 'quote_refs'
+    core_filter = "AND f.origin='core'" if core_only else ''
+    offset_sql = "CASE WHEN json_array_length(q.starts)=1 THEN json_extract(q.starts,'$[0]') END"
+    quote_sql = ',q.quote' if quotes else ''
+    status_fields = f's.status,s.message_id,{offset_sql} AS offset{quote_sql}'
     # Only metadata is needed to enforce the date constraint on original sources.
     source_filter = '' if at is None else """AND EXISTS (
         SELECT 1 FROM sources src JOIN messages msg ON msg.id=src.message_id
-        WHERE src.memory_id=f.revision_id AND src.message_id=f.message_id
+        WHERE src.memory_id=f.revision_id AND src.message_id=q.message_id
         AND julianday(msg.created_at)<=julianday(?))"""
     for start in range(0, len(revisions), 500):
         ids = revisions[start:start + 500]
@@ -92,26 +224,30 @@ def load_representations(db, revision_ids, *, quotes=True, at=None):
         for row in db.execute(f'SELECT revision_id, status, terms FROM representations WHERE revision_id IN ({markers})', ids):
             rep = result[row['revision_id']]
             rep.update(status=row['status'], search_terms=json.loads(row['terms']))
-        for row in db.execute(f"""SELECT f.revision_id, {projection}, f.qualifiers FROM memory_facts f
-            WHERE f.revision_id IN ({markers}) {source_filter}
-            ORDER BY f.revision_id, f.subject, f.relation, f.object, f.message_id, f.offset, f.qualifiers""", params):
+        for row in db.execute(f"""SELECT f.revision_id,f.subject,f.relation,f.object,q.message_id,
+            {offset_sql} AS offset{quote_sql},f.qualifiers FROM fact_entries f JOIN {ref_table} q ON q.id=f.ref_id
+            WHERE f.revision_id IN ({markers}) {source_filter} {core_filter}
+            ORDER BY f.revision_id,f.subject,f.relation,f.object,q.message_id,offset,f.qualifiers""", params):
             fact = {field: row[field] for field in fields} | json.loads(row['qualifiers'])
             result[row['revision_id']]['facts'].append(fact)
         if at is None:
-            status_query = f"""SELECT v.revision_id, s.status, s.message_id{status_quote}
-                FROM current_plan_status s JOIN memory_versions v ON v.memory_id=s.memory_id
-                JOIN memories m ON m.id=v.revision_id WHERE v.revision_id IN ({markers}) AND m.active"""
+            status_query = f"""SELECT v.revision_id,{status_fields}
+                FROM plan_status_entries s JOIN {ref_table} q ON q.id=s.ref_id
+                JOIN memory_versions v ON v.memory_id=s.memory_id JOIN memories m ON m.id=v.revision_id
+                WHERE v.revision_id IN ({markers}) AND m.active AND s.message_id=(
+                    SELECT max(x.message_id) FROM plan_status_entries x WHERE x.memory_id=s.memory_id)"""
         else:
             # Apply changes in recorded order, so each revision ends at its last visible status.
-            status_query = f"""SELECT v.revision_id, s.status, s.message_id{status_quote}
-                FROM plan_status s JOIN memory_versions v ON v.memory_id=s.memory_id
+            status_query = f"""SELECT v.revision_id,{status_fields}
+                FROM plan_status_entries s JOIN {ref_table} q ON q.id=s.ref_id
+                JOIN memory_versions v ON v.memory_id=s.memory_id
                 JOIN messages m ON m.id=s.message_id WHERE v.revision_id IN ({markers})
                 AND julianday(m.created_at)<=julianday(?) ORDER BY m.created_at, m.id"""
         current = {row['revision_id']: row for row in db.execute(status_query, params)}
         for mid, row in current.items():
             facts = result[mid]['facts']
             facts[:] = [fact for fact in facts if fact['relation'] != 'status']
-            status = dict(subject='日程', relation='status', object=row['status'], message_id=row['message_id'], offset=0)
+            status = dict(subject='日程', relation='status', object=row['status'], message_id=row['message_id'], offset=row['offset'])
             if quotes:
                 status['quote'] = row['quote']
             facts.append(status)
@@ -129,18 +265,24 @@ def excerpts(db,revision):
     if revision<0:
         return [dict(r) for r in db.execute("""SELECT id AS message_id,text AS quote FROM messages
             WHERE id=? AND usable AND role='user'""",(-revision,))]
-    return [dict(r) for r in db.execute("""SELECT s.message_id,s.quote FROM sources s
-        JOIN readable_revisions a ON a.id=s.memory_id WHERE s.memory_id=? ORDER BY message_id,s.rowid""",(revision,))]
+    return [dict(r) for r in db.execute("""SELECT s.message_id,s.quote FROM source_ranges s
+        JOIN readable_revisions a ON a.id=s.memory_id WHERE s.memory_id=? ORDER BY message_id,s.source_id""",(revision,))]
 
 
 def source(db,revision):
     if revision<0:
         return [dict(r) for r in db.execute("""SELECT id AS message_id,text AS quote,text,session,created_at
             FROM messages WHERE id=? AND usable=1 AND role='user'""",(-revision,))]
-    return [dict(r) for r in db.execute("""SELECT s.message_id,s.quote,m.session,m.created_at,
+    result = []
+    for r in db.execute("""SELECT s.message_id,s.quote,m.session,m.created_at,s.starts,s.char_length,
        CASE WHEN k.active AND m.usable THEN m.text ELSE s.quote END AS text
-       FROM sources s JOIN messages m ON m.id=s.message_id JOIN memories k ON k.id=s.memory_id
-       JOIN readable_revisions a ON a.id=k.id WHERE s.memory_id=? ORDER BY m.id,s.rowid""",(revision,))]
+       FROM source_ranges s JOIN messages m ON m.id=s.message_id JOIN memories k ON k.id=s.memory_id
+       JOIN readable_revisions a ON a.id=k.id WHERE s.memory_id=? ORDER BY m.id,s.source_id""",(revision,)):
+        row = dict(r)
+        starts, length = json.loads(row.pop('starts')), row.pop('char_length')
+        row.update(ranges=[[start,start+length] for start in starts], ambiguous=len(starts)>1)
+        result.append(row)
+    return result
 
 def bubble_record(db,message):
     saved=db.execute('SELECT written,cited FROM bubble_details WHERE message_id=?',(message['id'],)).fetchone()

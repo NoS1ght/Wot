@@ -143,7 +143,11 @@ def main():
         hybrid = st.checkbox('使用向量检索', value=True, key='hybrid')
         retrieval_mode = st.selectbox('向量检索方案', ['Qwen3-Embedding-0.6B · 单向量', '原版 · BM25 + BGE'],
                                       key='retrieval_mode', disabled=not hybrid)
-        st.caption('普通检索在相关度断层处截断；没有断层时保留全部候选。入选记忆去重后全部送入回答。')
+        filter_labels = {None:'按服务配置', 'llm':'分批筛选', 'joint':'分批筛选＋跨批复核',
+                         'all':'全部候选（对照）'}
+        evidence_filter_mode = st.selectbox('送入回答的证据', list(filter_labels),
+                                            format_func=filter_labels.get, key='evidence_filter_mode')
+        st.caption('分批筛选会调用管理模型核验证据；候选多时耗时会增加。')
         strategy = 'relevance'
         start = end = None
         if st.checkbox('按事件日期筛选'):
@@ -219,6 +223,14 @@ def main():
             version=row['version']
             with st.expander(f"[M{version['memory_id']}] {label} · {row['text'][:80]}"):
                 st.write(row['text'])
+                if row.get('derivation_state'):
+                    state = row['derivation_state']
+                    st.caption({'pending':'等待后台补提取', 'running':'正在补提取关键词与事实',
+                                'failed':'后台补提取失败，原文和已保存事实仍可查询'}[state])
+                    if state == 'failed' and row['derivation_available'] and st.button(
+                            '重试后台提取', key=f"derive_retry_{row['id']}"):
+                        service.retry_derivation(row['id'])
+                        st.rerun()
                 if row['agenda_status']:
                     st.caption('日程状态：'+{'cancelled':'已取消','written':'已写完','completed':'已完成','submitted':'已提交'}[row['agenda_status']])
                 if row['related']:
@@ -298,7 +310,8 @@ def main():
             try:
                 result=service.turn(current,text,st.session_state.get('previous',[]),hybrid,
                                    strategy=strategy,start=start,end=end,progress=show_progress,
-                                   original_retrieval=retrieval_mode=='原版 · BM25 + BGE')
+                                   original_retrieval=retrieval_mode=='原版 · BM25 + BGE',
+                                   evidence_filter_mode=evidence_filter_mode)
             except Exception as exc:
                 if st.session_state.get('epoch') != service.epoch():
                     reset_context()

@@ -86,10 +86,25 @@ class Index:
         if revision != self.revision:
             self.rows = self.store.memories()
             representations = load_representations(self.store.db, (row['id'] for row in self.rows), quotes=False)
+            # Until extraction succeeds, the canonical source span is a local retrieval key.
+            # Only the memory's own span is indexed, even when it shares a message with other facts.
+            pending = [mid for mid, rep in representations.items()
+                       if rep['status'] != 'ready' or not rep['search_terms']]
+            source_keys = {}
+            for start in range(0, len(pending), 500):
+                chunk = pending[start:start + 500]
+                params = ','.join('?' for _ in chunk)
+                for mid, quote in self.store.db.execute(
+                    f'SELECT memory_id,quote FROM sources WHERE memory_id IN ({params}) ORDER BY memory_id,message_id,quote',
+                    chunk):
+                    source_keys.setdefault(mid, []).append(quote)
             for row in self.rows:
                 rep=representations[row['id']]
                 parts=[row['text'],*rep['search_terms']]
                 parts.extend(' '.join(str(f[k]) for k in ('subject','relation','object','condition','scope') if f.get(k)) for f in rep['facts'])
+                for quote in source_keys.get(row['id'], ()):
+                    if quote and quote not in parts:
+                        parts.append(quote)
                 row['index_text']=' '.join(parts)
                 if len(parts)>1:
                     row['content_hash']=hashlib.sha256(row['index_text'].encode()).hexdigest()

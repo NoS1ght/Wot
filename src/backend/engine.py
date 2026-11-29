@@ -1,7 +1,8 @@
 """串行双模型流程；没有后台写入竞态，也不缓存生成的答案。"""
 from datetime import date, datetime, timezone
 from . import graph_review, representations as reps
-from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer
+from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots
+from .evidence_filter import select_evidence
 import json
 import re
 import time
@@ -34,7 +35,7 @@ class Engine:
         self.store, self.client = store, client
         self.index = Index(store,model,embedder)
 
-    def turn(self, session, text, previous=(), hybrid=True, top_k=None, strategy='stable', start=None, end=None, progress=lambda stage: None):
+    def turn(self, session, text, previous=(), hybrid=True, top_k=None, strategy='stable', start=None, end=None, progress=lambda stage: None, *, evidence_filter_mode=None):
         """Answer retrieval is adaptive; top_k remains an accepted legacy argument."""
         began = time.perf_counter()
         stage_start = began
@@ -52,7 +53,7 @@ class Engine:
             clock_token=turn_clock.set(datetime.now(timezone.utc))
             token=model_calls.set(trace['model_calls'])
             try:
-                return self._turn(session,text,previous,hybrid,strategy,start,end,trace,advance)
+                return self._turn(session,text,previous,hybrid,strategy,start,end,trace,advance,evidence_filter_mode)
             except Exception as exc:
                 trace['error_type']=type(exc).__name__
                 trace.update(error_stage=stage,error_message=str(exc)[:500])
@@ -108,7 +109,7 @@ class Engine:
         self.store.log_metrics(session,metrics,None if mutated else trace)
         return dict(answer=result,memories=[],ids=[],receipts=receipts,messages=[],metrics=metrics,mutated=mutated,epoch=self.store.epoch())
 
-    def _turn(self,session,text,previous,hybrid,strategy,start,end,trace,progress):
+    def _turn(self,session,text,previous,hybrid,strategy,start,end,trace,progress,evidence_filter_mode=None):
         if not text.strip() or len(text)>6000:
             raise ValueError('请输入 1～6000 字符。')
         began = time.perf_counter()
@@ -128,7 +129,7 @@ class Engine:
                         confirmation=self._confirm_pending(session,pair[1],dict(trace))
                         if confirmation is not None:
                             # Both are durable turns. The response to this request includes both receipts.
-                            remaining=self._turn(session,pair[2],(),hybrid,strategy,start,end,trace,progress)
+                            remaining=self._turn(session,pair[2],(),hybrid,strategy,start,end,trace,progress,evidence_filter_mode)
                             remaining['answer']=confirmation['answer']+'\n\n'+remaining['answer']
                             remaining['receipts']=confirmation['receipts']+remaining['receipts']
                             remaining['mutated'] |= confirmation['mutated']
@@ -539,12 +540,17 @@ class Engine:
                     key=step.get('intent_id','root')
                     if key in plans:
                         groups.setdefault(key,set()).update(step['outcome']['hits'])
+                # Later queries may enrich a revision already selected by an earlier query.
+                # Read one fresh final snapshot per (physical revision, recorded instant).
+                snapshots=fact_snapshots(self.store.db, ((r['id'],at) for r in selected
+                    for at in [r.get('as_of'), *r.get('query_views',{}).values()]))
+                metadata=self.store.packet_metadata(selected)
                 for row in selected:
                     mid=row['id']
-                    version=reps.version_info(self.store.db,mid)
+                    version,timing=metadata[mid]
                     historical=not row['active'] or bool(row.get('as_of'))
                     label=(f"S{-mid}" if mid<0 else f"M{version['memory_id']}"+(f"@v{version['version']}" if historical else ''))
-                    rep=reps.representation(self.store.db,mid,quotes=False,at=row.get('as_of'))
+                    rep=snapshots[mid,row.get('as_of')]
                     facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')} for f in rep['facts']]
                     # Identity and version are encoded in the citation label; keep source spans local.
                     packet={'label':label}
@@ -557,7 +563,7 @@ class Engine:
                         packet.pop('as_of',None)
                         packet['views']=[]
                         for at in dict.fromkeys(views.values()):
-                            snapshot=reps.representation(self.store.db,mid,quotes=False,at=at)
+                            snapshot=snapshots[mid,at]
                             packet['views'].append(dict(as_of=at or 'current',
                                 query_ids=[k for k,v in views.items() if v==at],
                                 facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')}
@@ -567,7 +573,7 @@ class Engine:
                     if row['state']=='plan':
                         packet['state']='plan'
                     if row['kind']=='episode':
-                        packet.update({k:v for k,v in self.store.time_details(row).items() if v!='unknown'})
+                        packet.update({k:v for k,v in timing.items() if v!='unknown'})
                         packet.update({k:row[k] for k in ('event_start','event_end') if row[k]})
                     if mid in search_metrics.get('fallback_ids',[]):
                         packet['weak_candidate']=True
@@ -629,29 +635,73 @@ class Engine:
                 def count(value):
                     return len(tokenizer.encode(value,add_special_tokens=False).ids) if tokenizer else len(value.encode('utf-8'))
                 evidence,decisions=arrange(packets,groups,plans,steps,count)
-                trace['selected_ids']=[item['id'] for item,_ in evidence]
+                trace['candidate_ids']=[item['id'] for item,_ in evidence]
+                questions = [
+                    dict(question=item_map.get(q['intent_id'], {}).get('quote', text), query=q['query'],
+                         plan={k: plans[q['intent_id']][k] for k in
+                               ('entities','requested_fields','filters','time_constraints','view','operation')
+                               if k in plans[q['intent_id']]})
+                    for q in (queries or []) if q['intent_id'] in plans]
+                if not questions and not queries:
+                    questions = [text]
+                if evidence and not receipt_only:
+                    # Program-verified fields, explicit source reads and structured matches
+                    # must remain available even if the semantic screener disagrees.
+                    protected = set(search_metrics.get('raw_ids', ()))
+                    for step in steps:
+                        outcome = step['outcome']
+                        protected.update(outcome.get('exact_ids', ()))
+                        if (outcome.get('operation') in ('list','aggregate','relation','history')
+                                or outcome.get('answer_status') == 'conflict'):
+                            protected.update(outcome['hits'])
+                    ordered_packets = {item['id']: packets[item['id']] for item, _ in evidence}
+                    approved, screening = select_evidence(
+                        self.client, questions, ordered_packets, protected, progress=progress, mode=evidence_filter_mode)
+                    evidence = [(item, block) for item, block in evidence if item['id'] in approved]
+                    for d in decisions:
+                        if d['version_id'] not in approved:
+                            d.update(in_context=False, exit_reason='screened_unrelated')
+                    trace['evidence_filter'] = screening
+                    kept_ids = [item['id'] for item, _ in evidence]
+                    search_metrics.update(filter_status=screening['status'], filter_ms=screening['elapsed_ms'],
+                                          filter_batches=len(screening['batches']),
+                                          filter_excluded=len(packets)-len(kept_ids))
+                    if 'joint_review' in screening:
+                        search_metrics['joint_review_status'] = screening['joint_review']['status']
+                        provisional = screening['provisional']
+                        trail.append(dict(stage='分批筛选清单',count=len(provisional),ids=provisional,
+                                          summary='跨批复核之前的入选项'))
+                    detail = {'bypass':'；沿用完整候选', 'manager_unconfigured':'；未配置筛选模型',
+                              'partial':'；未完成判定的批次已保留'}.get(screening['status'], '')
+                    trail.append(dict(stage='入模证据清单', count=len(kept_ids), ids=kept_ids,
+                                      summary=f'筛选前 {len(packets)} 条，保留 {len(kept_ids)} 条'+detail))
+                trace['selected_ids'] = [item['id'] for item, _ in evidence]
+                included = [d for d in decisions if d['in_context']]
                 for key,ids in groups.items():
                     r=reports[key]
                     requested=set(plans[key]['requested_fields'])
-                    supported={field for d in decisions for field in d['supports_fields'].get(key,[])}
-                    r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in decisions
+                    supported={field for d in included for field in d['supports_fields'].get(key,[])}
+                    r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in included
                         if field in d['supports_fields'].get(key,[])] for field in sorted(supported)}
                     r['context_missing_fields']=sorted(requested-supported)
                     r['context_coverage']=r['coverage']
                     if r['context_missing_fields']:
                         r['coverage']=r['context_coverage']='partial'
                         r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'字段缺少已核验的入模依据']))
+                    if ids and not any(d['version_id'] in ids for d in included):
+                        r.update(answer_status='unknown', coverage='partial', context_coverage='partial')
+                        r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'候选未能提供入模证据']))
                     limit=plans[key]['budget'].get('tokens')
                     basis=plans[key].get('budget_basis',{}).get('tokens')
                     if limit is not None and basis and basis in text:
-                        cost=sum(d['token_cost'] for d in decisions if d['version_id'] in ids)
+                        cost=sum(d['token_cost'] for d in included if d['version_id'] in ids)
                         if cost>limit:
                             raise AnswerCapacityError(f'本项 {len(ids)} 条入选证据估计需要 {cost} token，'
                                                       f'超过本轮明确指定的 {limit} token；未发送删减版。')
                 messages[1]['content']='记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)
                 messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
                 prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
-                search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in decisions),
+                search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in included),
                     budget_omitted=0,k_context=len(evidence),request_tokens_estimated=prompt_cost,
                     token_counter='local_tokenizer' if tokenizer else 'utf8_upper_bound')
                 if not receipt_only:
