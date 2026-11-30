@@ -70,11 +70,20 @@ def bubble_details(service,message):
                 if step.get('summary'):
                     st.caption(step['summary'])
             st.caption('实际送入回答模型的证据')
-            for revision,label,summary in trail['evidence']:
-                if st.button(label,key=f"sent_{message['id']}_{revision}"):
-                    show_source(service,revision)
-                st.write(summary)
-            if not trail['evidence']:
+            grouped='answer_evidence' in trail and 'supporting_context' in trail
+            sections=[(None,trail['evidence'])]
+            if grouped:
+                core=set(trail['answer_evidence'])
+                sections=[('回答依据',[e for e in trail['evidence'] if e[0] in core]),
+                          ('辅助背景',[e for e in trail['evidence'] if e[0] not in core])]
+            for title,entries in sections:
+                if title:
+                    st.caption(f'{title} · {len(entries)} 条')
+                for revision,label,summary in entries:
+                    if st.button(label,key=f"sent_{message['id']}_{revision}"):
+                        show_source(service,revision)
+                    st.write(summary)
+            if not grouped and not trail['evidence']:
                 st.caption('无')
         if not row:
             st.caption('这条消息没有可用的逐轮记录。')

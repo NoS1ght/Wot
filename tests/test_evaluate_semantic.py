@@ -2,6 +2,7 @@
 import unittest
 
 from v3.tools.evaluate_semantic import evaluate
+from v3.tools.experiments.evaluate_reranker_pool import broaden
 
 
 def cases(**rows):
@@ -9,6 +10,15 @@ def cases(**rows):
 
 
 class SemanticMetricsTests(unittest.TestCase):
+    def test_strong_reranker_evidence_survives_relative_drop_and_stays_deduplicated(self):
+        scores={'linked':{'1':.999,'2':.97,'3':.96,'4':.95},'caption':{'2':.88,'5':0.0}}
+        relative=broaden([8],scores,positive_odds=None)
+        guarded=broaden([8],scores)
+        self.assertNotIn(3,relative)
+        self.assertEqual(guarded[:len(relative)],relative)
+        self.assertEqual(set(guarded),{8,1,2,3,4})
+        self.assertEqual(len(set(guarded)),len(guarded))
+
     def test_one_bad_question_fails_despite_good_average(self):
         result = evaluate(cases(a={'gold_ids': [1]}, b={'gold_ids': [2]}),
                           cases(a={'sent_ids': [1]}, b={'sent_ids': [2, 3, 4]}))
@@ -145,8 +155,122 @@ class SemanticMetricsTests(unittest.TestCase):
         self.assertEqual(result['semantic']['macro_independent_recall'], .5)
         self.assertEqual(result['cases'][0]['missed_independent_ids'], ['2'])
         self.assertEqual(result['independent_gate']['status'], 'pass')
+        self.assertEqual(result['exhaustive_gate']['status'], 'fail')
         with self.assertRaisesRegex(ValueError, 'universe'):
             evaluate(cases(q={'gold_ids':[1], 'eligible_ids':[1, 2]}), run, labels)
+
+    def test_unfinished_wire_cannot_certify_an_acceptance_gate(self):
+        score = evaluate(cases(q={'gold_ids':[1],'eligible_ids':[1]}),
+                         cases(q={'sent_ids':[1],'execution_complete':False}),
+                         cases(q={'relevant_ids':[1]}))
+        for name in ('annotation_gate','independent_gate','exhaustive_gate'):
+            self.assertEqual(score[name]['incomplete_runs'],['q'])
+            self.assertEqual(score[name]['status'],'inconclusive')
+
+    def test_exhaustive_gate_can_use_complete_independent_labels_without_published_gold(self):
+        refs=cases(pos={'gold_ids':None,'eligible_ids':[1,2]},neg={'gold_ids':None,'eligible_ids':[3]})
+        judgments=cases(pos={'relevant_ids':[1],'irrelevant_ids':[2]},neg={'irrelevant_ids':[3]})
+        score=evaluate(refs,cases(pos={'sent_ids':[1]},neg={'sent_ids':[]}),judgments)
+        self.assertEqual(score['exhaustive_gate']['status'],'pass')
+        self.assertEqual(score['annotation_gate']['status'],'inconclusive')
+        bad=evaluate(refs,cases(pos={'sent_ids':[1]},neg={'sent_ids':[3]}),judgments)
+        self.assertEqual(bad['exhaustive_gate']['known_negative_failures'],['neg'])
+        self.assertEqual(bad['exhaustive_gate']['status'],'fail')
+
+    def test_partition_validates_actual_and_frozen_union(self):
+        ref = cases(q={'gold_ids':['M3'], 'fixed_sent_ids':['M3','M5']})
+        run = {'sent_ids':['M3','M5'], 'answer_evidence':['M3'], 'supporting_context':['M5']}
+        for changes in ({'supporting_context':['M3','M5']}, {'supporting_context':[]},
+                        {'answer_evidence':['M3','M3']}, {'answer_evidence':[{'label':'M3'}]},
+                        {'sent_ids':['M3'], 'supporting_context':[]}):
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                evaluate(ref, cases(q=dict(run, **changes)))
+        with self.assertRaisesRegex(ValueError, 'both'):
+            evaluate(ref, cases(q={'sent_ids':['M3','M5'], 'supporting_context':['M5']}))
+        legacy = evaluate(ref, cases(q={'sent_ids':['M3','M5']}))
+        self.assertIsNone(legacy['cases'][0]['layers'])
+        self.assertEqual(legacy['layered_semantic']['status'], 'unavailable')
+        self.assertEqual(legacy['semantic']['hits'], 1)
+
+    def test_layered_union_recall_is_distinct_from_strict_core_precision(self):
+        ref = cases(q={'gold_ids':[1,2]})
+        run = cases(q={'sent_ids':[2,1,3], 'answer_evidence':[3,1], 'supporting_context':[2]})
+        blind = cases(q={'relevant_ids':[1,2], 'irrelevant_ids':[3],
+                         'answer_relevant_ids':[1], 'answer_irrelevant_ids':[3]})
+        result = evaluate(ref, run, blind)
+        self.assertEqual(result['layered_semantic']['union_macro_gold_recall'], 1.)
+        self.assertEqual(result['cases'][0]['reviewed_precision'], 2/3)
+        self.assertEqual(result['cases'][0]['layers']['strict_precision'], .5)
+        self.assertEqual(result['cases'][0]['layers']['answer_evidence'], ['3','1'])
+        self.assertEqual(result['layered_semantic']['status'], 'pass')
+
+    def test_labeled_usefulness_cannot_substitute_for_core_labels(self):
+        run = cases(q={'sent_ids':[1,2], 'answer_evidence':[1,2], 'supporting_context':[]})
+        labels = cases(q={'relevant_ids':[1,2], 'answer_relevant_ids':[1]})
+        result = evaluate(cases(q={'gold_ids':[1]}), run, labels)
+        core = result['cases'][0]['layers']
+        self.assertEqual(core['strict_precision_bounds'], [.5,1.])
+        self.assertIsNone(core['strict_precision'])
+        self.assertIsNone(result['layered_semantic']['micro_strict_core_precision'])
+        self.assertEqual(result['layered_semantic']['status'], 'inconclusive')
+        self.assertEqual(result['independent_gate']['status'], 'pass')
+
+    def test_core_empty_on_answerable_and_negative_with_context_report_separately(self):
+        ref=cases(a={'gold_ids':[1]}, b={'gold_ids':[], 'answer_available':False})
+        run=cases(a={'sent_ids':[1], 'answer_evidence':[], 'supporting_context':[1]},
+                  b={'sent_ids':[3], 'answer_evidence':[], 'supporting_context':[3]})
+        labels=cases(a={'relevant_ids':[1]},b={'relevant_ids':[3]})
+        result=evaluate(ref, run, labels)
+        summary=result['layered_semantic']
+        self.assertEqual(summary['status'], 'fail')
+        self.assertEqual(summary['core_failures'], ['a'])
+        self.assertEqual(summary['no_answer'], ['b'])
+        self.assertIsNone(result['cases'][1]['layers']['strict_precision'])
+        run['cases']['b'].update(answer_evidence=[3],supporting_context=[])
+        self.assertEqual(evaluate(ref,run,labels)['cases'][1]['layers']['core_status'], 'spurious_core')
+
+    def test_exact_tier_results_do_not_change_semantic_cohort(self):
+        fact=dict(id=1, entity='项目', field='负责人', value='小张', source_id='m')
+        ref=cases(exact={'gold_ids':[1], 'exact_request':{'entity':'项目','field':'负责人'},
+                         'sources':{'m':'项目负责人是小张'}, 'source_facts':[dict(fact,quote='负责人是小张')]},
+                  sem={'gold_ids':[2]})
+        run=cases(exact={'sent_ids':[1], 'answer_evidence':[], 'supporting_context':[1], 'exact_hits':[fact]},
+                  sem={'sent_ids':[2], 'answer_evidence':[2], 'supporting_context':[]})
+        labels=cases(exact={'relevant_ids':[1]}, sem={'relevant_ids':[2], 'answer_relevant_ids':[2]})
+        result=evaluate(ref,run,labels)
+        self.assertEqual(result['exact']['exact_hit'], ['exact'])
+        self.assertEqual(result['layered_exact']['core_failures'], ['exact'])
+        self.assertEqual(result['layered_semantic']['status'],'pass')
+        self.assertEqual(result['cases'][1]['layers']['union_usefulness_precision'], 1.)
+
+    def test_unknown_core_judgment_and_usefulness_are_not_inferred_from_one_another(self):
+        ref=cases(q={'gold_ids':[7], 'eligible_ids':[7,8]})
+        run=cases(q={'sent_ids':[7,8], 'answer_evidence':[7], 'supporting_context':[8]})
+        result=evaluate(ref,run,cases(q={'answer_relevant_ids':[7]}))
+        self.assertEqual(result['cases'][0]['layers']['strict_precision'], 1.)
+        self.assertEqual(result['layered_semantic']['unverified_union_usefulness'], ['q'])
+        self.assertIsNone(result['layered_semantic']['union_usefulness_precision'])
+        self.assertEqual(result['layered_semantic']['union_usefulness_precision_bounds'], [0., 1.])
+        self.assertEqual(result['layered_semantic']['status'], 'inconclusive')
+        with self.assertRaises(ValueError):
+            evaluate(ref,run,cases(q={'answer_relevant_ids':[7], 'answer_irrelevant_ids':[7]}))
+        with self.assertRaises(ValueError):
+            evaluate(ref,run,cases(q={'answer_relevant_ids':[77]}))
+
+    def test_layered_gate_does_not_average_away_a_low_usefulness_question(self):
+        ref=cases(a={'gold_ids':[1]}, b={'gold_ids':[2]})
+        run=cases(a={'sent_ids':[1], 'answer_evidence':[1], 'supporting_context':[]},
+                  b={'sent_ids':[2,3,4], 'answer_evidence':[2], 'supporting_context':[3,4]})
+        labels=cases(a={'relevant_ids':[1], 'answer_relevant_ids':[1]},
+                     b={'relevant_ids':[2], 'irrelevant_ids':[3,4], 'answer_relevant_ids':[2]})
+        result=evaluate(ref,run,labels)
+        self.assertEqual(result['layered_semantic']['failed_union_usefulness'], ['b'])
+        self.assertEqual(result['layered_semantic']['union_usefulness_precision'], 2/4)
+        self.assertEqual(result['layered_semantic']['macro_union_usefulness_precision'], (1 + 1/3)/2)
+        self.assertEqual(result['layered_semantic']['union_usefulness_denominator'], 4)
+        self.assertEqual(result['layered_semantic']['union_recall_labeled_questions'], 2)
+        self.assertEqual(result['layered_semantic']['micro_strict_core_precision'], 1.)
+        self.assertEqual(result['layered_semantic']['status'], 'fail')
 
     def test_blind_judgments_preserve_unknowns_and_gold(self):
         ref = cases(a={'gold_ids':[1]})

@@ -15,7 +15,7 @@ RUNTIME = Path(__file__).resolve().parents[2] / 'runtime'
 
 def configuration():
     settings = models.config()
-    relevant = {k: v for k, v in settings.items() if k.startswith(('MANAGER_', 'ANSWER_')) or k in ('BGE_MODEL', 'V3_QWEN_PATH', 'MEMORY_EVIDENCE_FILTER')}
+    relevant = {k: v for k, v in settings.items() if k.startswith(('MANAGER_', 'ANSWER_')) or k in ('BGE_MODEL', 'V3_QWEN_PATH', 'MEMORY_EVIDENCE_FILTER','MEMORY_EVIDENCE_TIERS')}
     # Streamlit can reload backend modules without clearing cached resources.
     # Invalidate a service which still holds instances of the previous classes.
     generation=(id(SecretaryService),id(Engine),id(models.Client))

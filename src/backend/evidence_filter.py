@@ -104,6 +104,12 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
     keep = set(packets).intersection(protected)
     started = time.monotonic()
     audit = dict(mode=mode, protected=sorted(keep), batches=[], candidates=len(packets), elapsed_ms=0)
+    if mode == 'source' and questions and (not settings.get('MANAGER_BASE_URL') or not settings.get('MANAGER_MODEL')):
+        verified = keep | {mid for mid,(_,packet) in packets.items() if mid < 0 or packet.get('views')}
+        audit.update(status='manager_unconfigured', protected=sorted(verified),
+                     selected=[mid for mid in packets if mid in verified],
+                     pending_ids=[mid for mid in packets if mid not in verified])
+        return verified, audit
     if mode == 'all' or not questions or not settings.get('MANAGER_BASE_URL') or not settings.get('MANAGER_MODEL'):
         audit.update(status='bypass' if mode == 'all' or not questions else 'manager_unconfigured',
                      selected=list(packets))
@@ -184,6 +190,12 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
             audit['status'] = 'partial'
         elif all(b['status'] in ('reviewed', 'invalid_response') for b in audit['batches']):
             audit['status'] = 'complete'
+        witnessed = {r['id'] for b in audit['source_review']['batches'] for r in b.get('evidence',())}
+        pending = keep - witnessed - set(audit['protected'])
+        audit['pending_ids'] = [mid for mid in packets if mid in pending]
+        keep.difference_update(pending)
+        if pending:
+            audit['status'] = 'partial'
         audit['selected'] = [mid for mid in packets if mid in keep]
     audit['elapsed_ms'] = round((time.monotonic()-started)*1000, 2)
     return keep, audit

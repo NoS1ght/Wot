@@ -43,6 +43,34 @@ class IntentFlowTests(unittest.TestCase):
             result = self.engine.turn('新会话',text,hybrid=False,progress=self.stages.append)
         return result,calls.call_count
 
+    def test_actual_reader_and_bubble_share_one_partition_of_the_selected_ids(self):
+        self.seed()
+        other='用户喜欢在午休时整理文档'
+        self.store.commit('旧会话',other,[dict(action='ADD',kind='semantic',text=other,quote=other)])
+        self.client.settings['MEMORY_EVIDENCE_TIERS']='on'
+        request=dict(self.request,plan=dict(operation='lookup',requested_fields=['时间'],budget={'followups':0}))
+        tiers={'answer_evidence':[1],'supporting_context':[2]}
+        audit={'answer_questions':{1:[1]},'answer_support':{1:[{'question':1,'path':'facts[0]'}]}}
+        with (patch.object(self.client,'evidence_focus',side_effect=lambda qs:(qs,{'status':'ready'})),
+              patch('v3.src.backend.evidence_tiers.partition_evidence',return_value=(tiers,audit)) as partition):
+            result,_=self.send(self.query['quote'],[self.query],[],[request],answer='作业截止时间是 12:30 [M1]。')
+        seen=[row['id'] for row,_ in partition.call_args.args[2]]
+        self.assertEqual(seen,result['ids'])
+        self.assertEqual(set(seen),{1,2})
+        body=json.loads(result['messages'][1]['content'].split('\n',1)[1])
+        self.assertEqual([p['label'] for p in body['answer_evidence']],['M1'])
+        self.assertEqual(body['answer_evidence'][0]['supports_questions'],[1])
+        self.assertEqual([p['label'] for p in body['supporting_context']],['M2'])
+        self.assertEqual(result['evidence_tiers'],tiers)
+        trace=json.loads(self.store.db.execute('select trace from logs.turn_context order by turn_id desc limit 1').fetchone()[0])
+        self.assertEqual(trace['evidence_tiers'],tiers)
+        saved=json.loads(self.store.db.execute('select detail from logs.bubble_retrieval order by message_id desc limit 1').fetchone()[0])
+        self.assertEqual(saved['answer_evidence']+saved['supporting_context'],[1,2])
+        with patch.object(self.client,'call',side_effect=[('截止时间见 [M2]。',{}),('截止时间见 [M1]。',{})]) as replies:
+            answer,_=self.client.reply(result['messages'])
+        self.assertEqual(replies.call_count,2)
+        self.assertIn('[M1]',answer)
+
     def test_conditional_write_precedes_dependent_read(self):
         from v3.src.backend.query_plan import parse_plan
         seed='设备甲的状态为就绪'

@@ -4,6 +4,7 @@ python -m v3.tools.evaluate_semantic --reference ref.json --run wire.json [--jud
 Each file contains {"cases": {"question key": {...}}}. Reference rows carry
 gold_ids (null/[] = unannotated unless no_evidence is explicitly true); run
 rows carry sent_ids ([] = empty wire). Known negatives are reported separately.
+Set execution_complete=false when a provider/budget prevented finishing the run.
 Optional blind rows contain relevant_ids / irrelevant_ids; absence means unjudged.
 A reference may declare eligible_ids. Independent recall is reported only when
 every eligible ID has an independent judgment and at least one is relevant.
@@ -16,6 +17,15 @@ Each fact/hit carries id, entity, field, value, source_id and optional qualifier
 Reference facts also carry an exact quote contained in reference.sources[source_id].
 Final P is per question, final R is averaged over labeled questions. Read precision
 from gold as annotation precision, independently from the blind precision interval.
+
+Optional wire layers: answer_evidence and supporting_context must both be ID
+arrays in exactly the sent_ids namespace (not packet objects). They partition
+sent_ids without duplicates. Blind relevant_ids/irrelevant_ids judge usefulness
+of the union; separate answer_relevant_ids/answer_irrelevant_ids judge whether
+a source actually supports an answer or a necessary inference. An omitted ID
+remains unjudged in that rubric. answer_available=false can declare a question
+without a provable answer but with useful context. Older unlayered runs retain
+all legacy scores and do not receive invented layer measurements.
 """
 import argparse
 import json
@@ -143,12 +153,66 @@ def _precision_gate(low, high):
     return 'fail' if high < .4 else 'unknown'
 
 
+def _layer_measure(key, reference, run, judgments, sent, gold, useful, not_useful, eligible):
+    if 'fixed_sent_ids' in reference and sent != _ids(reference['fixed_sent_ids'], f'{key}.fixed_sent_ids'):
+        raise ValueError(f'{key}: sent_ids changed from the frozen input union')
+    flags = [name in run for name in ('answer_evidence', 'supporting_context')]
+    if not any(flags):
+        return None
+    if not all(flags):
+        raise ValueError(f'{key}: supply both answer_evidence and supporting_context')
+    core = _ids(run['answer_evidence'], f'{key}.answer_evidence')
+    support = _ids(run['supporting_context'], f'{key}.supporting_context')
+    if core & support or core | support != sent:
+        raise ValueError(f'{key}: layers must be disjoint and their union must equal actual sent_ids')
+    proof = _ids(judgments.get('answer_relevant_ids', []), f'{key}.answer_relevant_ids')
+    nonproof = _ids(judgments.get('answer_irrelevant_ids', []), f'{key}.answer_irrelevant_ids')
+    if proof & nonproof or eligible is not None and not (proof | nonproof) <= eligible:
+        raise ValueError(f'{key}: conflicting or out-of-universe answer-evidence judgments')
+    available = reference.get('answer_available')
+    if 'answer_available' in reference and type(available) is not bool:
+        raise ValueError(f'{key}: answer_available must be a boolean')
+    if reference.get('no_evidence'):
+        if available is True or proof:
+            raise ValueError(f'{key}: no_evidence conflicts with available answer evidence')
+        available = False
+    elif available is False and proof:
+        raise ValueError(f'{key}: answer_available=false conflicts with positive proof labels')
+    elif available is None and (gold or proof):
+        available = True
+    proven = core & proof
+    unknown = core - proof - nonproof
+    bounds = ([len(proven) / len(core), (len(proven) + len(unknown)) / len(core)]
+              if core else [None, None])
+    if available is False:
+        core_status = 'spurious_core' if core else 'no_answer'
+    elif not core and available is True:
+        core_status = 'empty_core'
+    elif core and not unknown and not proven:
+        core_status = 'no_proven_core'
+    elif available is None or unknown:
+        core_status = 'unverified'
+    else:
+        core_status = 'reviewed'
+    return dict(answer_available=available, answer_evidence=[_id(v) for v in run['answer_evidence']],
+                supporting_context=[_id(v) for v in run['supporting_context']],
+                strict_hits=sorted(proven), strict_misses=sorted(core & nonproof), unjudged_core=sorted(unknown),
+                strict_precision_numerator=len(proven), strict_precision_denominator=len(core),
+                strict_precision=(bounds[0] if core and not unknown else None), strict_precision_bounds=bounds,
+                core_status=core_status, useful_context_count=len(support & useful),
+                unjudged_context_count=len(support - useful - not_useful),
+                strict_vs_usefulness_disagreements=sorted(proof & not_useful))
+
+
 def _measure(key, reference, run, judgments, expected):
     if 'gold_ids' not in reference:
         raise ValueError(f'{key}: missing gold_ids; declare null/[] when unannotated')
     if 'sent_ids' not in run:
         raise ValueError(f'{key}: missing actual sent_ids')
     sent = _ids(run['sent_ids'], f'{key}.sent_ids')
+    execution_complete = run.get('execution_complete', True)
+    if type(execution_complete) is not bool:
+        raise ValueError(f'{key}: execution_complete must be a boolean')
     raw_gold = reference['gold_ids'] if reference['gold_ids'] is not None else []
     gold = _ids(raw_gold, f'{key}.gold_ids', allow_duplicates=True)
     relevant = _ids(judgments.get('relevant_ids', []), f'{key}.relevant_ids')
@@ -161,7 +225,7 @@ def _measure(key, reference, run, judgments, expected):
     eligible = None
     if 'eligible_ids' in reference:
         eligible = _ids(reference['eligible_ids'], f'{key}.eligible_ids')
-        if not (sent | relevant | irrelevant) <= eligible:
+        if not (gold | sent | relevant | irrelevant) <= eligible:
             raise ValueError(f'{key}: sent or judged ID outside the declared eligible universe')
     full_audit = eligible is not None and eligible == (relevant | irrelevant)
     independent_recall = len(sent & relevant) / len(relevant) if full_audit and relevant else None
@@ -171,11 +235,19 @@ def _measure(key, reference, run, judgments, expected):
     judged_hits, judged_misses = len(sent & relevant), len(sent & irrelevant)
     unknown = len(sent) - judged_hits - judged_misses
     # The empty answer gets no precision credit on a labeled, answerable question.
-    low = judged_hits / len(sent) if sent else (0. if gold else None)
+    low = judged_hits / len(sent) if sent else (0. if gold or relevant else None)
     high = (judged_hits + unknown) / len(sent) if sent else low
     exact_status, proofs, field_statuses = _exact_outcome(expected, run, sent)
-    return dict(key=key, question=reference.get('question'), no_evidence=no_evidence, route='exact' if expected else 'semantic',
+    layers = _layer_measure(key, reference, run, judgments, sent, gold, relevant, irrelevant, eligible)
+    if layers is not None:
+        union_precision = low if not unknown else None
+        layers.update(union_gold_recall=recall, union_gold_hits=len(hits), union_gold_total=len(gold),
+                      union_usefulness_precision=union_precision,
+                      union_usefulness_numerator=judged_hits, union_usefulness_denominator=len(sent),
+                      union_usefulness_bounds=[low, high])
+    return dict(key=key, layers=layers, question=reference.get('question'), no_evidence=no_evidence, route='exact' if expected else 'semantic',
                 exact_status=exact_status, exact_proofs=proofs, exact_fields=field_statuses,
+                execution_complete=execution_complete,
                 exact_requested=bool(reference.get('exact_request') or reference.get('exact_requests')),
                 sent_count=len(sent), gold_count=len(gold), duplicate_gold_ids=len(raw_gold)-len(gold),
                 hit_count=len(hits), missed_gold_ids=sorted(gold-sent), labeled_precision=precision,
@@ -222,27 +294,95 @@ def _aggregate(rows):
                 known_no_evidence_with_results=[r['key'] for r in rows if r['no_evidence'] and r['sent_count']])
 
 
-def _gate(rows, counts, field):
+def _gate(rows, counts, field, *, exhaustive=False):
     targets = [r for r in rows if not r['no_evidence']]
+    audit_negatives = [r for r in rows if r['full_universe_judged'] and r['independent_relevant_total']==0]
+    if exhaustive:
+        targets = [r for r in targets if r['independent_relevant_total'] != 0]
     failed = [r['key'] for r in targets if r[field] == 'fail']
     unknown = [r['key'] for r in targets if r[field] in ('unknown', 'unscored')]
     # Bounds can prove a threshold even on a partial sample, but they do not
     # constitute a complete per-question independent precision audit.
-    incomplete = ([r['key'] for r in targets if not r['gold_count'] or r['unjudged']]
+    incomplete = ([r['key'] for r in targets if (not exhaustive and not r['gold_count']) or r['unjudged']]
                   if field == 'independent_precision_gate' else [])
     precision_status = 'fail' if failed else ('inconclusive' if unknown or incomplete or not targets else 'pass')
-    macro, size = counts['macro_gold_recall'], counts['mean_sent']
-    negative_failures = counts['known_no_evidence_with_results']
+    unfinished = [r['key'] for r in rows if not r['execution_complete']]
+    missing_universe = [r['key'] for r in rows if not r['full_universe_judged']] if exhaustive else []
+    macro = counts['macro_independent_recall'] if exhaustive else counts['macro_gold_recall']
+    size = counts['mean_sent']
+    negative_failures = list(counts['known_no_evidence_with_results'])
+    if exhaustive:
+        negative_failures = list(dict.fromkeys(negative_failures + [r['key'] for r in audit_negatives if r['sent_count']]))
     if failed or negative_failures or macro is not None and macro < .95 or size is not None and size > 50:
         status = 'fail'
-    elif macro is None or size is None or precision_status != 'pass':
+    elif macro is None or size is None or precision_status != 'pass' or unfinished or missing_universe:
         status = 'inconclusive'
     else:
         status = 'pass'
     return dict(status=status, precision_status=precision_status, failed_precision=failed, unknown_precision=unknown,
                 incomplete_independent_audit=incomplete, known_negative_failures=negative_failures,
+                recall_basis='independent_full_universe' if exhaustive else 'benchmark_gold',
+                incomplete_runs=unfinished, missing_independent_universe=missing_universe,
                 macro_recall_at_least_95pct=(macro >= .95 if macro is not None else None),
                 average_at_most_50=(size <= 50 if size is not None else None))
+
+
+def _layer_summary(rows, counts):
+    """A pass refers to registered gates, not to an unstated minimum strict precision."""
+    missing = [r['key'] for r in rows if r['layers'] is None]
+    with_layers = [r for r in rows if r['layers'] is not None]
+    no_answer = [r['key'] for r in with_layers if r['layers']['answer_available'] is False]
+    core_fail = [r['key'] for r in with_layers if r['layers']['core_status'] in
+                 ('spurious_core', 'empty_core', 'no_proven_core')]
+    core_unknown = [r['key'] for r in with_layers if r['layers']['core_status'] == 'unverified']
+    # Explicitly unanswerable cases are audited separately; a false positive
+    # core (or any sent evidence on a known fully negative case) still fails.
+    positive = [r for r in with_layers if not r['no_evidence'] and
+                (r['layers']['answer_available'] is not False or r['sent_count'])]
+    low_use = [r['key'] for r in positive if r['independent_precision_gate'] == 'fail']
+    unknown_use = [r['key'] for r in positive if r['unjudged']
+                   or r['independent_precision_gate'] in ('unknown', 'unscored')]
+    missing_reference = [r['key'] for r in with_layers if not r['gold_count']
+                         and r['layers']['answer_available'] is not False]
+    core_n = sum(len(r['layers']['answer_evidence']) for r in with_layers)
+    core_hit = sum(len(r['layers']['strict_hits']) for r in with_layers)
+    core_unjudged = sum(len(r['layers']['unjudged_core']) for r in with_layers)
+    core_questions = [r['layers'] for r in with_layers if r['layers']['answer_evidence']]
+    # Union P uses actual reader IDs, even when legacy runs have no assigned tiers.
+    # Empty known-answer selections get P=0 for macro P; empty no-answer rows have no P.
+    union_questions = [r for r in rows if r['independent_precision_bounds'][0] is not None]
+    macro_bounds = ([mean(r['independent_precision_bounds'][i] for r in union_questions) for i in (0,1)]
+                    if union_questions else [None,None])
+    recall = counts['macro_gold_recall']
+    unfinished = [r['key'] for r in rows if not r['execution_complete']]
+    if not with_layers:
+        status = 'unavailable'
+    elif core_fail or low_use or counts['known_no_evidence_with_results'] or recall is not None and recall < .95:
+        status = 'fail'
+    elif missing or core_unknown or unknown_use or missing_reference or unfinished or recall is None:
+        status = 'inconclusive'
+    else:
+        status = 'pass'
+    return dict(status=status, strict_precision_threshold=None, missing_layers=missing, incomplete_runs=unfinished,
+                unscored_answer_reference=missing_reference,
+                no_answer=no_answer, known_negative_failures=counts['known_no_evidence_with_results'],
+                core_failures=core_fail, core_unverified=core_unknown,
+                failed_union_usefulness=low_use, unverified_union_usefulness=unknown_use,
+                union_macro_gold_recall=recall, union_recall_labeled_questions=counts['labeled_questions'],
+                union_usefulness_precision=(counts['micro_independent_precision_on_judged']
+                                            if not counts['unjudged_selected'] else None),
+                union_usefulness_precision_bounds=counts['micro_independent_precision_bounds'],
+                union_usefulness_judged_relevant=sum(r['judged_relevant'] for r in rows),
+                union_usefulness_denominator=counts['sent_count'],
+                macro_union_usefulness_precision=macro_bounds[0] if not counts['unjudged_selected'] else None,
+                macro_union_usefulness_precision_bounds=macro_bounds, macro_union_questions=len(union_questions),
+                core_count=core_n, core_judged_hits=core_hit, unjudged_core_count=core_unjudged,
+                macro_strict_core_precision=(mean(c['strict_precision'] for c in core_questions)
+                                             if core_questions and not core_unjudged and not missing else None),
+                macro_core_nonempty_questions=len(core_questions),
+                micro_strict_core_precision=(core_hit/core_n if core_n and not core_unjudged and not missing else None),
+                micro_strict_core_precision_bounds=([core_hit/core_n, (core_hit+core_unjudged)/core_n]
+                                                   if core_n else [None, None]))
 
 
 def evaluate(reference, run, judgments=None):
@@ -263,8 +403,10 @@ def evaluate(reference, run, judgments=None):
     for status in ('exact_hit', 'exact_miss', 'provenance_mismatch'):
         exact[status] = [r['key'] for r in exact_rows if r['exact_status'] == status]
     return dict(semantic=counts, exact=exact,
+                layered_semantic=_layer_summary(semantic, counts), layered_exact=_layer_summary(exact_rows, exact),
                 all_questions=_aggregate(rows), annotation_gate=_gate(semantic, counts, 'labeled_precision_gate'),
-                independent_gate=_gate(semantic, counts, 'independent_precision_gate'), cases=rows)
+                independent_gate=_gate(semantic, counts, 'independent_precision_gate'),
+                exhaustive_gate=_gate(semantic, counts, 'independent_precision_gate',exhaustive=True), cases=rows)
 
 
 def main():

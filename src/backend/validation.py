@@ -3,18 +3,44 @@ from datetime import date, datetime
 
 from .query_plan import OPS, view_error
 
+PLAN_FIELDS={'operation','entities','requested_fields','filters','time_constraints','view','completeness',
+             'evidence_detail','subqueries','budget','ambiguities','schema_version','filter_basis','budget_basis'}
 
 def strings(value):
     return isinstance(value,list) and all(isinstance(s,str) and s.strip() for s in value)
 
 
+def normalize_plan_lists(raw):
+    """Normalize singleton containers without inventing values or splitting literal names."""
+    if not isinstance(raw,dict):
+        return raw,[]
+    plan=dict(raw)
+    fields=[]
+    for key,types in (('entities',(str,dict)),('requested_fields',(str,)),('ambiguities',(str,)),
+                      ('time_constraints',(dict,)),('subqueries',(dict,))):
+        value=plan.get(key)
+        if isinstance(value,types) and value:
+            plan[key]=[value]
+            fields.append(key)
+    if isinstance(plan.get('subqueries'),list):
+        children=[]
+        for idx,child in enumerate(plan['subqueries']):
+            if isinstance(child,dict) and not child.get('subqueries'):
+                child,changed=normalize_plan_lists(child)
+                if isinstance(child.get('depends_on'),str) and child['depends_on'].strip():
+                    child['depends_on']=[child['depends_on']]
+                    changed.append('depends_on')
+                fields.extend(f'subqueries[{idx}].{k}' for k in changed)
+            children.append(child)
+        plan['subqueries']=children
+    return plan,fields
+
+
 def plan_errors(raw,text=None):
     if not isinstance(raw,dict):
         return {'plan':'需要查询计划对象'}
-    known={'operation','entities','requested_fields','filters','time_constraints','view','completeness',
-           'evidence_detail','subqueries','budget','ambiguities','schema_version','filter_basis','budget_basis'}
-    if set(raw)-known:
-        return {'plan':'计划包含未知字段 '+str(sorted(set(raw)-known))}
+    if set(raw)-PLAN_FIELDS:
+        return {'plan':'计划包含未知字段 '+str(sorted(set(raw)-PLAN_FIELDS))}
     errors={}
     filters=raw.get('filters',{})
     if raw.get('operation') not in tuple(OPS):
@@ -55,7 +81,7 @@ def plan_errors(raw,text=None):
             or v < (0 if k=='followups' else 1) for k,v in budget.items()):
         errors['budget']='page_size、tokens 为正整数，followups 为非负整数'
     basis=raw.get('filter_basis',{})
-    if not isinstance(basis,dict) or any(k not in ('subject','object','relation') or not isinstance(v,str)
+    if not isinstance(basis,dict) or any(k not in ('subject','object','relation','kind','state','time_kind') or not isinstance(v,str)
             or not v.strip() or text is not None and v not in text for k,v in basis.items()):
         errors['filter_basis']='精确匹配的依据须为本轮原句'
     basis=raw.get('budget_basis',{})

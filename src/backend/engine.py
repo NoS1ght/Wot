@@ -1,7 +1,7 @@
 """串行双模型流程；没有后台写入竞态，也不缓存生成的答案。"""
 from datetime import date, datetime, timezone
 from . import graph_review, representations as reps
-from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots
+from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots, tiered_reader_input
 from .evidence_filter import select_evidence
 from .source_screen import read_spans, neighboring_candidates, grounded_packets, read_observations, scoped_exact_ids
 import json
@@ -12,7 +12,7 @@ from .query_plan import parse_plan, execute
 from .calendar_query import calendar_window, calendar_question, requested_kind
 from .secretary import profile, tasks, apply_after_lookup
 from .models import ANSWER, AnswerCapacityError, answer_output_reserve, clock, forgetting, model_calls, turn_clock
-from .retrieval import Index, QWEN_MODEL, source_retrieval
+from .retrieval import Index, QWEN_MODEL, source_retrieval, source_retrieval_enabled
 
 
 def standalone_episode(op, references):
@@ -196,6 +196,10 @@ class Engine:
                 record('管理候选 · '+('维护范围扫描' if maintenance or explicit_forget else '合并去重'),candidates)
                 if raw:
                     record('遗忘范围 · 可访问原始片段',[{'id':-r['id']} for r in raw])
+                if source_retrieval_enabled() and any(i['kind'] == 'query' for i in items):
+                    vocabulary = reps.load_representations(self.store.db, (r['id'] for r in candidates), quotes=False)
+                    candidates = [dict(r, observed_relations=sorted({f['relation']
+                                  for f in vocabulary[r['id']]['facts']})) for r in candidates]
                 ops, metric = self.client.plan(text,candidates,raw,history,pending_tasks,items,self.store.validate,all_rows)
                 for check in metric.get('target_checks',[]):
                     record('类别复核 · '+item_map[check['intent_id']]['goal'],[{'id':i} for i in check['ids']])
@@ -468,6 +472,16 @@ class Engine:
                 if receipt_only:
                     selected,search_metrics = [],{'selection':'receipt_only'}
                 elif queries:
+                    if (source_retrieval_enabled() and not operations and not deferred and
+                            not any(i.get('depends_on') for i in items)):
+                        prepared = []
+                        for q in queries:
+                            item = item_map[q['intent_id']]
+                            triple = item.get('triple') or []
+                            endpoints = [v for v in triple[::2] if isinstance(v, str) and v.strip()]
+                            prepared.append(dict(q, plan=dict(q['plan'], _verify_list_sources=True,
+                                _source_question=item['quote'], _source_endpoints=endpoints)) if not q.get('invalid') else q)
+                        queries = prepared
                     selected, search_metrics, reports = run_queries(self.store,self.index,self.client,queries,hybrid,
                         [] if mutated else previous,clock(),manual_start,manual_end,user_message,progress,item_map,fulfilled)
                     receipts.extend(reports.values())
@@ -515,6 +529,27 @@ class Engine:
                     receipts.append(apply_after_lookup(self.store,session,op,item_map[op['intent_id']]['depends_on'],
                         reports if queries else {},search_metrics.get('steps',[])))
                 steps=search_metrics.get('steps',[])
+                # Advisory sources join only after structured execution and action
+                # preconditions. They must never count as matched collection members.
+                source_steps = {}
+                for step in steps:
+                    if 'source_scope_ids' in step['outcome']:
+                        source_steps.setdefault(step.get('intent_id', 'root'), step)
+                if source_steps:
+                    visible = {r['id']: r for r in self.store.memories()}
+                    included = {r['id'] for r in selected}
+                    for key, s in source_steps.items():
+                        ids = [i for i in s['outcome']['source_scope_ids'] if i in visible]
+                        for mid in ids:
+                            if mid not in included:
+                                selected.append(dict(visible[mid], query_views={key:None}))
+                                included.add(mid)
+                        steps.append(dict(phase='枚举条件的原文核验候选', query=s['query'], intent_id=key,
+                                          outcome=dict(operation='source_verification', hits=ids)))
+                        if key in reports:
+                            reports[key]['source_verification'] = '另核对来源。只有明确满足原问题条件者才能列为结果，否定和待定只作为排除依据。'
+                            if set(ids) - set(s['outcome']['hits']):
+                                reports[key]['coverage'] = 'partial'
                 for step in steps:
                     outcome=step['outcome']
                     score=outcome.get('scoring',{})
@@ -642,10 +677,14 @@ class Engine:
                 questions = [
                     dict(question=item_map.get(q['intent_id'], {}).get('quote', text), query=q['query'],
                          **({'evidence_need': q['evidence_need']} if q.get('evidence_need') else {}),
+                         **({'source_verification': '分别核对明确匹配项，以及能避免误列的明确否定、纠正或待定项；后者不能列入匹配名单。'}
+                            if reports.get(q['intent_id'], {}).get('source_verification') else {}),
                          plan={k: plans[q['intent_id']][k] for k in
-                               ('entities','requested_fields','filters','time_constraints','view','operation')
+                               ('entities','requested_fields','filters','filter_basis','time_constraints','view','operation','completeness')
                                if k in plans[q['intent_id']]})
                     for q in (queries or []) if q['intent_id'] in plans]
+                if any(r.get('source_verification') for r in reports.values()):
+                    messages[0]['content'] += '\n列举结果须有原文明确满足用户条件。核验中的否定、待定、第三方陈述或另一个对象只可解释排除，不能当作已确认成员；未核实的名单不能宣称完整。'
                 if not questions and not queries:
                     questions = [text]
                 if evidence and not receipt_only:
@@ -660,7 +699,7 @@ class Engine:
                             protected.update(scoped_exact_ids(p, outcome, packets))
                         else:
                             protected.update(outcome.get('exact_ids', ()))
-                        if outcome.get('operation') in ('list','aggregate','relation','history'):
+                        if outcome.get('operation') in ('list','aggregate','relation','history') and 'source_scope_ids' not in outcome:
                             protected.update(outcome['hits'])
                         if outcome.get('answer_status') == 'conflict':
                             protected.update(outcome.get('conflict_ids',outcome['hits'])
@@ -672,8 +711,33 @@ class Engine:
                         neighbor_reader=lambda ids: neighboring_candidates(self.store.db, ordered_packets, ids),
                         observation_reader=lambda ids: read_observations(self.store.db, ordered_packets, ids))
                     evidence = [(item, block) for item, block in evidence if item['id'] in approved]
+                    pending_review = set(screening.get('pending_ids', ()))
+                    if pending_review:
+                        messages[0]['content'] += '\n本轮部分来源尚待核验。只回答有证据的部分，说明未能核实的部分，不能据此声称不存在或已找全。'
+                        for key, ids in groups.items():
+                            if key in reports and pending_review.intersection(ids):
+                                r = reports[key]
+                                r['coverage'] = 'partial'
+                                r['coverage_reasons'] = list(dict.fromkeys([*r.get('coverage_reasons',()),'部分候选来源待核验']))
                     if 'source_review' in screening:
                         evidence = grounded_packets(evidence, screening['source_review'])
+                        # Roles describe evidence, not result membership. An opposing witness
+                        # can be essential to this question while supporting no positive item.
+                        query_keys = [q['intent_id'] for q in (queries or []) if q['intent_id'] in plans]
+                        for number, key in enumerate(query_keys, 1):
+                            receipt = reports.get(key, {})
+                            if not receipt.get('source_verification'):
+                                continue
+                            labels_by_role = {}
+                            for item, _ in evidence:
+                                for witness in item.get('checked_excerpts', []):
+                                    if witness['question'] == number:
+                                        labels = labels_by_role.setdefault(witness['role'], [])
+                                        if item['label'] not in labels:
+                                            labels.append(item['label'])
+                            receipt['verified_source_roles'] = labels_by_role
+                            if labels_by_role.get('direct') and receipt['answer_status'] == 'unknown':
+                                receipt['answer_status'] = 'found'
                         costs = {item['id']:count(block+'\n') for item,block in evidence}
                         for decision in decisions:
                             if decision['version_id'] in costs:
@@ -681,7 +745,7 @@ class Engine:
                         messages[0]['content'] += '\nchecked_excerpts 是逐字核验的来源片段。bridge 和 lead 只提供连接或待核线索，不能单独当作已证实的结论。'
                     for d in decisions:
                         if d['version_id'] not in approved:
-                            d.update(in_context=False, exit_reason='screened_unrelated')
+                            d.update(in_context=False, exit_reason='source_review_pending' if d['version_id'] in pending_review else 'screened_unrelated')
                     trace['evidence_filter'] = screening
                     kept_ids = [item['id'] for item, _ in evidence]
                     search_metrics.update(filter_status=screening['status'], filter_ms=screening['elapsed_ms'],
@@ -703,22 +767,64 @@ class Engine:
                                           summary='跨批复核之前的入选项'))
                     detail = {'bypass':'；沿用完整候选', 'manager_unconfigured':'；未配置筛选模型',
                               'partial':'；未完成判定的批次已保留'}.get(screening['status'], '')
+                    if pending_review:
+                        detail = f'；另有 {len(pending_review)} 条待核验'
+                        trail.append(dict(stage='来源待核验',count=len(pending_review),ids=screening['pending_ids']))
                     trail.append(dict(stage='入模证据清单', count=len(kept_ids), ids=kept_ids,
                                       summary=f'筛选前 {len(packets)} 条，保留 {len(kept_ids)} 条'+detail))
                 trace['selected_ids'] = [item['id'] for item, _ in evidence]
                 included = [d for d in decisions if d['in_context']]
+                tiers = None
+                answer_questions = {}
+                tier_numbers = {}
+                if settings.get('MEMORY_EVIDENCE_TIERS')=='on' and not receipt_only:
+                    active_keys=[q['intent_id'] for q in (queries or []) if q['intent_id'] in plans]
+                    tier_inputs=[]
+                    for number,q in enumerate(questions,1):
+                        key=active_keys[number-1] if active_keys else 'root'
+                        original=dict(q) if isinstance(q,dict) else dict(question=q)
+                        tier_inputs.append(dict(original,intent_id=key,goal=item_map.get(key,{}).get('goal','')))
+                        tier_numbers[key]=number
+                    tiers={'answer_evidence':[],'supporting_context':[]}
+                    focused=tier_inputs
+                    tier_log={}
+                    if evidence:
+                        from .evidence_tiers import partition_evidence
+                        progress('管理助手 · 提取本轮提问的重点')
+                        focused,focus_log=self.client.evidence_focus(tier_inputs)
+                        progress('管理助手 · 区分回答依据与辅助背景')
+                        tiers,tier_log=partition_evidence(self.client,focused,evidence)
+                        answer_questions=tier_log['answer_questions']
+                        trace['evidence_tier_review']=dict(questions=focused,focus=focus_log,classification=tier_log)
+                        if tier_log.get('status')=='unverified':
+                            messages[0]['content']+='\n本轮的证据分层核验未完成；已有候选仍在背景组。说明尚未核实，不得由此判断库里没有相关记忆。'
+                            for r in reports.values():
+                                if r.get('aggregate',{}).get('complete'):
+                                    continue
+                                r['coverage']='partial'
+                                r['coverage_reasons']=list(dict.fromkeys([*r.get('coverage_reasons',()),'本轮证据分层核验未完成']))
+                    core=set(tiers['answer_evidence'])
+                    messages[1]['content'],costs=tiered_reader_input(evidence,tiers,tier_log,focused,count)
+                    for d in included:
+                        mid=d['version_id']
+                        d.update(token_cost=costs[mid],evidence_tier='answer_evidence' if mid in core else 'supporting_context')
+                    messages[0]['content']+='\nanswer_evidence 只用于 supports_questions 列出的对应问题。answer_support 的 path 指向可核对的事实或引文；span 标出摘录，可回看该 path 内的上下文确认说话行为与指代。用同一 groups 组号的证据点共同核对，不能借其它组或其它主题补出缺失的关系。supporting_context 用于理解和个性化措辞，不能引用为本题结论或补出缺失的事实。没有核心依据时如实说明缺口。结构化操作、统计和事务的结果仍以程序回执为准。'
+                else:
+                    messages[1]['content']='记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)
                 for key,ids in groups.items():
                     r=reports[key]
                     requested=set(plans[key]['requested_fields'])
-                    supported={field for d in included for field in d['supports_fields'].get(key,[])}
-                    r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in included
+                    proof=included if tiers is None else [d for d in included
+                        if tier_numbers.get(key) in answer_questions.get(d['version_id'],[])]
+                    supported={field for d in proof for field in d['supports_fields'].get(key,[])}
+                    r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in proof
                         if field in d['supports_fields'].get(key,[])] for field in sorted(supported)}
                     r['context_missing_fields']=sorted(requested-supported)
                     r['context_coverage']=r['coverage']
                     if r['context_missing_fields']:
                         r['coverage']=r['context_coverage']='partial'
                         r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'字段缺少已核验的入模依据']))
-                    if ids and not any(d['version_id'] in ids for d in included):
+                    if ids and not any(d['version_id'] in ids for d in proof) and (tiers is None or not r.get('aggregate')):
                         r.update(answer_status='unknown', coverage='partial', context_coverage='partial')
                         r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'候选未能提供入模证据']))
                     limit=plans[key]['budget'].get('tokens')
@@ -728,7 +834,6 @@ class Engine:
                         if cost>limit:
                             raise AnswerCapacityError(f'本项 {len(ids)} 条入选证据估计需要 {cost} token，'
                                                       f'超过本轮明确指定的 {limit} token；未发送删减版。')
-                messages[1]['content']='记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)
                 messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
                 prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
                 search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in included),
@@ -798,8 +903,15 @@ class Engine:
                     for decision in decisions:
                         decision.update(in_context=False,exit_reason='answer_skipped')
                 trace['retrieval_trail']=trail
+                delivery=dict(steps=trail,sent=sent_ids)
+                if tiers is not None:
+                    actual_tiers=tiers if 'skipped' not in answer_metric else {'answer_evidence':[],'supporting_context':[]}
+                    trace['evidence_tiers']=actual_tiers
+                    delivery.update(actual_tiers)
+                    search_metrics.update(answer_evidence_count=len(actual_tiers['answer_evidence']),
+                                          supporting_context_count=len(actual_tiers['supporting_context']))
                 self.store.add_answer(session,result,written,cited,user_message,recall_summary(search_metrics,len(selected)),
-                    [i['goal'] for i in items] if not mutated else None,topic,dict(steps=trail,sent=sent_ids),choices if not mutated else ())
+                    [i['goal'] for i in items] if not mutated else None,topic,delivery,choices if not mutated else ())
                 trace.update(written=written,cited=cited,evidence_ids=sent_ids)
                 metrics = {'total_ms':round((time.perf_counter()-began)*1000,2),
                     'intent_ms':split_metric.get('model_ms',0),'intent_usage':split_metric.get('usage',{}),
@@ -815,6 +927,7 @@ class Engine:
                 if intent:
                     metrics['retrieval_intent']=intent
                 return {'answer':result,'memories':[item for item,_ in evidence], 'ids':[item['id'] for item,_ in evidence],
+                        **({'evidence_tiers':actual_tiers} if tiers is not None else {}),
                         'receipts':receipts,'messages':messages,'metrics':metrics,'mutated':mutated,'epoch':self.store.epoch()}
             except AnswerCapacityError as exc:
                 trace['capacity_error']=str(exc)

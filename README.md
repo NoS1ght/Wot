@@ -28,10 +28,16 @@ v3 的「模型与检索设置」默认使用本地 Qwen3-Embedding-0.6B，以�
 
 普通语义检索只按相关度断层确定数量。没有断层时保留全部合格候选；全零或断层前不足三条时沿用弱候选保底。原句、改写及核验结果按版本合并为候选。管理模型分批判定与本轮任一问题相关、待定或无关，保留相关与待定项。程序保护结构化命中、已核准的原文和冲突依据。单批校验失败会保留该批，服务不可用时保留未核验候选。在「模型与检索设置 → 送入回答的证据」切换分批筛选、跨批复核或完整候选。服务配置为 `MEMORY_EVIDENCE_FILTER=llm|joint|source|all`，默认 `llm`。跨批复核仅重判待定项；无法一并核验或响应无效时沿用第一轮清单。模型调用次数、耗时及两阶段的清单可以在逐轮日志查看。逐轮日志的 `candidate_ids`、`evidence_filter`、`selected_ids` 和 `evidence_ids` 分别记录原始候选、分批结果、入选顺序和实际送入回答的版本。若完整请求超出显式设置的 `ANSWER_CONTEXT_TOKENS` 或服务商窗口，会报告超限。模型的输出预留由 `ANSWER_OUTPUT_RESERVE` 配置。
 
-在 dev 的「送入回答的证据」中可选择「按原文核验证据（实验）」。Qwen 在原有候选上增加按摘要和完整事实召回的版本，管理模型随后按问题核验已入选版本及同范围的相邻来源。引文必须匹配对应版本可读的原文片段，送入回答的证据带有已核对的引文及来源编号。结构化结果和已核准的原文仍受保护；核验失败按批保留并在日志中标明。默认对照路径不变。
+在 dev 的「送入回答的证据」中可选择「按原文核验证据（实验）」。Qwen 按摘要和完整事实补充候选，管理模型按问题核验已入选版本及同范围的相邻来源。每段引文指向对应可读版本及其原始消息。前一句可帮助解释本句中的指代，纠正或限定条件与最终选项冲突时会单独复核。格式纠错后仍不合规的批次拆小重试一次。受保护的结构化证据和已核验的来源可以进入回答；其余尚待核验的候选保存在本轮详情的「来源待核验」，相应查询标为部分覆盖。
 
 来源窗口的设计参考了 [LlamaIndex 的句子窗口实现](https://github.com/run-llama/llama_index/blob/main/llama-index-core/llama_index/core/node_parser/text/sentence_window.py)。本项目按可读记忆版本、同会话消息与引文范围查找邻居，保留独立的来源编号和时间角色。跨条目指代、观察性图注与需进一步确认的线索只用于寻找证据。
 
 逐题验收可运行 `python -m v3.tools.evaluate_semantic --reference ref.json --run wire.json --output score.json`。有独立相关性判断时可加 `--judgments blind.json`。语义题的平均标注召回、逐题查准和平均入模条数各自计分；有来源支持且实体、字段和限定值确定的标量查询单列，精确匹配失败也留在该组。
+
+应用默认在筛选完成后将同一批证据分成两组。管理模型先看原问题，提取主体、关系、所求对象和需要同时成立的限定，再核对入选事实或引文。回答请求中的 `answer_evidence` 可用于证明对应问题；`supporting_context` 供理解与个性化措辞。分组不会扩大或截短上游清单。消息详情可分别查看两组并跳转原文。日志中的 `evidence_ids` 保留整批原顺序，`evidence_tiers` 记录实际入模的两组物理版本 ID，`evidence_tier_review` 记录问题重点与判定。使用 `MEMORY_EVIDENCE_TIERS=off` 可回放旧的单清单格式；自行构造测试 Client 的配置字典可显式设为 `on`。
+
+分层验收的 run 行使用同一编号空间的 `sent_ids`、`answer_evidence`、`supporting_context` 三个 ID 数组，两类互斥且并集等于实际入模编号。用合并清单计算金标召回；总体查准按独立标注的“对本轮有用”计分；第一层查准按独立标注的“能支撑所问答案或必要前提”计分。后者使用 `answer_relevant_ids` 和 `answer_irrelevant_ids`，缺少标注时报告未判定范围。有答案而核心为空不能通过，无答案题单列。当前沿用语义题宏召回至少 95%、逐题总体查准至少 40% 的硬门槛，第一层另报严格查准率。
+
+在评测输入中，核验未完成的题设为 `execution_complete=false`，并照实填写回答入口的 `sent_ids`。报告中的 `exhaustive_gate` 需要完整可检索范围的独立相关性标注。重放已保存的本地 Qwen 重排分数可使用 `python -m v3.tools.experiments.evaluate_reranker_pool --help`。它在原候选之外保留通道内相对突出的结果及原始肯定分足够高的结果，输出供核验的候选编号。
 
 **开发验证。** `python -m unittest discover -s v3/tests -t .` 运行离线回归。`python -m v3.tools.verify_live` 调用真实模型并消耗 API 额度；`python -m v3.tools.benchmark` 运行 BGE 基准。两者均使用临时业务数据并把报告写入默认的 `v3/runtime/reports/`。

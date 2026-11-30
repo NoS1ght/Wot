@@ -97,6 +97,42 @@ def overview_scope(plan, rows, terms, ids, outcome):
     return (related,direct) if anchored else None
 
 
+def _source_entities(plan, representations):
+    """A demonstrated literal endpoint may identify the original target when a plan omitted it."""
+    entities = plan['entities']
+    if entities:
+        return entities
+    text = plan.get('_source_question', '')
+    endpoints_in_intent = plan.get('_source_endpoints', ())
+    if not text or not endpoints_in_intent:
+        return []
+    endpoints = {fact[key].casefold() for rep in representations.values() for fact in rep['facts']
+                 for key in ('subject','object') if fact[key]}
+    literal = [term for term in endpoints if mentions_entity(text, term) and
+               any(mentions_entity(part, term) for part in endpoints_in_intent)]
+    maximal = [term for term in literal if not any(term != other and term in other for other in literal)]
+    return maximal if len(maximal) == 1 else []
+
+
+def _source_target_matches(entities, row, facts, aliases):
+    """Evidence-only list scan: every named target (or verified ID) must match this visible row."""
+    names = {f[key].casefold() for f in facts for key in ('subject', 'object')} | aliases
+    for entity in entities:
+        if isinstance(entity, dict):
+            if entity.get('candidate_ids'):
+                return False
+            if 'id' in entity:
+                if entity['id'] not in (row['id'], row['memory_id']):
+                    return False
+                continue
+            terms = [entity.get('name', ''), *entity.get('aliases', [])]
+        else:
+            terms = [entity]
+        if not any(t and (t.casefold() in names or mentions_entity(row['text'], t.casefold())) for t in terms):
+            return False
+    return True
+
+
 def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cursor=0,*,review_scope=None,commitment_checks=None):
     op=plan.get('operation')
     outcome=dict(answer_status='unknown',coverage='unknown',missing_facts=[],stop_reason='exhausted',
@@ -145,7 +181,18 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                 latest[row['memory_id']]=row
         rows=list(latest.values())
     instant=cutoff.isoformat() if mode=='as_of' else None
+    # Keep predicate matches and records that can verify the business condition separate.
+    # Only the read-only source-backed answer path explicitly requests this second set.
+    page_basis = plan.get('budget_basis', {}).get('page_size')
+    user_page = ('page_size' in plan['budget'] and isinstance(page_basis, str) and bool(page_basis)
+                 and page_basis in plan.get('_source_question', '') and re.search(r'页|page', page_basis, re.I))
+    may_review = (plan.get('_verify_list_sources') is True and op == 'list' and mode == 'current'
+                  and not user_page and not plan['ambiguities'] and not plan['subqueries'])
+    filter_basis = plan.get('filter_basis', {})
+    context_ids = []
     representations = reps.load_representations(store.db, (r['id'] for r in rows), quotes=False, at=instant)
+    source_entities = _source_entities(plan, representations) if may_review else []
+    collect_context = bool(source_entities)
     terms=entity_terms(plan)
     ids={i for e in plan['entities'] if isinstance(e,dict) for i in [e.get('id'),*e.get('candidate_ids',[])] if type(i)==int}
     fields=plan['requested_fields']
@@ -193,13 +240,18 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                 timing_ok=False
                 break
         if not timing_ok:continue
-        if any(filters.get(k) and filters[k]!=r[k] for k in ('kind','state')):continue
+        type_mismatches = [k for k in ('kind', 'state') if filters.get(k) and filters[k] != r[k]]
+        if type_mismatches and (not collect_context or any(k in filter_basis for k in type_mismatches)):
+            continue
         focus=filters.get('time_kind')
+        type_hint_mismatch = False
         if focus:
             kinds={'deadline','submission'} if focus=='deadline' else {focus}
             if time_kind not in kinds and not any(f['relation'] in kinds for f in rep['facts']):
                 uncertain |= incomplete and r['kind'] == 'episode' and not r['event_start']
-                continue
+                if not collect_context or focus != 'event' or 'time_kind' in filter_basis:
+                    continue
+                type_hint_mismatch = True
         if not has_source:
             continue
         subjects={f['subject'].casefold() for f in rep['facts']}
@@ -214,6 +266,15 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         # Evaluate conjunctive fact predicates on the same fact before ranking.
         bound={k:filters[k].casefold() for k in ('subject','object','relation')
                if filters.get(k) and (k!='relation' or op!='relation')}
+        if collect_context and _source_target_matches(source_entities, r, rep['facts'], aliases):
+            # Preserve literal actor/object bindings. A paraphrased predicate is
+            # still a business requirement; a model-proposed column spelling is not proof.
+            literal = {k: v for k, v in bound.items()
+                       if k in ('subject', 'object') and v in filter_basis.get(k, '').casefold()}
+            if not literal or any(all(f[k].casefold() == v for k, v in literal.items()) for f in rep['facts']):
+                context_ids.append(r['id'])
+        if type_mismatches or type_hint_mismatch:
+            continue
         if commitment_query:
             if (terms or ids) and not matched:
                 continue
@@ -439,4 +500,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
     outcome.update(coverage='partial' if reasons else 'complete',hits=[r['id'] for r in page],
                    matched_count=len(all_ids),matched_facts=matched_fact_ids,exact_ids=[r['id'] for r in structured],
                    selection=semantic.get('selection','structured'),scoring=semantic)
+    if collect_context:
+        outcome['source_scope_entities'] = source_entities
+        outcome['source_scope_ids'] = context_ids
     return page,outcome

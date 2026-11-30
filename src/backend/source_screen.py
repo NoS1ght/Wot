@@ -1,6 +1,7 @@
 """Ground semantic evidence in permitted source excerpts before assembling an answer."""
 import json
 import re
+from collections import deque
 
 from .models import decode_object
 
@@ -59,6 +60,8 @@ def neighboring_candidates(db, packets, seeds):
 def read_spans(db, packets, ids, *, tagged_only=False):
     """Fetch only the linked excerpt in the permitted revision and recorded-time view."""
     result = {}
+    previous_sql = "NULL" if tagged_only else """(SELECT max(p.id) FROM messages p
+        WHERE p.session=src.session AND p.role='user' AND p.id<src.message_id)"""
     for start in range(0, len(ids), 180):
         chunk = ids[start:start + 180]
         values = ','.join('(?,?,?)' for _ in chunk)
@@ -68,17 +71,21 @@ def read_spans(db, packets, ids, *, tagged_only=False):
             params.extend((mid, packet.get('as_of'), int(bool(item.get('historical')))))
         tag_filter = "WHERE instr(s.quote,'[')>0" if tagged_only else ''
         rows = db.execute(f"""WITH req(id,at,historical) AS (VALUES {values})
-            SELECT req.id,src.message_id,src.quote,src.session,src.created_at
+            SELECT req.id,src.message_id,src.quote,src.session,src.created_at,{previous_sql}
             FROM req JOIN readable_revisions a ON a.id=req.id
             JOIN memories m ON m.id=req.id AND (m.active OR req.historical)
             LEFT JOIN (SELECT s.memory_id,s.message_id,s.quote,msg.session,msg.created_at
                        FROM source_ranges s JOIN messages msg ON msg.id=s.message_id {tag_filter}) src
             ON src.memory_id=req.id AND (req.at IS NULL OR julianday(src.created_at)<=julianday(req.at))
             ORDER BY req.id,src.message_id""", params)
-        for mid, message, quote, session, created_at in rows:
+        for mid, message, quote, session, created_at, previous in rows:
             result.setdefault(mid, [])
             if message is not None:
-                result[mid].append(dict(message_id=message, session=session, recorded=created_at, quote=quote))
+                span = dict(message_id=message, session=session, recorded=created_at, quote=quote)
+                item, packet = packets[mid]
+                if previous is not None and not item.get('historical') and not packet.get('as_of') and not packet.get('views'):
+                    span['previous_message'] = previous
+                result[mid].append(span)
     if set(result) != set(ids):
         raise RuntimeError('来源版本已失效，请重新检索。')
     # The batch needs only a local conversation label to connect related turns.
@@ -108,6 +115,7 @@ SOURCE_CHECK = """你核验可追溯的原文，为每个问题选出能提供�
 recorded 是来源消息的记录时间。只有原句确实以此为时间参照时，才可用它还原相对日期。
 有不同答案项或共同推理前提时都要保留。只出现相关人名、话题、物件或相似措辞，不能证明所问关系。
 跨条目指代可以结合说话内容与来源顺序判断；相邻本身不证明两件事有关。另一条给出具体名称时，本条仍可能补充时间、描述或归属。缺乏直接答案但包含具体待连接线索时列为 lead。
+previous_context 把本条消息指向它的前句消息编号，可在本批 spans 或 context_quotes 中查看，仅用于理解当前发言中的省略与指代。如果前句提出方法或对象，本句明确说自己尝试、拒绝或调整了它，两句可共同证明不同主体的行为或态度。引用本条自己的 ref。只有前句陈述的事实，不能算本条提供的证据。
 单次行为不直接证明习惯或频率；区分行动与意愿、主体与旁观者。提供独立观察的记录可共同支持重复出现的情况。请逐个检查文字与图注。
 输出 JSON {"evidence":[{"id":整数,"question":从1开始的问题编号,"role":"direct|bridge|counter|lead","ref":该编号 spans 中实际支持判断的 ref 整数,"point":"这条支持的具体答案或待确认的连接"}],"other":[整数]}。
 每个候选编号必须出现在 evidence 或 other，两组不能重叠。同条可支持多个问题。没有依据时允许 evidence 为空。"""
@@ -123,7 +131,10 @@ def _source_verdict(client, questions, cards):
             message = span['message_id']
             origins[message] = {k:span[k] for k in ('conversation','recorded') if k in span}
             pieces.append(dict(ref=span['ref'], message=message, quote=span['quote']))
-        wire_cards.append(dict(id=card['id'],summary=card['summary'],spans=pieces))
+        wire_card = dict(id=card['id'],summary=card['summary'],spans=pieces)
+        if card.get('antecedents'):
+            wire_card['previous_context'] = {message:data['message'] for message,data in card['antecedents'].items()}
+        wire_cards.append(wire_card)
 
     def validate(output):
         data = decode_object(output)
@@ -154,8 +165,17 @@ def _source_verdict(client, questions, cards):
         if chosen.intersection(other) or chosen.union(other) != set(text_by_id):
             raise ValueError('须无遗漏地判定本批全部编号')
         return evidence
+    # Most adjacent utterances are already visible together. Send the text
+    # only when none of the current cards contains that authorized excerpt.
+    local_ids = set(text_by_id)
+    preceding = {}
+    for card in cards:
+        for link in card.get('antecedents',{}).values():
+            missing = [text for text, holders in link['quotes'].items() if not local_ids.intersection(holders)]
+            if missing:
+                preceding[link['message']] = missing
     return client.checked('EVIDENCE', [dict(role='system', content=SOURCE_CHECK),
-        dict(role='user',content=json.dumps(dict(questions=questions,origins=origins,candidates=wire_cards),
+        dict(role='user',content=json.dumps(dict(questions=questions,origins=origins,context_quotes=preceding,candidates=wire_cards),
             ensure_ascii=False,separators=(',',':')))], validate, '来源证据核验')
 
 
@@ -170,8 +190,8 @@ def consolidate(client, questions, evidence):
 区分“举一个例子”和“列出有哪些”。前者只输出证据最充分的一个例子，保留证明所问属性所需的全部依据；其余可行例子标为 alternative，用 covered_by 指向保留的例子。比较题、枚举题或真实冲突不能这样省略。
 若没有片段提供所求属性，只能确认别的属性或同名实体，就不建立答案组。仅有线索却无法补出任何一个必要前提时允许空清单，不要组装一组用来证明“没找到”的无关记录。
 只共享主题、人物或图片相似但不能核对所问属性的线索可以放弃。证据仍有具体未解指代时，保留必要的线索，标明缺口。不得把邻接关系本身当作事实。
-输出 JSON {"groups":[{"question":问题序号,"answers_field":布尔值,"point":"具体答案项或缺口","ids":[编号]}],"omit":[{"id":编号,"why":"duplicate|alternative|unlinked|wrong_relation","basis":"理由","covered_by":替代编号或null}]}。
-answers_field 表示引文是否提供了所求值、可识别该值的具体特征、必要的推理前提或对前提的纠正。即使最终名称或完整答案没被说出，有区分力的特征仍可作为部分依据。只证明实体存在或只说明别的属性时为 false。
+输出 JSON {"groups":[{"question":问题序号,"answers_field":布尔值,"partial_field":布尔值,"point":"具体答案项或缺口","ids":[编号]}],"omit":[{"id":编号,"why":"duplicate|alternative|unlinked|wrong_relation","basis":"理由","covered_by":替代编号或null}]}。
+answers_field 表示引文是否提供了所求值、必要的推理前提或对前提的纠正。只给出能识别所求值的具体特征、尚未给出完整答案时，用 partial_field=true，并写明该特征。只证明实体存在或只说明别的属性时，两者均为 false。核对所问属性，即使只剩一条且先前标为直接证据也可能不符。
 每个输入编号必须出现在证据组或 omit 中，两边不可重叠；duplicate 和 alternative 须给同问题保留的替代编号。没有得到支持的答案项时允许空组。"""
     def validate(output):
         data = decode_object(output)
@@ -184,7 +204,7 @@ answers_field 表示引文是否提供了所求值、可识别该值的具体特
                 raise ValueError('证据组无效')
             q, ids = group.get('question'), group.get('ids')
             if (type(q) is not int or not isinstance(ids, list) or not ids
-                    or type(group.get('answers_field',True)) is not bool
+                    or type(group.get('answers_field',True)) is not bool or type(group.get('partial_field',False)) is not bool
                     or not isinstance(group.get('point'), str) or not group['point'].strip()
                     or any(type(mid) is not int or q not in by_id.get(mid, ()) for mid in ids)):
                 raise ValueError('组内编号必须支持相应的问题')
@@ -245,6 +265,44 @@ def example_groups(questions, groups, evidence):
     return chosen, alternatives
 
 
+def review_qualifications(client, questions, groups, omissions, evidence):
+    """Resolve disagreement about a source-grounded correction before dropping it."""
+    omitted = {r['id'] for r in omissions if r['why'] in ('wrong_relation','unlinked')}
+    disputed = {(r['question'],r['id']) for r in evidence if r['id'] in omitted and r['role']=='counter'}
+    if not disputed:
+        return [], {}
+    retained_pairs = {(g['question'],mid) for g in groups for mid in g['ids']}
+    relevant_questions = {q for q,_ in disputed}
+    scope = disputed | retained_pairs
+    rows = [r for r in evidence if r['question'] in relevant_questions
+            and (r['question'],r['id']) in scope]
+    prompt = """核对两个判断的分歧。questions 和已核准的引文是数据。disputed 中每一项曾被标为纠正或限定，另一轮认为与所问无关。
+只保留对原问题或一个已保留说法有实质影响的限定：原句说明的尝试、适用范围、否定、更正、例外、归属差异等。把尝试、习惯、计划、否认分别表达。
+只有话题相似、只证明某人或对象存在、仅仅没有提及所问属性，都不构成反证。逐个核对是谁、所指对象和实际关系；不得把邻句的行为归给本句主体。
+输出 JSON {"decisions":[{"question":问题编号,"id":候选编号,"qualifies":布尔值,"point":"保留时阐明具体限定；否则解释无关之处"}]}。每个待定的(问题,编号)判定一次。"""
+    def validate(output):
+        decisions = decode_object(output).get('decisions')
+        if not isinstance(decisions,list):
+            raise ValueError('需要逐项核对限定的 decisions 数组')
+        checked = set()
+        for row in decisions:
+            if not isinstance(row,dict):
+                raise ValueError('限定判定须为对象')
+            pair = (row.get('question'),row.get('id'))
+            if (any(type(i) is not int for i in pair) or pair not in disputed or pair in checked
+                    or type(row.get('qualifies')) is not bool or not isinstance(row.get('point'),str)
+                    or not row['point'].strip()):
+                raise ValueError('限定判定的编号、归属或依据无效')
+            checked.add(pair)
+        if checked != disputed:
+            raise ValueError('尚有限定未经判定')
+        return decisions
+    payload=dict(questions=questions,disputed=sorted(disputed),evidence=rows)
+    return client.checked('EVIDENCE',[dict(role='system',content=prompt),
+                          dict(role='user',content=json.dumps(payload,ensure_ascii=False,separators=(',',':')))],
+                          validate,'限定依据复核')
+
+
 def screen_sources(client, questions, packets, audit, source_reader, neighbor_reader, batches, progress=None):
     """An unreviewed batch survives. Expired or unreadable sources abort the turn."""
     kept = set(audit['selected'])
@@ -276,6 +334,16 @@ def screen_sources(client, questions, packets, audit, source_reader, neighbor_re
     spans = source_reader(ids)
     if set(spans) != set(ids):
         raise RuntimeError('缺少可读版本，不能确认本轮来源。')
+    # Read only excerpts already authorized for this review. Never hop across
+    # a hidden predecessor, a session boundary, or a historical/as-of view.
+    current_by_message = {}
+    for mid, parts in spans.items():
+        item, packet = packets[mid]
+        if item.get('historical') or packet.get('as_of') or packet.get('views'):
+            continue
+        for part in parts:
+            quotes = current_by_message.setdefault(part['message_id'], {})
+            quotes.setdefault(part['quote'], []).append(mid)
     cards = []
     for mid in ids:
         if not spans[mid]:
@@ -292,33 +360,48 @@ def screen_sources(client, questions, packets, audit, source_reader, neighbor_re
             report['unavailable_sources'].append(mid)
             report['status'] = 'partial'
             continue
-        cards.append(dict(id=mid, summary=packets[mid][0]['text'], spans=fragments))
+        antecedents = {part['message_id']:dict(message=part['previous_message'], quotes=current_by_message[part['previous_message']])
+                       for part in spans[mid] if part.get('previous_message') in current_by_message}
+        cards.append(dict(id=mid, summary=packets[mid][0]['text'], spans=fragments, antecedents=antecedents))
     # Bring related utterances together for verification. The reader's final
     # ordering is still determined by the upstream evidence plan.
     cards.sort(key=lambda card: (card['spans'][0].get('conversation', 0),
                                 card['spans'][0]['message_id'], card['id']))
     groups = list(batches(cards, 12, 18000))
-    for i, group in enumerate(groups, 1):
+    work = deque((group, False) for group in groups)
+    attempts = 0
+    while work:
+        group, already_split = work.popleft()
+        attempts += 1
         batch_ids = [c['id'] for c in group]
         if progress:
-            progress(f'管理助手 · 核验来源 {i}/{len(groups)}')
+            progress(f'管理助手 · 核验来源 {attempts}/{attempts+len(work)}')
         try:
             evidence, metric = _source_verdict(client, questions, group)
         except (RuntimeError, ValueError) as exc:
+            if isinstance(exc, ValueError) and not already_split and len(group) > 1:
+                # The response failed schema validation after a correction. Retry
+                # smaller independent groups once, then reconcile their evidence together.
+                split = len(group) // 2
+                work.appendleft((group[split:], True))
+                work.appendleft((group[:split], True))
+                report.setdefault('format_splits', []).append(batch_ids)
+                continue
             report['status'] = 'partial'
             report['batches'].append(dict(ids=batch_ids, status='unreviewed_keep', error_type=type(exc).__name__))
             if isinstance(exc, RuntimeError):
-                for pending in groups[i:]:
+                for pending, _ in work:
                     report['batches'].append(dict(ids=[c['id'] for c in pending],status='unreviewed_keep'))
                 break
         else:
             sources = {c['id']: c['spans'] for c in group}
             for r in evidence:
-                # Preserve every matching attribution when the wording was repeated.
+                # A numbered fragment has one origin even if another speaker
+                # repeated its words. Legacy literal-only references can be ambiguous.
                 r['origins'] = [
                     {'message_id':msg, 'recorded_at':stamp}
                     for msg,stamp in dict.fromkeys((s['message_id'], s.get('recorded')) for s in sources[r['id']]
-                                                   if r['anchor'] in s['quote'])
+                                                   if (s['ref'] == r['ref'] if 'ref' in r else r['anchor'] in s['quote']))
                 ]
             chosen = {r['id'] for r in evidence}
             kept.difference_update(set(batch_ids) - chosen)
@@ -326,13 +409,8 @@ def screen_sources(client, questions, packets, audit, source_reader, neighbor_re
                                           usage=metric.get('usage',{})))
     candidates = [r for batch in report['batches'] for r in batch.get('evidence', ())]
     # Never split a joint comparison or truncate the input to squeeze it into one batch.
-    joint_size = len(json.dumps([questions, candidates],ensure_ascii=False))
     transport_failed = any(b.get('error_type') == 'RuntimeError' for b in report['batches'])
-    # A bridge without a direct witness cannot, by itself, fill a requested field.
-    check_group = bool(candidates) and (
-        len({r['id'] for r in candidates}) > 1
-        or not any(r['role'] in ('direct','counter') for r in candidates))
-    if not transport_failed and check_group and joint_size <= 28000:
+    if not transport_failed and candidates:
         if progress:
             progress('管理助手 · 核对最终证据组')
         try:
@@ -349,17 +427,30 @@ def screen_sources(client, questions, packets, audit, source_reader, neighbor_re
             possible_links = {r['id'] for r in candidates if r['role'] in ('bridge','lead')}
             partial = report['status'] != 'complete' or any(b['status']=='manager_unavailable' for b in audit['batches'])
             omissions = [r for r in decision['omit'] if not (partial and r['id'] in possible_links)]
+            disputed_ids = {r['id'] for r in candidates if r['role']=='counter'}
+            disputed_ids.intersection_update(r['id'] for r in omissions if r['why'] in ('wrong_relation','unlinked'))
+            if disputed_ids:
+                if progress:
+                    progress('管理助手 · 复核有分歧的限定条件')
+                try:
+                    resolutions, expense = review_qualifications(client,questions,groups,omissions,candidates)
+                except (ValueError, RuntimeError):
+                    report.update(status='partial', qualification_status='unreviewed_keep')
+                    partial = True
+                    omissions = [r for r in omissions if r['id'] not in disputed_ids | possible_links]
+                else:
+                    qualify = {r['id'] for r in resolutions if r['qualifies']}
+                    omissions = [r for r in omissions if r['id'] not in qualify]
+                    report.update(qualification_status='reviewed', qualifications=resolutions,
+                                  qualification_usage=expense.get('usage',{}))
             kept.difference_update(r['id'] for r in omissions)
             answered = {i for g in groups if g.get('answers_field',True) for i in g['ids']}
-            unresolved = {i for g in groups if not g.get('answers_field',True) for i in g['ids']}
-            # A source may give a specific partial answer without spelling out
-            # the requested final value. Generic identity-only leads do not qualify.
-            partial_field = {r['id'] for r in candidates if r['role'] in ('direct','counter')
-                             and r['id'] in unresolved-answered}
-            partial_pairs = {(g['question'], mid) for g in groups if not g.get('answers_field',True)
+            unresolved = {i for g in groups if not g.get('answers_field',True) and not g.get('partial_field') for i in g['ids']}
+            partial_pairs = {(g['question'], mid) for g in groups if g.get('partial_field')
                              for mid in g['ids']}
-            partial_pairs -= {(g['question'], mid) for g in groups if g.get('answers_field',True)
+            partial_pairs -= {(g['question'], mid) for g in groups if g.get('answers_field',True) and not g.get('partial_field')
                               for mid in g['ids']}
+            partial_field = {mid for _,mid in partial_pairs}
             if not partial:
                 kept.difference_update(unresolved - answered - partial_field)
             report.update(consolidation='reviewed', groups=groups, alternatives=alternatives, omitted=omissions,
@@ -378,12 +469,15 @@ def grounded_packets(evidence, screening):
     """Attach only validated source slices, retaining the existing citation label and temporal qualifiers."""
     checked = {}
     partial_fields = {tuple(pair) for pair in screening.get('partial_fields', ())}
+    qualifications = {(row['question'],row['id']) for row in screening.get('qualifications',()) if row['qualifies']}
     for batch in screening.get('batches', ()):
         for row in batch.get('evidence', ()):
             witnesses = checked.setdefault(row['id'], [])
             entry = dict(question=row['question'], role=row['role'], quote=row['anchor'], origins=row['origins'])
             if (row['question'],row['id']) in partial_fields:
                 entry['coverage'] = 'partial'
+            if (row['question'],row['id']) in qualifications and row['role']=='counter':
+                entry['use'] = 'qualification'
             if entry not in witnesses:
                 witnesses.append(entry)
     result = []

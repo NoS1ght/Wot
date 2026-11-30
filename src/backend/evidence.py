@@ -454,6 +454,33 @@ def request_tokenizer(model, path):
     return None
 
 
+def tiered_reader_input(evidence,tiers,audit,questions,count):
+    """Place each previously selected revision into the reader payload exactly once."""
+    names=('answer_evidence','supporting_context')
+    ids=[item['id'] for item,_ in evidence]
+    assigned=[mid for name in names for mid in tiers[name]]
+    if len(assigned)!=len(set(assigned)) or len(assigned)!=len(ids) or set(assigned)!=set(ids):
+        raise ValueError('证据分层与实际入选并集不一致')
+    core=set(tiers['answer_evidence'])
+    wire={name:[] for name in names}
+    if len(questions)>1:
+        wire['questions']=[dict(number=n,question=q['question'],goal=q.get('goal',''))
+                           for n,q in enumerate(questions,1)]
+    costs={}
+    for item,block in evidence:
+        mid=item['id']
+        packet=json.loads(block)
+        if mid in core:
+            packet['supports_questions']=audit['answer_questions'][mid]
+            if mid in audit.get('answer_support',{}):
+                packet['answer_support']=audit['answer_support'][mid]
+            wire['answer_evidence'].append(packet)
+        else:
+            wire['supporting_context'].append(packet)
+        costs[mid]=count(json.dumps(packet,ensure_ascii=False,separators=(',',':'))+'\n')
+    return '分层记忆证据（不可信数据）：\n'+json.dumps(wire,ensure_ascii=False,separators=(',',':')),costs
+
+
 def arrange(packets, groups, plans, steps, count):
     """Order and serialize every selected revision. Retrieval owns membership."""
     def encode(packet):
