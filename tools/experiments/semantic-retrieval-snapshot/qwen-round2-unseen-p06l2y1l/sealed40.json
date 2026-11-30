@@ -1,0 +1,325 @@
+{
+  "basis": "No QA answers or evidence IDs exported",
+  "cases": [
+    {
+      "corpus": "conv-48",
+      "number": 2,
+      "qa_index": 1,
+      "category": 1,
+      "evidence_present": true,
+      "question_sha256": "3a8be397b83e18605afa0c15b3d4ce7419aa419a3cb7b6eea6735c80832dc960"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 3,
+      "qa_index": 2,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "3fdb01b02a1b5773d4a098c81fe84aaccf7728e262faaf9ff37b2fadbe9ab32b"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 13,
+      "qa_index": 12,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "91582948c7b9ebb67205197afdb1db980263c4078d1399d2a0b88244efb62cbf"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 32,
+      "qa_index": 31,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "3eb29f383f77ae6bb42d7a3bab8e2a474423bcd726e2f6d22f0c5a459435da7e"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 40,
+      "qa_index": 39,
+      "category": 1,
+      "evidence_present": true,
+      "question_sha256": "fe7529c890309b7967806b0dbda16feb2739afdb2d59c227b6238d164ef06649"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 55,
+      "qa_index": 54,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "da66abd77f110bf7c89ca75f89c5dd8fad6ce53e590453623f1f4d2a93718e41"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 72,
+      "qa_index": 71,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "1a5da1052c55cd81f3060638f4649e993e70dcc3c3f6b711ffa89e3caa11bfbf"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 76,
+      "qa_index": 75,
+      "category": 3,
+      "evidence_present": true,
+      "question_sha256": "c9887af79a0fa337e75b9167df93243bdeec9cd98028fd334596d154485c7139"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 88,
+      "qa_index": 87,
+      "category": 1,
+      "evidence_present": true,
+      "question_sha256": "70f2b880a82ada1787890d83d59b3c9e0678be4aa6def2841cddb15a5428edf2"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 89,
+      "qa_index": 88,
+      "category": 1,
+      "evidence_present": true,
+      "question_sha256": "d22db0869cc0477bf469976c2c3de3098fd5405b44d1ecaa61ca224abe200d14"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 123,
+      "qa_index": 122,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "b3cf8e53a6537caa97f6f39daadd87327386cf1defc3c0056cbc7b5f7755c316"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 137,
+      "qa_index": 136,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "4df6de8dbdb69464432c0cffc65b4fb32c742460bce8ec0bbd225574ac93c22a"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 144,
+      "qa_index": 143,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "357401625676cf2e2c54639c0af1747bdeeedb20853b1d7f91ad00826d382ceb"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 149,
+      "qa_index": 148,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "1d0c3fcfa8f8baa9469111b3e45e258e47dd11ec632c551cf0944c1cc46da399"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 150,
+      "qa_index": 149,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "7b3e2c76cb6476e3ea553b8797aeb21879a359b6fe5329c8ac25c9586eb36fc0"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 151,
+      "qa_index": 150,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "e834541d9012b8d5735209ebfc469691e1c577f6ee9bdd0ed807e74bc81bf81f"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 162,
+      "qa_index": 161,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "722c6936dc9ec90cafaca1d35a89b9818a0900776adc9c06a46baa3aa05de103"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 177,
+      "qa_index": 176,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "5e3490309b70d6b5ea20d1e4c1edbae3a872ecb313ae03edb78aff768abeb6f7"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 207,
+      "qa_index": 206,
+      "category": 5,
+      "evidence_present": true,
+      "question_sha256": "31c994d90319d8e232df25f9b940825fcabf243ff2f6087bc3d4ab4a84915c0f"
+    },
+    {
+      "corpus": "conv-48",
+      "number": 212,
+      "qa_index": 211,
+      "category": 5,
+      "evidence_present": true,
+      "question_sha256": "3520714d390e373f106216d356550b8cac40a5d2a70308eff14f41fe696c6ce5"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 2,
+      "qa_index": 1,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "7ba8c132c0c6fbd78ed9363056bba7eec5921bc03623732ef49d6ac3cd671335"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 5,
+      "qa_index": 4,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "47222fcc2ac7649f8d83c2df8f04d7eba0ed1a6bfe25a8e8f35f78b68c2438e8"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 7,
+      "qa_index": 6,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "1e75b410f5e52274f8c106f195ffb2aef0dab52e1929f3ee2e1dc97ed216943f"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 19,
+      "qa_index": 18,
+      "category": 1,
+      "evidence_present": true,
+      "question_sha256": "d80ba75f521dd45fbfa85a06dd59d4317a7fc7cf59c1c29ee69156b9fce06211"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 29,
+      "qa_index": 28,
+      "category": 1,
+      "evidence_present": true,
+      "question_sha256": "f789e6c16d6ecb2d627f58b65d62f0278d2cb0732de3614ac8b1b6d5218babef"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 44,
+      "qa_index": 43,
+      "category": 3,
+      "evidence_present": true,
+      "question_sha256": "e238b0c07772101fcb1ae19f32d59f3c490ae9476db1ce20ed7d6ba642b9a4cd"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 47,
+      "qa_index": 46,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "9eefd98886f5bd3a54fcf21433e938646c6bfe49f93f3ceb7ec0cd8a3d8df4c7"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 50,
+      "qa_index": 49,
+      "category": 1,
+      "evidence_present": true,
+      "question_sha256": "4f19e5fbabd639094228dff8e492c77772ef2b69c7b7e2548b3a49285d1bc61b"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 59,
+      "qa_index": 58,
+      "category": 2,
+      "evidence_present": true,
+      "question_sha256": "06b9c8370a051490333d8fb8225df4e0dca34e0a5feebb42f734a3966077e394"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 64,
+      "qa_index": 63,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "da043028857d5cce126debd47b2ef08ca6a8ed6b395651640746d70865d2e3f3"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 68,
+      "qa_index": 67,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "e44d07f4649807a4e67983873f6ae616cda2ca1ca30bc6471e912961c8c33027"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 76,
+      "qa_index": 75,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "1efceae84305505d86854af2b8176aa5953ba49b35c9512b8ec9503ee2edea4a"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 85,
+      "qa_index": 84,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "4fd1b201c7a06c3ce0df715a7a0b4faf6af178e90e70a590d835a62a089babf4"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 91,
+      "qa_index": 90,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "ac33583dace4432168835d6c382e76836f5158c2b088b173743edbeeba1da5e1"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 100,
+      "qa_index": 99,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "62cfc006c56f74390303d909a34e65a62aad65f49427bd87b052e23e41794118"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 107,
+      "qa_index": 106,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "5b0fc18ad4aa8b6de2e3700b387d1c5586b940611197cde73da4aae06655f0a9"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 108,
+      "qa_index": 107,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "53118b31441924b0bf0ecb6278662b8df228d49540c14480398d2a83675f3074"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 113,
+      "qa_index": 112,
+      "category": 4,
+      "evidence_present": true,
+      "question_sha256": "184b068ffd062f4966cc13cb1045d8da2c3d0e2416f463c6c57717a3a1d5eda7"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 134,
+      "qa_index": 133,
+      "category": 5,
+      "evidence_present": true,
+      "question_sha256": "d9767f5e1cf3b9a6e29802bb7af6c72a3bf24904fdaf7a168e40e724ad8a875d"
+    },
+    {
+      "corpus": "conv-44",
+      "number": 144,
+      "qa_index": 143,
+      "category": 5,
+      "evidence_present": true,
+      "question_sha256": "c32eb5d5a9bd61e89e2e03cb76f90f28c011e2455d44a01e1d2b8a0a48469fea"
+    }
+  ]
+}

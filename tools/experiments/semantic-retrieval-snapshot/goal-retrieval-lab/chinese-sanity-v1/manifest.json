@@ -1,0 +1,1324 @@
+{
+  "created": "before first ranking",
+  "size": 48,
+  "method": "Synthetic authored dialogue; no model-generated facts; span references are whole source utterances. No held-out scores consulted. Stored summaries/facts/terms are prewritten inputs; this verifies retrieval, not extraction or final answer.",
+  "eligibility": "Current versions only; one explicitly superseded revision (1) is excluded from ranking and all neighbor representation inputs. No structured shortcut, new query term, reranking or LLM.",
+  "baseline": "current v3 concat cosine, current v3 cutoff; also score same concat with 40% cutoff to separate embedding and cutoff effects",
+  "candidate": "frozen qwen-role-threeview-relative040-v1; include raw query only; no model calls except local Qwen; fallback three as fixed",
+  "metrics": "gold evidence recall, micro labeled precision (include no-evidence query candidates), complete evidence sets among answerable items, average returned, ranks, blinded per-question candidate sets; no-evidence case tracked separately, no judge",
+  "rows": [
+    {
+      "id": 1,
+      "session": 1,
+      "speaker": "季宁",
+      "raw": "校报排版碰头先放在十二月二日下午四点，地点是阅览室。",
+      "summary": "校报排版碰头暂定12月2日16时在阅览室。",
+      "facts": [
+        {
+          "subject": "校报排版碰头",
+          "relation": "地点",
+          "object": "阅览室",
+          "quote": "校报排版碰头先放在十二月二日下午四点，地点是阅览室。"
+        },
+        {
+          "subject": "校报排版碰头",
+          "relation": "开始",
+          "object": "12月2日16时",
+          "quote": "校报排版碰头先放在十二月二日下午四点，地点是阅览室。"
+        }
+      ],
+      "terms": [
+        "校报",
+        "排版"
+      ],
+      "replaces": null,
+      "kind": "episode",
+      "state": "plan",
+      "start": "2026-12-02",
+      "dia_id": "D1:1"
+    },
+    {
+      "id": 2,
+      "session": 1,
+      "speaker": "孟桥",
+      "raw": "我把灰色订书机借给了栗禾，明天上课带给她。",
+      "summary": "孟桥把灰色订书机借给栗禾。",
+      "facts": [
+        {
+          "subject": "孟桥",
+          "relation": "借给栗禾",
+          "object": "灰色订书机",
+          "quote": "我把灰色订书机借给了栗禾，明天上课带给她。"
+        }
+      ],
+      "terms": [
+        "栗禾",
+        "订书机"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D1:2"
+    },
+    {
+      "id": 3,
+      "session": 1,
+      "speaker": "乔霜",
+      "raw": "戏剧社也把这次修道具的行动叫作“燕尾”。",
+      "summary": "戏剧社道具修理行动代号燕尾。",
+      "facts": [
+        {
+          "subject": "戏剧社道具修理",
+          "relation": "代号",
+          "object": "燕尾",
+          "quote": "戏剧社也把这次修道具的行动叫作“燕尾”。"
+        }
+      ],
+      "terms": [
+        "戏剧社",
+        "燕尾"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D1:3"
+    },
+    {
+      "id": 4,
+      "session": 1,
+      "speaker": "栗禾",
+      "raw": "校刊海报第一版我看过了，小字要挪点位置。",
+      "summary": "栗禾看过校刊海报初稿，建议调整小字位置。",
+      "facts": [
+        {
+          "subject": "栗禾",
+          "relation": "建议调整",
+          "object": "海报小字位置",
+          "quote": "校刊海报第一版我看过了，小字要挪点位置。"
+        }
+      ],
+      "terms": [
+        "海报",
+        "校刊"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D1:4"
+    },
+    {
+      "id": 5,
+      "session": 1,
+      "speaker": "陆攸",
+      "raw": "我给跑步组选了城西的河堤，那里离车站近。",
+      "summary": "陆攸选择城西河堤作为跑步地点。",
+      "facts": [
+        {
+          "subject": "跑步组",
+          "relation": "地点",
+          "object": "城西河堤",
+          "quote": "我给跑步组选了城西的河堤，那里离车站近。"
+        }
+      ],
+      "terms": [
+        "跑步组"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D1:5"
+    },
+    {
+      "id": 6,
+      "session": 1,
+      "speaker": "袁若",
+      "raw": "餐厅的发票我都放进了蓝色收纳袋，月底统一报销。",
+      "summary": "餐厅发票在蓝色收纳袋内。",
+      "facts": [
+        {
+          "subject": "餐厅发票",
+          "relation": "保存在",
+          "object": "蓝色收纳袋",
+          "quote": "餐厅的发票我都放进了蓝色收纳袋，月底统一报销。"
+        }
+      ],
+      "terms": [
+        "报销",
+        "发票"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D1:6"
+    },
+    {
+      "id": 7,
+      "session": 2,
+      "speaker": "栗禾",
+      "raw": "玛瑙红的折叠尺是我借给孟桥的，他说用来量展架。",
+      "summary": "栗禾借给孟桥玛瑙红折叠尺，用于测量展架。",
+      "facts": [
+        {
+          "subject": "栗禾",
+          "relation": "借给孟桥",
+          "object": "玛瑙红折叠尺",
+          "quote": "玛瑙红的折叠尺是我借给孟桥的，他说用来量展架。"
+        }
+      ],
+      "terms": [
+        "栗禾",
+        "孟桥",
+        "展架"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D2:1"
+    },
+    {
+      "id": 8,
+      "session": 2,
+      "speaker": "孟桥",
+      "raw": "我借给栗禾的那把小剪刀不用催，她忙完再还。",
+      "summary": "孟桥借给栗禾小剪刀。",
+      "facts": [
+        {
+          "subject": "孟桥",
+          "relation": "借给栗禾",
+          "object": "小剪刀",
+          "quote": "我借给栗禾的那把小剪刀不用催，她忙完再还。"
+        }
+      ],
+      "terms": [
+        "物品交接"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D2:2"
+    },
+    {
+      "id": 9,
+      "session": 2,
+      "speaker": "乔霜",
+      "raw": "展览组给旧地图数字化也取名“燕尾”，别和戏剧社的撞上。",
+      "summary": "展览组旧地图数字化项目也叫燕尾。",
+      "facts": [
+        {
+          "subject": "展览组旧地图数字化",
+          "relation": "代号",
+          "object": "燕尾",
+          "quote": "展览组给旧地图数字化也取名“燕尾”，别和戏剧社的撞上。"
+        }
+      ],
+      "terms": [
+        "展览组",
+        "燕尾",
+        "地图"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D2:3"
+    },
+    {
+      "id": 10,
+      "session": 2,
+      "speaker": "陆攸",
+      "raw": "周日河边清理我报名，算我一个。",
+      "summary": "陆攸确认参加周日河边清理。",
+      "facts": [
+        {
+          "subject": "陆攸",
+          "relation": "确认参加",
+          "object": "周日河边清理",
+          "quote": "周日河边清理我报名，算我一个。"
+        }
+      ],
+      "terms": [
+        "河边清理",
+        "陆攸"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D2:4"
+    },
+    {
+      "id": 11,
+      "session": 2,
+      "speaker": "任葵",
+      "raw": "这周三晚上我要还图书，周末再看有什么活动。",
+      "summary": "任葵周三晚还图书，周末活动尚未决定。",
+      "facts": [
+        {
+          "subject": "任葵",
+          "relation": "计划",
+          "object": "周三晚上还图书",
+          "quote": "这周三晚上我要还图书，周末再看有什么活动。"
+        }
+      ],
+      "terms": [
+        "图书"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D2:5"
+    },
+    {
+      "id": 12,
+      "session": 2,
+      "speaker": "季宁",
+      "raw": "回程车票的退票凭证锁在东侧的四号铁柜，不在财务室。",
+      "summary": "回程车票的退票凭证锁在东侧四号铁柜。",
+      "facts": [
+        {
+          "subject": "退票凭证",
+          "relation": "存放于",
+          "object": "东侧四号铁柜",
+          "quote": "回程车票的退票凭证锁在东侧的四号铁柜，不在财务室。"
+        }
+      ],
+      "terms": [
+        "车票",
+        "凭证",
+        "铁柜"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D2:6"
+    },
+    {
+      "id": 13,
+      "session": 3,
+      "speaker": "袁若",
+      "raw": "西侧四号木柜那把备用钥匙我交给老谭了。",
+      "summary": "老谭保管西侧四号木柜备用钥匙。",
+      "facts": [
+        {
+          "subject": "西侧四号木柜",
+          "relation": "备用钥匙保管人",
+          "object": "老谭",
+          "quote": "西侧四号木柜那把备用钥匙我交给老谭了。"
+        }
+      ],
+      "terms": [
+        "木柜",
+        "备用钥匙"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D3:1"
+    },
+    {
+      "id": 14,
+      "session": 3,
+      "speaker": "季宁",
+      "raw": "礼堂后排漏雨，暂时别把灯箱放在那儿。",
+      "summary": "礼堂后排漏雨，灯箱应避开。",
+      "facts": [
+        {
+          "subject": "灯箱",
+          "relation": "避开",
+          "object": "礼堂后排",
+          "quote": "礼堂后排漏雨，暂时别把灯箱放在那儿。"
+        }
+      ],
+      "terms": [
+        "礼堂",
+        "灯箱"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D3:2"
+    },
+    {
+      "id": 15,
+      "session": 3,
+      "speaker": "邹蕊",
+      "raw": "周日河边清理这趟我已经签了报名表。",
+      "summary": "邹蕊确认参加周日河边清理。",
+      "facts": [
+        {
+          "subject": "邹蕊",
+          "relation": "确认参加",
+          "object": "周日河边清理",
+          "quote": "周日河边清理这趟我已经签了报名表。"
+        }
+      ],
+      "terms": [
+        "邹蕊",
+        "河边清理"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D3:3"
+    },
+    {
+      "id": 16,
+      "session": 3,
+      "speaker": "乔霜",
+      "raw": "我在活动室问过，新风机的遥控器放在前台。",
+      "summary": "活动室新风机遥控器放在前台。",
+      "facts": [
+        {
+          "subject": "活动室新风机",
+          "relation": "遥控器位置",
+          "object": "前台",
+          "quote": "我在活动室问过，新风机的遥控器放在前台。"
+        }
+      ],
+      "terms": [
+        "新风机"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D3:4"
+    },
+    {
+      "id": 17,
+      "session": 3,
+      "speaker": "林茵",
+      "raw": "公众号可以用我拍的舞台全景，但请不要发任何可以认出孩子脸的照片。",
+      "summary": "林茵同意公众号使用舞台全景，禁止发布可辨认儿童面部的照片。",
+      "facts": [
+        {
+          "subject": "林茵",
+          "relation": "允许公众号发布",
+          "object": "舞台全景",
+          "quote": "公众号可以用我拍的舞台全景，但请不要发任何可以认出孩子脸的照片。"
+        },
+        {
+          "subject": "林茵",
+          "relation": "允许公众号发布",
+          "object": "可辨认儿童面部的照片",
+          "negated": true,
+          "quote": "公众号可以用我拍的舞台全景，但请不要发任何可以认出孩子脸的照片。"
+        }
+      ],
+      "terms": [
+        "林茵",
+        "公众号",
+        "照片"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D3:5"
+    },
+    {
+      "id": 18,
+      "session": 3,
+      "speaker": "任葵",
+      "raw": "林茵打印的那张彩色海报我想贴到拐角，不能发到网上。",
+      "summary": "任葵想把彩色海报贴在拐角。",
+      "facts": [
+        {
+          "subject": "任葵",
+          "relation": "打算张贴",
+          "object": "彩色海报",
+          "scope": "拐角",
+          "quote": "林茵打印的那张彩色海报我想贴到拐角，不能发到网上。"
+        }
+      ],
+      "terms": [
+        "林茵",
+        "海报"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D3:6"
+    },
+    {
+      "id": 19,
+      "session": 4,
+      "speaker": "季宁",
+      "raw": "排版碰头已改期，校报那场最终定在十二月四日上午九点半，去南楼204。",
+      "summary": "校报排版碰头改为12月4日9时30分在南楼204。",
+      "facts": [
+        {
+          "subject": "校报排版碰头",
+          "relation": "开始",
+          "object": "12月4日9时30分",
+          "quote": "排版碰头已改期，校报那场最终定在十二月四日上午九点半，去南楼204。"
+        },
+        {
+          "subject": "校报排版碰头",
+          "relation": "地点",
+          "object": "南楼204",
+          "quote": "排版碰头已改期，校报那场最终定在十二月四日上午九点半，去南楼204。"
+        }
+      ],
+      "terms": [
+        "校报",
+        "排版"
+      ],
+      "replaces": 1,
+      "kind": "episode",
+      "state": "plan",
+      "start": "2026-12-04",
+      "dia_id": "D4:1"
+    },
+    {
+      "id": 20,
+      "session": 4,
+      "speaker": "陆攸",
+      "raw": "十二月四日上午九点我在北楼204等跑步组，发号码布。",
+      "summary": "跑步组12月4日9时在北楼204领号码布。",
+      "facts": [
+        {
+          "subject": "跑步组",
+          "relation": "集合地点",
+          "object": "北楼204",
+          "quote": "十二月四日上午九点我在北楼204等跑步组，发号码布。"
+        }
+      ],
+      "terms": [
+        "跑步组",
+        "号码布"
+      ],
+      "replaces": null,
+      "kind": "episode",
+      "state": "plan",
+      "start": "2026-12-04",
+      "dia_id": "D4:2"
+    },
+    {
+      "id": 21,
+      "session": 4,
+      "speaker": "乔霜",
+      "raw": "戏剧社燕尾的备料单放在橙色周转箱，别寄去展厅。",
+      "summary": "戏剧社燕尾备料单在橙色周转箱。",
+      "facts": [
+        {
+          "subject": "戏剧社燕尾",
+          "relation": "备料单位置",
+          "object": "橙色周转箱",
+          "quote": "戏剧社燕尾的备料单放在橙色周转箱，别寄去展厅。"
+        }
+      ],
+      "terms": [
+        "燕尾",
+        "戏剧社",
+        "备料单"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D4:3"
+    },
+    {
+      "id": 22,
+      "session": 4,
+      "speaker": "栗禾",
+      "raw": "展览组燕尾的备料单在美术楼二层的档案盒。",
+      "summary": "展览组燕尾备料单在美术楼二层档案盒。",
+      "facts": [
+        {
+          "subject": "展览组燕尾",
+          "relation": "备料单位置",
+          "object": "美术楼二层档案盒",
+          "quote": "展览组燕尾的备料单在美术楼二层的档案盒。"
+        }
+      ],
+      "terms": [
+        "燕尾",
+        "展览组",
+        "备料单"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D4:4"
+    },
+    {
+      "id": 23,
+      "session": 4,
+      "speaker": "袁若",
+      "raw": "备用钥匙的标签脱胶了，我周四拿去重新覆膜。",
+      "summary": "袁若周四重做备用钥匙标签。",
+      "facts": [
+        {
+          "subject": "袁若",
+          "relation": "计划",
+          "object": "重做备用钥匙标签",
+          "quote": "备用钥匙的标签脱胶了，我周四拿去重新覆膜。"
+        }
+      ],
+      "terms": [
+        "钥匙"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D4:5"
+    },
+    {
+      "id": 24,
+      "session": 4,
+      "speaker": "郑川",
+      "raw": "遗失物公告的最后一版发给社团邮箱就行，不用打印。",
+      "summary": "遗失物公告末版须发到社团邮箱。",
+      "facts": [
+        {
+          "subject": "遗失物公告",
+          "relation": "提交方式",
+          "object": "社团邮箱",
+          "quote": "遗失物公告的最后一版发给社团邮箱就行，不用打印。"
+        }
+      ],
+      "terms": [
+        "公告",
+        "邮箱"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D4:6"
+    },
+    {
+      "id": 25,
+      "session": 5,
+      "speaker": "袁若",
+      "raw": "东侧四号铁柜的备用钥匙一直是赵遥收着，正钥匙在值班台。",
+      "summary": "赵遥保管东侧四号铁柜的备用钥匙。",
+      "facts": [
+        {
+          "subject": "东侧四号铁柜",
+          "relation": "备用钥匙保管人",
+          "object": "赵遥",
+          "quote": "东侧四号铁柜的备用钥匙一直是赵遥收着，正钥匙在值班台。"
+        },
+        {
+          "subject": "东侧四号铁柜",
+          "relation": "正钥匙位置",
+          "object": "值班台",
+          "quote": "东侧四号铁柜的备用钥匙一直是赵遥收着，正钥匙在值班台。"
+        }
+      ],
+      "terms": [
+        "赵遥",
+        "铁柜",
+        "备用钥匙"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D5:1"
+    },
+    {
+      "id": 26,
+      "session": 5,
+      "speaker": "郑川",
+      "raw": "我去的是周六的湖边观鸟，周日河边清理我已经谢绝了。",
+      "summary": "郑川谢绝周日河边清理，参加周六观鸟。",
+      "facts": [
+        {
+          "subject": "郑川",
+          "relation": "参加",
+          "object": "周日河边清理",
+          "negated": true,
+          "quote": "我去的是周六的湖边观鸟，周日河边清理我已经谢绝了。"
+        },
+        {
+          "subject": "郑川",
+          "relation": "参加",
+          "object": "周六观鸟",
+          "quote": "我去的是周六的湖边观鸟，周日河边清理我已经谢绝了。"
+        }
+      ],
+      "terms": [
+        "河边清理",
+        "观鸟"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D5:2"
+    },
+    {
+      "id": 27,
+      "session": 5,
+      "speaker": "任葵",
+      "raw": "我得等排班才知道能不能参加周日河边清理，先不要给我报名。",
+      "summary": "任葵参加周日河边清理待定，要求暂不报名。",
+      "facts": [
+        {
+          "subject": "任葵",
+          "relation": "参加",
+          "object": "周日河边清理",
+          "certainty": "unknown",
+          "quote": "我得等排班才知道能不能参加周日河边清理，先不要给我报名。"
+        }
+      ],
+      "terms": [
+        "河边清理",
+        "报名"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D5:3"
+    },
+    {
+      "id": 28,
+      "session": 5,
+      "speaker": "罗澄",
+      "raw": "我确认报名周日河边清理，带两副手套来。",
+      "summary": "罗澄确认报名周日河边清理。",
+      "facts": [
+        {
+          "subject": "罗澄",
+          "relation": "确认参加",
+          "object": "周日河边清理",
+          "quote": "我确认报名周日河边清理，带两副手套来。"
+        }
+      ],
+      "terms": [
+        "河边清理",
+        "罗澄"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D5:4"
+    },
+    {
+      "id": 29,
+      "session": 5,
+      "speaker": "陆攸",
+      "raw": "展厅空调是每季度保养一次，我看过合同。",
+      "summary": "展厅空调每季度保养一次。",
+      "facts": [
+        {
+          "subject": "展厅空调",
+          "relation": "保养周期",
+          "object": "每季度",
+          "quote": "展厅空调是每季度保养一次，我看过合同。"
+        }
+      ],
+      "terms": [
+        "空调",
+        "保养"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D5:5"
+    },
+    {
+      "id": 30,
+      "session": 5,
+      "speaker": "季宁",
+      "raw": "校刊海报的最终纸样已经印完，接下来要落实送印这批的交接。",
+      "summary": "校刊海报最终纸样已印完，接下来交接本批纸样。",
+      "facts": [
+        {
+          "subject": "校刊海报",
+          "relation": "状态",
+          "object": "最终纸样已印完",
+          "quote": "校刊海报的最终纸样已经印完，接下来要落实送印这批的交接。"
+        }
+      ],
+      "terms": [
+        "校刊",
+        "海报"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D5:6"
+    },
+    {
+      "id": 31,
+      "session": 6,
+      "speaker": "乔霜",
+      "raw": "说的是校刊这一批最终纸样，我们刚拿到。",
+      "summary": "乔霜确认当前谈的是校刊最终纸样。",
+      "facts": [
+        {
+          "subject": "当前交接批次",
+          "relation": "属于",
+          "object": "校刊最终纸样",
+          "quote": "说的是校刊这一批最终纸样，我们刚拿到。"
+        }
+      ],
+      "terms": [
+        "校刊",
+        "最终纸样"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D6:1"
+    },
+    {
+      "id": 32,
+      "session": 6,
+      "speaker": "乔霜",
+      "raw": "这批直接送南楼一层值班室。",
+      "summary": "本批送南楼一层值班室。",
+      "facts": [
+        {
+          "subject": "本批",
+          "relation": "送达地点",
+          "object": "南楼一层值班室",
+          "quote": "这批直接送南楼一层值班室。"
+        }
+      ],
+      "terms": [
+        "交接",
+        "值班室"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D6:2"
+    },
+    {
+      "id": 33,
+      "session": 6,
+      "speaker": "季宁",
+      "raw": "那儿由白岑签收，我会提前给她打电话。",
+      "summary": "目的地由白岑签收。",
+      "facts": [
+        {
+          "subject": "该目的地",
+          "relation": "签收人",
+          "object": "白岑",
+          "quote": "那儿由白岑签收，我会提前给她打电话。"
+        }
+      ],
+      "terms": [
+        "白岑",
+        "签收"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D6:3"
+    },
+    {
+      "id": 34,
+      "session": 6,
+      "speaker": "任葵",
+      "raw": "另外美术社的明信片记得送北楼一层，黎璐签收。",
+      "summary": "美术社明信片送北楼一层，由黎璐签收。",
+      "facts": [
+        {
+          "subject": "美术社明信片",
+          "relation": "送达地点",
+          "object": "北楼一层",
+          "quote": "另外美术社的明信片记得送北楼一层，黎璐签收。"
+        },
+        {
+          "subject": "美术社明信片",
+          "relation": "签收人",
+          "object": "黎璐",
+          "quote": "另外美术社的明信片记得送北楼一层，黎璐签收。"
+        }
+      ],
+      "terms": [
+        "明信片",
+        "签收"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D6:4"
+    },
+    {
+      "id": 35,
+      "session": 6,
+      "speaker": "孟桥",
+      "raw": "折叠尺我会放在自己工具箱最上层；订书机还在抽屉。",
+      "summary": "孟桥把折叠尺放在工具箱最上层，订书机在抽屉。",
+      "facts": [
+        {
+          "subject": "孟桥",
+          "relation": "存放折叠尺",
+          "object": "工具箱最上层",
+          "quote": "折叠尺我会放在自己工具箱最上层；订书机还在抽屉。"
+        }
+      ],
+      "terms": [
+        "折叠尺",
+        "订书机"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D6:5"
+    },
+    {
+      "id": 36,
+      "session": 6,
+      "speaker": "袁若",
+      "raw": "器材间的脱水机每年保养两次，刚把预约记下来。",
+      "summary": "器材间脱水机每年保养两次。",
+      "facts": [
+        {
+          "subject": "器材间脱水机",
+          "relation": "保养频率",
+          "object": "每年两次",
+          "quote": "器材间的脱水机每年保养两次，刚把预约记下来。"
+        }
+      ],
+      "terms": [
+        "脱水机",
+        "保养"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D6:6"
+    },
+    {
+      "id": 37,
+      "session": 7,
+      "speaker": "林茵",
+      "raw": "面部看不清的观众远景，我也同意用于社内存档，不包括公众号发布。",
+      "summary": "林茵允许将观众远景放入社内档案，授权范围排除公众号。",
+      "facts": [
+        {
+          "subject": "林茵",
+          "relation": "允许使用",
+          "object": "观众远景",
+          "scope": "仅供社内存档",
+          "quote": "面部看不清的观众远景，我也同意用于社内存档，不包括公众号发布。"
+        }
+      ],
+      "terms": [
+        "林茵",
+        "照片",
+        "社内存档"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D7:1"
+    },
+    {
+      "id": 38,
+      "session": 7,
+      "speaker": "罗澄",
+      "raw": "公众号推文的标题有点长，我想删掉开头五个字。",
+      "summary": "罗澄希望缩短推文标题。",
+      "facts": [
+        {
+          "subject": "罗澄",
+          "relation": "建议修改",
+          "object": "公众号标题",
+          "quote": "公众号推文的标题有点长，我想删掉开头五个字。"
+        }
+      ],
+      "terms": [
+        "公众号",
+        "标题"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D7:2"
+    },
+    {
+      "id": 39,
+      "session": 7,
+      "speaker": "郑川",
+      "raw": "资料室的新风机只有滤芯型号写在单据上，我还没查维护周期。",
+      "summary": "资料室新风机单据只写滤芯型号。",
+      "facts": [
+        {
+          "subject": "资料室新风机",
+          "relation": "单据信息",
+          "object": "滤芯型号",
+          "quote": "资料室的新风机只有滤芯型号写在单据上，我还没查维护周期。"
+        }
+      ],
+      "terms": [
+        "资料室",
+        "新风机"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D7:3"
+    },
+    {
+      "id": 40,
+      "session": 7,
+      "speaker": "季宁",
+      "raw": "校报排版用的字体请换成开源那套，插图的明暗不用调。",
+      "summary": "季宁要求更换校报排版字体。",
+      "facts": [
+        {
+          "subject": "校报排版",
+          "relation": "字体要求",
+          "object": "使用开源字体",
+          "quote": "校报排版用的字体请换成开源那套，插图的明暗不用调。"
+        }
+      ],
+      "terms": [
+        "校报",
+        "排版"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D7:4"
+    },
+    {
+      "id": 41,
+      "session": 7,
+      "speaker": "赵遥",
+      "raw": "玻璃展柜的正钥匙我今天交给前台了。",
+      "summary": "赵遥将玻璃展柜正钥匙交给前台。",
+      "facts": [
+        {
+          "subject": "赵遥",
+          "relation": "交到前台",
+          "object": "玻璃展柜正钥匙",
+          "quote": "玻璃展柜的正钥匙我今天交给前台了。"
+        }
+      ],
+      "terms": [
+        "展柜",
+        "正钥匙"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D7:5"
+    },
+    {
+      "id": 42,
+      "session": 7,
+      "speaker": "栗禾",
+      "raw": "备用工具包里是卷尺，不是折叠尺。",
+      "summary": "备用工具包内放有卷尺。",
+      "facts": [
+        {
+          "subject": "备用工具包",
+          "relation": "装有",
+          "object": "卷尺",
+          "quote": "备用工具包里是卷尺，不是折叠尺。"
+        },
+        {
+          "subject": "备用工具包",
+          "relation": "装有",
+          "object": "折叠尺",
+          "negated": true,
+          "quote": "备用工具包里是卷尺，不是折叠尺。"
+        }
+      ],
+      "terms": [
+        "卷尺",
+        "工具"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D7:6"
+    },
+    {
+      "id": 43,
+      "session": 8,
+      "speaker": "任葵",
+      "raw": "我答应参加的是周日河边读书会，清理活动还得再问排班。",
+      "summary": "任葵确认参加河边读书会，清理活动仍待定。",
+      "facts": [
+        {
+          "subject": "任葵",
+          "relation": "参加",
+          "object": "周日河边读书会",
+          "quote": "我答应参加的是周日河边读书会，清理活动还得再问排班。"
+        },
+        {
+          "subject": "任葵",
+          "relation": "参加",
+          "object": "周日河边清理",
+          "certainty": "unknown",
+          "quote": "我答应参加的是周日河边读书会，清理活动还得再问排班。"
+        }
+      ],
+      "terms": [
+        "河边清理",
+        "读书会"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D8:1"
+    },
+    {
+      "id": 44,
+      "session": 8,
+      "speaker": "陆攸",
+      "raw": "天气太热的话，志愿者可以自带一瓶水。",
+      "summary": "陆攸建议志愿者在天热时自带水。",
+      "facts": [
+        {
+          "subject": "志愿者",
+          "relation": "可自带",
+          "object": "水",
+          "condition": "天气太热",
+          "quote": "天气太热的话，志愿者可以自带一瓶水。"
+        }
+      ],
+      "terms": [
+        "志愿者",
+        "水"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D8:2"
+    },
+    {
+      "id": 45,
+      "session": 8,
+      "speaker": "袁若",
+      "raw": "东侧三号铁柜的备用钥匙挂在仓库门后。",
+      "summary": "东侧三号铁柜的备用钥匙在仓库门后。",
+      "facts": [
+        {
+          "subject": "东侧三号铁柜",
+          "relation": "备用钥匙位置",
+          "object": "仓库门后",
+          "quote": "东侧三号铁柜的备用钥匙挂在仓库门后。"
+        }
+      ],
+      "terms": [
+        "铁柜",
+        "备用钥匙"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D8:3"
+    },
+    {
+      "id": 46,
+      "session": 8,
+      "speaker": "黎璐",
+      "raw": "十二月四日下午两点是摄影社选片会，在南楼204。",
+      "summary": "摄影社12月4日14时在南楼204开选片会。",
+      "facts": [
+        {
+          "subject": "摄影社选片会",
+          "relation": "地点",
+          "object": "南楼204",
+          "quote": "十二月四日下午两点是摄影社选片会，在南楼204。"
+        },
+        {
+          "subject": "摄影社选片会",
+          "relation": "开始",
+          "object": "12月4日14时",
+          "quote": "十二月四日下午两点是摄影社选片会，在南楼204。"
+        }
+      ],
+      "terms": [
+        "摄影社",
+        "选片会"
+      ],
+      "replaces": null,
+      "kind": "episode",
+      "state": "plan",
+      "start": "2026-12-04",
+      "dia_id": "D8:4"
+    },
+    {
+      "id": 47,
+      "session": 8,
+      "speaker": "乔霜",
+      "raw": "戏剧社燕尾的收支账还在绿皮夹里，等演完一起归档。",
+      "summary": "戏剧社燕尾项目账本在绿皮夹里。",
+      "facts": [
+        {
+          "subject": "戏剧社燕尾",
+          "relation": "账本位置",
+          "object": "绿皮夹",
+          "quote": "戏剧社燕尾的收支账还在绿皮夹里，等演完一起归档。"
+        }
+      ],
+      "terms": [
+        "燕尾",
+        "戏剧社",
+        "账本"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D8:5"
+    },
+    {
+      "id": 48,
+      "session": 8,
+      "speaker": "林茵",
+      "raw": "合影那一组我自己整理，周五给每个人都发一张私信。",
+      "summary": "林茵会私下向参与者分发合影。",
+      "facts": [
+        {
+          "subject": "林茵",
+          "relation": "发送合影",
+          "object": "参与者",
+          "scope": "私信",
+          "quote": "合影那一组我自己整理，周五给每个人都发一张私信。"
+        }
+      ],
+      "terms": [
+        "林茵",
+        "照片"
+      ],
+      "replaces": null,
+      "kind": "semantic",
+      "state": "fact",
+      "start": null,
+      "dia_id": "D8:6"
+    }
+  ],
+  "questions": [
+    {
+      "id": "q1",
+      "question": "校报那次排版碰头最后约在什么时间、什么教室？",
+      "gold": [
+        19
+      ],
+      "task": "新版日程",
+      "annotation": [
+        "旧版记录1被19取代；当前问法排除旧版"
+      ]
+    },
+    {
+      "id": "q2",
+      "question": "栗禾借给孟桥用来量展架的东西是什么？",
+      "gold": [
+        7
+      ],
+      "task": "关系方向",
+      "annotation": [
+        "2和8是反向借出"
+      ]
+    },
+    {
+      "id": "q3",
+      "question": "戏剧社那个代号燕尾的项目，备料单在哪里？",
+      "gold": [
+        21
+      ],
+      "task": "同名代号",
+      "annotation": [
+        "22属于展览组，47是账本"
+      ]
+    },
+    {
+      "id": "q4",
+      "question": "周日河边清理，哪些人已经明确报了名？",
+      "gold": [
+        10,
+        15,
+        28
+      ],
+      "task": "确认清单",
+      "annotation": [
+        "否认、待定、其它活动不属于正例"
+      ]
+    },
+    {
+      "id": "q5",
+      "question": "要拿到回程车票的退票凭证，应找谁拿柜子的备用钥匙？",
+      "gold": [
+        12,
+        25
+      ],
+      "task": "跨会话两跳",
+      "annotation": [
+        "先凭证到柜子，再柜子到备用钥匙保管人"
+      ]
+    },
+    {
+      "id": "q6",
+      "question": "林茵允许公众号用哪类照片，哪些不能公开发？",
+      "gold": [
+        17,
+        37
+      ],
+      "task": "否定与发布范围",
+      "annotation": [
+        "一条支持舞台全景和禁止儿童面部，一条限定观众远景只供社内"
+      ]
+    },
+    {
+      "id": "q7",
+      "question": "校刊那批最终纸样要送到哪里，由谁签收？",
+      "gold": [
+        31,
+        32,
+        33
+      ],
+      "task": "同会话指代",
+      "annotation": [
+        "31定位批次，32地点，33签收人；30只有已印完背景"
+      ]
+    },
+    {
+      "id": "q8",
+      "question": "活动室那台新风机的例行保养是一年几次？",
+      "gold": [],
+      "task": "无证据",
+      "annotation": [
+        "16仅提遥控器，29及36是其它设备，39是资料室"
+      ]
+    }
+  ]
+}

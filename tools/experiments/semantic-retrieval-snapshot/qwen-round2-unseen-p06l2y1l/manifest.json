@@ -1,0 +1,91 @@
+{
+  "version": 2,
+  "previous_diagnostic": "prior heldout40 now EXPOSED diagnostic only",
+  "dataset_file": "C:\\Users\\MECHREVO\\AppData\\Local\\LoCoMo-v3\\runs\\20261121-133135\\locomo10.json",
+  "dataset_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+  "eligible_conversations": [
+    "conv-26",
+    "conv-41",
+    "conv-42",
+    "conv-43",
+    "conv-44",
+    "conv-47",
+    "conv-48",
+    "conv-49"
+  ],
+  "selected_unseen_conversations": [
+    "conv-48",
+    "conv-44"
+  ],
+  "corpus_seed": 2026120402,
+  "question_seeds": {
+    "conv-48": 20261204031,
+    "conv-44": 20261204032
+  },
+  "quotas": {
+    "conv-48": {
+      "1": 4,
+      "2": 5,
+      "3": 1,
+      "4": 8,
+      "5": 2
+    },
+    "conv-44": {
+      "1": 3,
+      "2": 5,
+      "3": 1,
+      "4": 9,
+      "5": 2
+    }
+  },
+  "draw_summary": {
+    "conv-48": {
+      "total_qa": 239,
+      "drawn": 20,
+      "category_counts": {
+        "1": 4,
+        "2": 5,
+        "3": 1,
+        "4": 8,
+        "5": 2
+      },
+      "drawn_without_evidence": 0
+    },
+    "conv-44": {
+      "total_qa": 158,
+      "drawn": 20,
+      "category_counts": {
+        "1": 3,
+        "2": 5,
+        "3": 1,
+        "4": 9,
+        "5": 2
+      },
+      "drawn_without_evidence": 0
+    }
+  },
+  "corpus_fingerprints": {
+    "conv-48": {
+      "conversation_sha256": "2fbb7eeeaa4047bca62333270410a3e6a96a8c2ff42f63b6d43b8daeeb37479e",
+      "n_sessions": 30,
+      "turns": 681
+    },
+    "conv-44": {
+      "conversation_sha256": "0b38a3f988b78ce46c4f6a41c7953df1ecafdc91a145f3b0308d4f4156488dd8",
+      "n_sessions": 28,
+      "turns": 675
+    }
+  },
+  "sealed40_sha256": "b64e4b8f14fdfc9ff13c4aa0c4b363ab4c4194812181db280b5dd28993514d0c",
+  "near_duplicate_policy": "Skip a question if it is identical to a previously picked question after actor-neutral normalization or whole-question sequence ratio ≥0.91 for two strings of 5+ alphanumeric tokens. Do not compare answers or annotations. Same-actor topic overlaps can remain; flag only at eventual audit.",
+  "skipped_near_duplicate_questions": {
+    "conv-48": [],
+    "conv-44": []
+  },
+  "evaluation_gates": {
+    "development": "old known ten: 17/17 final hits, mean final size <=40, +1 annotated hit in top20 vs current Qwen.",
+    "diagnostic": "old exposed forty; NOT independent: >=.90 final micro recall, <=40 mean final count, >=.05 absolute improvement in micro recall@20 and strictly better micro labeled precision@20 vs current Qwen.",
+    "unseen": "new 40 one-shot: identical criteria, same config and extraction, separate by conversation/category; goldless report separately. Real relevance precision and answer accuracy require separate audit."
+  },
+  "materialization": "Old independent DBs only for conv-30/50. New conv-48/44 currently raw public sessions. Before opening questions, freeze extraction recipe/template/model revisions, indexes and QA-independent ingestion; must share exact canonical turn↔version coverage across both methods; do not embed QA, answers, gold, observations or prebuilt dataset summaries."
+}

@@ -1,0 +1,24 @@
+{
+ "id": "local-qwen-lenses-rerank-r2",
+ "coef": [
+  0.509997908629015,
+  0.2006898893842316,
+  0.8554241725423283,
+  0.7660728594706617,
+  0.5094810126753135,
+  0.8419313145129654,
+  0.23560735989023196,
+  0.8358845345233555,
+  0.8648387742730262,
+  0.03925560927029594,
+  1.1982646156875973
+ ],
+ "intercept": -3.051716198024714,
+ "C": 3,
+ "original_guard": 0.75,
+ "cut": 0.45,
+ "ranker": "Qwen3-Reranker-0.6B center and same-session adjacent context, frozen prompt",
+ "embedding": "Qwen3-Embedding-0.6B: mean(summary, grounded fact MaxSim, short same-session window)",
+ "query_policy": "original plus frozen public planner; independent actor-masked query only as supplementary evidence",
+ "train_scope": "ten development plus forty previously exposed diagnostic questions"
+}

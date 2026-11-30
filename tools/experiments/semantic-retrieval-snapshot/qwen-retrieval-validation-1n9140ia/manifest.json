@@ -1,0 +1,116 @@
+{
+  "dataset_sha256": "79fa87e90f04081343b8c8debecb80a9a6842b76a7aa537dc9fdf651ea698ff4",
+  "dataset_name": "LoCoMo locomo10.json",
+  "dataset_file": "C:\\Users\\MECHREVO\\AppData\\Local\\LoCoMo-v3\\runs\\20261121-133135\\locomo10.json",
+  "qa_index": "zero-based; human question number one-based",
+  "base_corpora": {
+    "conv-30": "C:\\Users\\MECHREVO\\AppData\\Local\\LoCoMo-v3\\runs\\20261121-133135\\corpus.sqlite3",
+    "conv-50": "C:\\Users\\MECHREVO\\AppData\\Local\\LoCoMo-v3\\runs\\sample-3_jsyuc0\\corpus.sqlite3"
+  },
+  "selection": {
+    "seeds": {
+      "conv-30": 30261204,
+      "conv-50": 50261204
+    },
+    "quotas": {
+      "conv-30": [
+        [
+          1,
+          true,
+          3
+        ],
+        [
+          2,
+          true,
+          6
+        ],
+        [
+          4,
+          true,
+          9
+        ],
+        [
+          5,
+          true,
+          2
+        ]
+      ],
+      "conv-50": [
+        [
+          1,
+          true,
+          4
+        ],
+        [
+          2,
+          true,
+          4
+        ],
+        [
+          3,
+          false,
+          1
+        ],
+        [
+          3,
+          true,
+          1
+        ],
+        [
+          4,
+          true,
+          8
+        ],
+        [
+          5,
+          true,
+          2
+        ]
+      ]
+    },
+    "exact_used_sources": [
+      "verification-five-* actual question text",
+      "sample-3_jsyuc0/manifest.json",
+      "ten-zc_bz05e/manifest.json",
+      "qwen-gap-holdout-_5f75zzp/manifest.json",
+      "evidence-screen-_87c45ym/manifest.json",
+      "qwen-query-units-mz7ogar1/plan.json"
+    ],
+    "family_rules": "explicit question-only closefamilies plus person-neutral word normalization + >=.85 ordered token similarity or >=.75 token set Jaccard when shortest query >=4 significant tokens; skip near duplicates against tuned questions and within draw. Not an exhaustive semantic equivalence proof.",
+    "no_gold_exposure": "Only question, category, boolean gold-presence used for selection. No evidence IDs/reference answer supplied to runner. conv-30 all questions were historically run in legacy prior baseline; heldout means no earlier tuning, not globally unpublished or previously unexecuted."
+  },
+  "preregistered_thresholds": {
+    "dev": {
+      "fully_preserve_labeled": true,
+      "mean_selected_max": 40,
+      "micro_count_R_at_20_gain_at_least": 1
+    },
+    "heldout": {
+      "gold_micro_recall_min": 0.9,
+      "mean_selected_max": 40,
+      "micro_R_at_20_gain_min_percentage_points": 5,
+      "micro_P_at_20_gain_strictly_positive": true
+    },
+    "precision_interpretation": "annotated evidence only; actual usefulness requires separate blinded substantive review, not automatic labeling of all unmatched as irrelevant."
+  },
+  "transfer": {
+    "unopened": true,
+    "eligible_ids": [
+      "conv-26",
+      "conv-41",
+      "conv-42",
+      "conv-43",
+      "conv-44",
+      "conv-47",
+      "conv-48",
+      "conv-49"
+    ],
+    "seed": 4816597,
+    "method": "After passing dev and heldout using exactly the same method configuration, sample two previously unused conversation IDs uniformly without replacement, then 10 questions per conversation as defined in protocol. Do not import, index, query, or obtain gold for these before both gates. Selection by IDs and strata only."
+  },
+  "frozen_sha256": {
+    "dev.json": "7524130f7d7ad48b3171402c29c4deb9d094891ab825803e7fe546a7d3482b5f",
+    "heldout40.json": "0483d64b02e0cfb3fc3469ade9a8d2403c6859cc14060ccf47a138a7fe7e7e23",
+    "exclusions.json": "2c2c2a8758d2aed5216b930e6675f9b513f38f319c03498525ad6a50debccb61"
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "question_sha256": "3ca01c943ea75fbf35ea5ffc2214fb62a30597c24a0e4941cbc29b66341fba84",
+  "prompt_sha256": "66fa1929657c2ab64508a8354a116f436a6c5158ae094614ad07c9c08484d78a",
+  "count": 50,
+  "batch_size": 10,
+  "batch_input": "only local batch id and original public question",
+  "max_total_input_tokens": 20000,
+  "temperature": 0,
+  "max_output_tokens_per_request": 3500,
+  "reply_schema": "items[id,perspectives[kind,query],evidence_needs]",
+  "withheld_new_inputs": true
+}

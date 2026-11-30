@@ -1,0 +1,13 @@
+{
+ "model": "deepseek-flash",
+ "prompt_or_code_sha256": "1385c8e3c3c4d91c3a72a68ac4a2258b1ea90236d3d334c4b11c4be040734ebe",
+ "source_policy": "session blocks of five turns, actual speaker, session timestamp, raw text and available image caption only; no answers, annotations, observations or QA; exact quote validation; no extraction fallback",
+ "index_policy": "shared database per conversation, one physical episode per turn; same source/summary/facts for baseline and candidate",
+ "generation": "temperature 0, thinking disabled, max output 2300 per attempt",
+ "original_source_model_snapshot": "unavailable",
+ "caps": {
+  "input_tokens": 210000,
+  "output_tokens": 350000,
+  "requests": 360
+ }
+}
