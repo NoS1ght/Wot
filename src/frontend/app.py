@@ -144,7 +144,7 @@ def main():
         retrieval_mode = st.selectbox('向量检索方案', ['Qwen3-Embedding-0.6B · 单向量', '原版 · BM25 + BGE'],
                                       key='retrieval_mode', disabled=not hybrid)
         filter_labels = {None:'按服务配置', 'llm':'分批筛选', 'joint':'分批筛选＋跨批复核',
-                         'all':'全部候选（对照）'}
+                         'source':'按原文核验证据（实验）', 'all':'全部候选（对照）'}
         evidence_filter_mode = st.selectbox('送入回答的证据', list(filter_labels),
                                             format_func=filter_labels.get, key='evidence_filter_mode')
         st.caption('分批筛选会调用管理模型核验证据；候选多时耗时会增加。')

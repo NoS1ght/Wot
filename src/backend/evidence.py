@@ -5,6 +5,7 @@ from functools import lru_cache
 import re
 from . import representations as reps
 from .query_plan import execute,parse_plan,entity_terms,mentions_entity
+from .retrieval import source_retrieval_enabled
 
 def fact_snapshots(db, revision_views, cache=None):
     """Batch facts by their recorded cutoff. A cache belongs to one read phase only."""
@@ -59,6 +60,15 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
 
     root=retrieve(plan,query)
     reports.append(root)
+    searched_views = {query.strip().casefold()}
+    if (plan.get('_perspectives') and plan['operation'] in ('lookup','overview') and plan['view']=='current'
+            and plan['budget'].get('followups') != 0
+            and not (root.get('exact_ids') and root.get('coverage') == 'complete')):
+        for view_query in plan['_perspectives']:
+            normalized = view_query.strip().casefold()
+            if normalized and normalized not in searched_views:
+                retrieve(plan,view_query.strip(),phase='语义查询视角')
+                searched_views.add(normalized)
     completed={'root':root}
     if len(plan['subqueries'])>8:
         root['coverage']='partial'
@@ -86,6 +96,7 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
     excerpts_seen={}
     full_ids=set()
     visited={(query,0)}
+    visited.update((s['query'],0) for s in steps if s['phase']=='语义查询视角')
     for _ in range(max_rounds):
         if len(followups)>=max_rounds:break
         if 'commitment_candidates' in current and current['next_cursor'] is None:break
@@ -359,6 +370,8 @@ def run_queries(store, index, client, queries, hybrid, previous, anchor, start, 
         # Preserve the user's discriminating words even when the manager paraphrases or translates.
         lookup=original if original.strip() else query['query']
         plan['_reformulation']=query['query']
+        if source_retrieval_enabled():
+            plan['_perspectives'] = list(query.get('perspectives', ()))
         selected, metrics, report = run(store,index,client,plan,lookup,hybrid,previous,anchor,start,end,progress)
         report['intent_id'] = key
         reports[key] = report

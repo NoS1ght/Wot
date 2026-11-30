@@ -26,6 +26,12 @@
 
 v3 的「模型与检索设置」默认使用本地 Qwen3-Embedding-0.6B，以末词元生成单向量，按余弦相似度排序。原版 BM25 + BGE 和纯关键词检索仍可切换。两款模型按各自名称独立缓存文档向量。安装依赖使用 `python -m pip install -r v3/requirements.txt`。本机权重目录可在根目录 `.env` 设为 `V3_QWEN_PATH`，未设置时加载 Hugging Face 模型 `Qwen/Qwen3-Embedding-0.6B`。原版继续读取 `BGE_MODEL`。
 
-普通语义检索只按相关度断层确定数量。没有断层时保留全部合格候选；全零或断层前不足三条时沿用弱候选保底。原句、改写及核验结果按版本合并为候选。管理模型分批判定与本轮任一问题相关、待定或无关，保留相关与待定项。程序保护结构化命中、已核准的原文和冲突依据。单批校验失败会保留该批，服务不可用时保留未核验候选。在「模型与检索设置 → 送入回答的证据」切换分批筛选、跨批复核或完整候选。服务配置为 `MEMORY_EVIDENCE_FILTER=llm|joint|all`，默认 `llm`。跨批复核仅重判待定项；无法一并核验或响应无效时沿用第一轮清单。模型调用次数、耗时及两阶段的清单可以在逐轮日志查看。逐轮日志的 `candidate_ids`、`evidence_filter`、`selected_ids` 和 `evidence_ids` 分别记录原始候选、分批结果、入选顺序和实际送入回答的版本。若完整请求超出显式设置的 `ANSWER_CONTEXT_TOKENS` 或服务商窗口，会报告超限。模型的输出预留由 `ANSWER_OUTPUT_RESERVE` 配置。
+普通语义检索只按相关度断层确定数量。没有断层时保留全部合格候选；全零或断层前不足三条时沿用弱候选保底。原句、改写及核验结果按版本合并为候选。管理模型分批判定与本轮任一问题相关、待定或无关，保留相关与待定项。程序保护结构化命中、已核准的原文和冲突依据。单批校验失败会保留该批，服务不可用时保留未核验候选。在「模型与检索设置 → 送入回答的证据」切换分批筛选、跨批复核或完整候选。服务配置为 `MEMORY_EVIDENCE_FILTER=llm|joint|source|all`，默认 `llm`。跨批复核仅重判待定项；无法一并核验或响应无效时沿用第一轮清单。模型调用次数、耗时及两阶段的清单可以在逐轮日志查看。逐轮日志的 `candidate_ids`、`evidence_filter`、`selected_ids` 和 `evidence_ids` 分别记录原始候选、分批结果、入选顺序和实际送入回答的版本。若完整请求超出显式设置的 `ANSWER_CONTEXT_TOKENS` 或服务商窗口，会报告超限。模型的输出预留由 `ANSWER_OUTPUT_RESERVE` 配置。
+
+在 dev 的「送入回答的证据」中可选择「按原文核验证据（实验）」。Qwen 在原有候选上增加按摘要和完整事实召回的版本，管理模型随后按问题核验已入选版本及同范围的相邻来源。引文必须匹配对应版本可读的原文片段，送入回答的证据带有已核对的引文及来源编号。结构化结果和已核准的原文仍受保护；核验失败按批保留并在日志中标明。默认对照路径不变。
+
+来源窗口的设计参考了 [LlamaIndex 的句子窗口实现](https://github.com/run-llama/llama_index/blob/main/llama-index-core/llama_index/core/node_parser/text/sentence_window.py)。本项目按可读记忆版本、同会话消息与引文范围查找邻居，保留独立的来源编号和时间角色。跨条目指代、观察性图注与需进一步确认的线索只用于寻找证据。
+
+逐题验收可运行 `python -m v3.tools.evaluate_semantic --reference ref.json --run wire.json --output score.json`。有独立相关性判断时可加 `--judgments blind.json`。语义题的平均标注召回、逐题查准和平均入模条数各自计分；有来源支持且实体、字段和限定值确定的标量查询单列，精确匹配失败也留在该组。
 
 **开发验证。** `python -m unittest discover -s v3/tests -t .` 运行离线回归。`python -m v3.tools.verify_live` 调用真实模型并消耗 API 额度；`python -m v3.tools.benchmark` 运行 BGE 基准。两者均使用临时业务数据并把报告写入默认的 `v3/runtime/reports/`。

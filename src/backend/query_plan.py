@@ -406,9 +406,12 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         for f in r.get('rep',{'facts':[]})['facts']:
             if f['relation'] in fields and f['relation'] in ('name','deadline','submission','status','residence','owner'):
                 key=(f['subject'],f['relation'],str(f.get('condition')),str(f.get('scope')),str(f.get('time')))
-                fact_values.setdefault(key,set()).add((f['object'],bool(f.get('negated'))))
+                value = (f['object'],bool(f.get('negated')))
+                fact_values.setdefault(key,{}).setdefault(value,set()).add(r['id'])
     if op=='lookup' and not historical and any(len(v)>1 for v in fact_values.values()):
         outcome['answer_status']='conflict'
+        outcome['conflict_ids'] = sorted({mid for values in fact_values.values() if len(values)>1
+                                          for ids_for_value in values.values() for mid in ids_for_value})
     reasons=outcome['coverage_reasons']
     if plan['completeness']=='complete' or op=='aggregate':
         pending=store.db.execute('''SELECT 1 FROM messages WHERE role='user' AND usable AND id!=?

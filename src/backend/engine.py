@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 from . import graph_review, representations as reps
 from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots
 from .evidence_filter import select_evidence
+from .source_screen import read_spans, neighboring_candidates, grounded_packets, read_observations, scoped_exact_ids
 import json
 import re
 import time
@@ -11,7 +12,7 @@ from .query_plan import parse_plan, execute
 from .calendar_query import calendar_window, calendar_question, requested_kind
 from .secretary import profile, tasks, apply_after_lookup
 from .models import ANSWER, AnswerCapacityError, answer_output_reserve, clock, forgetting, model_calls, turn_clock
-from .retrieval import Index, QWEN_MODEL
+from .retrieval import Index, QWEN_MODEL, source_retrieval
 
 
 def standalone_episode(op, references):
@@ -47,7 +48,9 @@ class Engine:
             trace['stage_times'].append(dict(stage=stage,ms=round((current-stage_start)*1000,2)))
             stage,stage_start=label,current
             progress(label)
-        with self.store.lock:
+        settings = getattr(self.client, 'settings', {})
+        mode = evidence_filter_mode or (settings.get('MEMORY_EVIDENCE_FILTER') if isinstance(settings, dict) else None)
+        with self.store.lock, source_retrieval(mode == 'source'):
             self.store.expire()
             epoch=self.store.epoch()
             clock_token=turn_clock.set(datetime.now(timezone.utc))
@@ -638,6 +641,7 @@ class Engine:
                 trace['candidate_ids']=[item['id'] for item,_ in evidence]
                 questions = [
                     dict(question=item_map.get(q['intent_id'], {}).get('quote', text), query=q['query'],
+                         **({'evidence_need': q['evidence_need']} if q.get('evidence_need') else {}),
                          plan={k: plans[q['intent_id']][k] for k in
                                ('entities','requested_fields','filters','time_constraints','view','operation')
                                if k in plans[q['intent_id']]})
@@ -648,16 +652,33 @@ class Engine:
                     # Program-verified fields, explicit source reads and structured matches
                     # must remain available even if the semantic screener disagrees.
                     protected = set(search_metrics.get('raw_ids', ()))
+                    effective_mode = evidence_filter_mode or settings.get('MEMORY_EVIDENCE_FILTER','llm')
                     for step in steps:
                         outcome = step['outcome']
-                        protected.update(outcome.get('exact_ids', ()))
-                        if (outcome.get('operation') in ('list','aggregate','relation','history')
-                                or outcome.get('answer_status') == 'conflict'):
+                        if effective_mode == 'source':
+                            p = step.get('plan') or plans.get(step.get('intent_id','root'), {})
+                            protected.update(scoped_exact_ids(p, outcome, packets))
+                        else:
+                            protected.update(outcome.get('exact_ids', ()))
+                        if outcome.get('operation') in ('list','aggregate','relation','history'):
                             protected.update(outcome['hits'])
+                        if outcome.get('answer_status') == 'conflict':
+                            protected.update(outcome.get('conflict_ids',outcome['hits'])
+                                             if effective_mode=='source' else outcome['hits'])
                     ordered_packets = {item['id']: packets[item['id']] for item, _ in evidence}
                     approved, screening = select_evidence(
-                        self.client, questions, ordered_packets, protected, progress=progress, mode=evidence_filter_mode)
+                        self.client, questions, ordered_packets, protected, progress=progress, mode=evidence_filter_mode,
+                        source_reader=lambda ids: read_spans(self.store.db, ordered_packets, ids),
+                        neighbor_reader=lambda ids: neighboring_candidates(self.store.db, ordered_packets, ids),
+                        observation_reader=lambda ids: read_observations(self.store.db, ordered_packets, ids))
                     evidence = [(item, block) for item, block in evidence if item['id'] in approved]
+                    if 'source_review' in screening:
+                        evidence = grounded_packets(evidence, screening['source_review'])
+                        costs = {item['id']:count(block+'\n') for item,block in evidence}
+                        for decision in decisions:
+                            if decision['version_id'] in costs:
+                                decision['token_cost'] = costs[decision['version_id']]
+                        messages[0]['content'] += '\nchecked_excerpts 是逐字核验的来源片段。bridge 和 lead 只提供连接或待核线索，不能单独当作已证实的结论。'
                     for d in decisions:
                         if d['version_id'] not in approved:
                             d.update(in_context=False, exit_reason='screened_unrelated')
@@ -666,6 +687,15 @@ class Engine:
                     search_metrics.update(filter_status=screening['status'], filter_ms=screening['elapsed_ms'],
                                           filter_batches=len(screening['batches']),
                                           filter_excluded=len(packets)-len(kept_ids))
+                    if 'source_review' in screening:
+                        audit = screening['source_review']
+                        verified = list(dict.fromkeys(r['id'] for batch in audit['batches']
+                                                      for r in batch.get('evidence', ())))
+                        search_metrics.update(source_review_status=audit['status'],
+                                              source_batches=len(audit['batches']),
+                                              source_consolidation=audit.get('consolidation','not_run'))
+                        trail.append(dict(stage='原句核验证据',count=len(verified),ids=verified,
+                                          summary=f"补核同源或相邻候选 {len(audit['extra_neighbors'])} 条"))
                     if 'joint_review' in screening:
                         search_metrics['joint_review_status'] = screening['joint_review']['status']
                         provisional = screening['provisional']

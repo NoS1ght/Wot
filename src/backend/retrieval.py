@@ -1,8 +1,12 @@
 """增量文档编码、按版本复用 BM25、RRF 和稳定排序。"""
 import hashlib
+import json
 import os
 import re
+from contextlib import contextmanager
+from contextvars import ContextVar
 from .representations import load_representations
+from .source_screen import read_observations
 import time
 from functools import lru_cache
 
@@ -15,6 +19,35 @@ ORIGINAL_BGE = 'BAAI/bge-small-zh-v1.5'
 QWEN_QUERY_PREFIX = ('Instruct: Given a question about a conversation, retrieve passages '
                      'that provide evidence to answer it.\nQuery:')
 BGE_QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：'
+_source_enabled = ContextVar('source_retrieval_enabled', default=False)
+SOURCE_CACHE_SUFFIX = '::source-summary-facts-v1'
+OBSERVATION_CACHE_SUFFIX = '::explicit-source-captions-v1'
+
+
+@contextmanager
+def source_retrieval(enabled):
+    token = _source_enabled.set(bool(enabled))
+    try:
+        yield
+    finally:
+        _source_enabled.reset(token)
+
+
+def source_retrieval_enabled():
+    return _source_enabled.get()
+
+
+def _fact_text(fact):
+    text = ' '.join(fact[field] for field in ('subject','relation','object'))
+    if fact.get('negated'):
+        text = 'Negated: ' + text
+    parts = [text]
+    for field in ('time','condition','scope','certainty'):
+        value = fact.get(field)
+        if value is not None and value!='':
+            literal = value if isinstance(value,str) else json.dumps(value,ensure_ascii=False,sort_keys=True)
+            parts.append(f'{field}: {literal}')
+    return '. '.join(parts)
 
 
 def lexical_forms(word):
@@ -73,6 +106,7 @@ class Index:
         self.rows, self.corpus = [], []
         self.bm25 = None
         self.matrix = None
+        self._source_vectors = {}
         self.counts = {'document_encodes':0,'query_encodes':0,'bm25_rebuilds':0}
 
     def _encode(self, texts):
@@ -113,6 +147,7 @@ class Index:
             self.counts['bm25_rebuilds'] += 1
             self.revision = revision
             self.matrix = None
+            self._source_vectors.clear()
         if not hybrid or not self.rows or self.matrix is not None:
             return
         persisted = {r['memory_id']:r for r in self.store.db.execute('SELECT * FROM embeddings WHERE model=?',(self.model,))}
@@ -126,6 +161,97 @@ class Index:
                     self.store.db.execute('INSERT OR REPLACE INTO embeddings VALUES(?,?,?,?)',(row['id'],self.model,row['content_hash'],blob))
                     persisted[row['id']] = {'vector':blob}
         self.matrix = np.stack([np.frombuffer(persisted[r['id']]['vector'],dtype=np.float32) for r in self.rows])
+
+    def _cached_source_blocks(self, suffix, docs):
+        """Reuse vector blocks bound to the revision, representation kind and exact inputs."""
+        cache_model = self.model + suffix
+        dimension = self.matrix.shape[1]
+        markers = ','.join('?' for _ in docs)
+        cached = {r['memory_id']:r for r in self.store.db.execute(
+            f'SELECT * FROM embeddings WHERE model=? AND memory_id IN ({markers})',[cache_model,*docs])}
+        fresh, pending, stale, inputs = {}, [], [], []
+        for mid, texts in docs.items():
+            existing = cached.get(mid)
+            if not texts:
+                if existing:
+                    stale.append((mid,cache_model))
+                continue
+            content_hash = hashlib.sha256(json.dumps(texts,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
+            if (existing and existing['content_hash']==content_hash
+                    and len(existing['vector'])==4*dimension*len(texts)):
+                fresh[mid] = np.frombuffer(existing['vector'],dtype=np.float32).reshape(-1,dimension)
+            else:
+                pending.append((mid,content_hash,len(inputs),len(texts)))
+                inputs.extend(texts)
+        if inputs:
+            vectors = self._encode(inputs)
+            if vectors.shape!=(len(inputs),dimension) or not np.isfinite(vectors).all():
+                raise ValueError('来源检索表示的向量形状或数值无效')
+        if pending or stale:
+            with self.store.db:
+                for mid,content_hash,start,length in pending:
+                    block = vectors[start:start+length]
+                    self.store.db.execute('INSERT OR REPLACE INTO embeddings VALUES(?,?,?,?)',
+                                          (mid,cache_model,content_hash,block.tobytes()))
+                    fresh[mid] = block
+                self.store.db.executemany('DELETE FROM embeddings WHERE memory_id=? AND model=?',stale)
+            self.counts['document_encodes'] += len(inputs)
+        return fresh
+
+    def _load_source_vectors(self, indexes):
+        missing = [self.rows[i] for i in indexes if self.rows[i]['id'] not in self._source_vectors]
+        for offset in range(0,len(missing),500):
+            chunk = missing[offset:offset+500]
+            packets = {row['id']:(row,{}) for row in chunk}
+            ids = list(packets)
+            reps = load_representations(self.store.db,ids,quotes=False)
+            texts = {row['id']:[row['text'], *dict.fromkeys(_fact_text(f) for f in reps[row['id']]['facts'])]
+                     for row in chunk}
+            # Only explicit annotations in this revision's permitted spans can add a signal.
+            # Their text supplies no claim about the speaker's identity or ownership.
+            captions = read_observations(self.store.db,packets,ids)
+            facts = self._cached_source_blocks(SOURCE_CACHE_SUFFIX,texts)
+            observations = self._cached_source_blocks(OBSERVATION_CACHE_SUFFIX,{mid:captions.get(mid,[]) for mid in ids})
+            self._source_vectors.update((mid,(facts[mid],observations.get(mid))) for mid in ids)
+
+    def _source_candidates(self, query_vector, pool, baseline, weak, strengths, signals, gap, multiple):
+        self._load_source_vectors(pool)
+        channels = {'summary':{},'facts':{},'observation':{}}
+        for i in pool:
+            facts, observations = self._source_vectors[self.rows[i]['id']]
+            values = facts @ query_vector
+            channels['summary'][i] = float(values[0])
+            if len(values)>1:
+                channels['facts'][i] = float(max(values[1:]))
+            if observations is not None:
+                channels['observation'][i] = float(max(observations @ query_vector))
+        selected = set(baseline)
+        report = {'original_retained':len(baseline)}
+        original_weak = set(weak)
+        for name, scores in channels.items():
+            ordered = sorted(scores,key=lambda i:(-scores[i], self.rows[i]['id']))
+            values = [scores[i] for i in ordered]
+            cut,reason = cutoff(values,gap,multiple)
+            # A flat auxiliary channel conveys no preference among these revisions.
+            # Positive signal is required for additions; the original weak fallback is preserved.
+            if len(values)>1 and np.isclose(values[0],values[-1],rtol=1e-6,atol=1e-7):
+                cut,reason = 0,'flat_signal'
+            kept = {i for i in ordered[:cut] if scores[i]>0}
+            selected.update(kept)
+            weak.difference_update(kept)
+            report[name] = {'candidates':len(values),'retained':len(kept),'cut_reason':reason}
+            for rank,i in enumerate(ordered,1):
+                score = scores[i]
+                signals[i][name+'_cosine'] = score
+                if name=='observation':
+                    signals[i]['observation_rank'] = rank
+                    signals[i]['observation_selected'] = i in kept
+                if reason not in ('flat_signal','all_zero') and score>0:
+                    strengths[i] = max(strengths[i],score)
+        ranked = sorted(selected,key=lambda i:(-strengths[i],self.rows[i]['id']))
+        report['added'] = len(ranked)-len(baseline)
+        report['promoted_from_weak'] = len(original_weak-weak)
+        return ranked,report
 
     def _lexical_scores(self, query, eligible, similarities, *, adaptive):
         tokens = tokenize(query)
@@ -208,15 +334,29 @@ class Index:
                 # Direct overview facts are assembled separately. Find the gap
                 # only among the remaining entity-linked candidates.
                 by_strength=[i for i in score_order if self.rows[i]['id'] not in preselected_ids]
-                natural,reason = cutoff([strengths[i] for i in by_strength],
-                    float(os.getenv('MEMORY_GAP_FRACTION','0.25')),float(os.getenv('MEMORY_GAP_MULTIPLE','2')))
+                gap = float(os.getenv('MEMORY_GAP_FRACTION','0.25'))
+                multiple = float(os.getenv('MEMORY_GAP_MULTIPLE','2'))
+                natural,reason = cutoff([strengths[i] for i in by_strength],gap,multiple)
                 metrics['raw_peak'] = max((raw_scores[i] for i in by_strength), default=0)
                 count = min(len(by_strength),max(3,natural))
                 ranked = by_strength[:count]
                 weak = set(by_strength[natural:count])
+                next_score = strengths[by_strength[count]] if count < len(by_strength) else None
+                if dense_only and _source_enabled.get() and by_strength:
+                    ranked,views = self._source_candidates(q,by_strength,ranked,weak,strengths,signals,gap,multiple)
+                    views['original_cut_reason'] = reason
+                    views['original_raw_peak'] = metrics['raw_peak']
+                    metrics.update(scoring_profile='qwen-source-view-union-v2',source_views=views)
+                    metrics['raw_peak'] = max(strengths[i] for i in by_strength)
+                    score_order = sorted(eligible,key=lambda i:(-strengths[i],self.rows[i]['id']))
+                    omitted = set(by_strength).difference(ranked)
+                    next_score = max((strengths[i] for i in omitted),default=None)
+                    count = len(ranked)
+                    natural = count-len(weak)
+                    reason = 'view_union' if views['added'] or views['promoted_from_weak'] else reason
                 metrics['boundary'] = {
                     'last': float(strengths[ranked[-1]]) if ranked else None,
-                    'next': float(strengths[by_strength[count]]) if count < len(by_strength) else None,
+                    'next': float(next_score) if next_score is not None else None,
                     'fallback_scores': [float(strengths[i]) for i in ranked if i in weak],
                     'diversified': False,
                 }

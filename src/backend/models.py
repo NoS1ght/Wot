@@ -212,9 +212,10 @@ class Client:
         audit = model_calls.get()
         if audit is not None:
             audit.append({'channel':prefix,'messages':messages})
-        base = self.settings.get(prefix+'_BASE_URL','').strip().rstrip('/')
-        model = self.settings.get(prefix+'_MODEL','').strip()
-        key = self.settings.get(prefix+'_API_KEY','').strip()
+        provider = 'MANAGER' if prefix == 'EVIDENCE' else prefix
+        base = self.settings.get(provider+'_BASE_URL','').strip().rstrip('/')
+        model = self.settings.get(provider+'_MODEL','').strip()
+        key = self.settings.get(provider+'_API_KEY','').strip()
         if not base or not model:
             raise ValueError(f'根目录 .env 未配置 {prefix}_BASE_URL / {prefix}_MODEL。')
         began = time.perf_counter()
@@ -223,6 +224,8 @@ class Client:
             headers['Authorization'] = 'Bearer '+key
         try:
             payload={'model':model,'messages':messages,'stream':False}
+            if prefix == 'EVIDENCE' and urlsplit(base).hostname == 'api.deepseek.com' and model in ('deepseek-flash','deepseek-v4-pro'):
+                payload.update(thinking={'type':'disabled'},response_format={'type':'json_object'})
             if prefix=='ANSWER':
                 estimated=0
                 if self.settings.get('ANSWER_CONTEXT_TOKENS') is not None:
@@ -329,11 +332,21 @@ class Client:
         return items
 
     def plan(self, text, candidates, raw_candidates, history, pending_tasks, items, validate_memory=None, maintenance_pool=None):
+        from .retrieval import source_retrieval_enabled
+        use_views = source_retrieval_enabled()
         payload = {'pending_tasks':pending_tasks,'time_context':clock(), 'current_user_message':text,
             'candidates':[{k:r[k] for k in ('id','kind','text','slot','state','event_start','event_end')} | {k:r[k] for k in ('memory_id','version') if k in r} | {'shown_dates':r.get('shown_dates',[])} for r in candidates],
             'raw_candidates':[{k:r[k] for k in ('id','text','created_at')} for r in raw_candidates],
             'recent_dialogue':[{'role':r['role'],'text':r['text'][:1600]} for r in history], 'items':items}
-        messages = [{'role':'system','content':MANAGER}, {'role':'user','content':json.dumps(payload,ensure_ascii=False)}]
+        instruction = MANAGER
+        if use_views:
+            instruction += """
+语义查询的 queries 条目可附 perspectives 字符串数组。仅在有不同证据需求时给出一至两个完整检索问句。
+保持谁做什么、对谁、否定和条件。比较或跨度查询可分别寻找各端点，枚举题应寻找独立事项；含排除条件时可另查正面目标，原条件仍用于核验。
+只根据问题和已经有依据的上下文改写。不能猜具体答案作为检索词，不把主体、动作和对象拆成单词分别检索。确定实体的明确字段可直接查，不必生成视角。
+可附 evidence_need 对象，shape 为 scalar（单值）、example（任选一个例子）、list（枚举）、comparison（比较）或 inference（推断）。
+slots 是需要查证的具体属性或推理前提数组；distinctions 是容易混淆、必须区分的角色或条件数组。只描述需要什么证据，不填入推测的答案。"""
+        messages = [{'role':'system','content':instruction}, {'role':'user','content':json.dumps(payload,ensure_ascii=False)}]
         by_id={i['id']:i for i in items}
         def envelope(output):
             result=decode_object(output)
@@ -347,6 +360,19 @@ class Client:
                         or e['intent_id'] not in by_id for e in entries):
                     raise ValueError(f'{field} 必须是引用有效 intent_id 的数组')
             queries=result['queries']
+            if use_views and any('perspectives' in q and
+                    (not strings(q['perspectives']) or len(q['perspectives']) > 2) for q in queries):
+                raise ValueError('perspectives 最多包含两个补充检索问句')
+            if use_views:
+                for q in queries:
+                    if 'evidence_need' not in q:
+                        continue
+                    need = q['evidence_need']
+                    if (not isinstance(need,dict) or set(need) - {'shape','slots','distinctions'}
+                            or need.get('shape') not in ('scalar','example','list','comparison','inference')
+                            or not strings(need.get('slots')) or not need['slots']
+                            or not strings(need.get('distinctions',[]))):
+                        raise ValueError('evidence_need 需要合法的 shape、slots 和可选 distinctions')
             keys=[q['intent_id'] for q in queries]
             if len(keys)!=len(set(keys)) or any(by_id[k]['kind']!='query' for k in keys):
                 raise ValueError('查询编号重复或类型错误')
