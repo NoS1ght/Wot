@@ -2,6 +2,8 @@
 import json
 import sys
 import uuid
+from datetime import datetime, timezone
+from html import escape
 from pathlib import Path
 
 import streamlit as st
@@ -21,6 +23,7 @@ def get_service(fingerprint, runtime):
 
 def reset_context():
     st.session_state.pop('last',None)
+    st.session_state.pop('result_of',None)
     st.session_state['previous'] = []
 
 
@@ -29,8 +32,49 @@ def switch_session():
     reset_context()
 
 
-def queue_input():
-    st.session_state['pending']=st.session_state['input']
+def refresh_epoch(service):
+    epoch = service.epoch()
+    if st.session_state.get('epoch') == epoch:
+        return False
+    reset_context()
+    st.session_state.pop('submission_failures', None)
+    st.session_state['epoch'] = epoch
+    return True
+
+
+def sync_result(service, session, jobs):
+    # A slower earlier turn cannot replace the context of a later completed turn.
+    latest = next((j for j in reversed(jobs) if j['status'] == 'done'), None)
+    marker = (session, latest['request_id'] if latest else None, st.session_state['epoch'])
+    if st.session_state.get('result_of') == marker:
+        return
+    reset_context()
+    if latest:
+        result = service.turn_result(session, latest['request_id'])
+        if result is None:
+            return
+        if result['epoch'] == marker[2] and not result['mutated']:
+            st.session_state['last'] = result
+            st.session_state['previous'] = result['ids']
+    st.session_state['result_of'] = marker
+
+
+def submit_input(service, session, key, hybrid, strategy, start, end, original_retrieval, evidence_filter_mode):
+    text = st.session_state.get(key)
+    if not text or not text.strip():
+        return
+    refresh_epoch(service)
+    _, jobs = service.chat_view(session)
+    sync_result(service, session, jobs)
+    request_id = uuid.uuid4().hex
+    try:
+        service.submit_turn(session, text, list(st.session_state['previous']), hybrid,
+                            request_id=request_id, strategy=strategy, start=start, end=end,
+                            original_retrieval=original_retrieval, evidence_filter_mode=evidence_filter_mode)
+    except Exception as exc:
+        failures = st.session_state.setdefault('submission_failures', {})
+        failures.setdefault(session, []).append(dict(request_id=request_id, text=text, status='error',
+                                                      error=str(exc), submitted_at=datetime.now(timezone.utc).isoformat()))
 
 
 @st.dialog('记忆原文')
@@ -100,16 +144,81 @@ def bubble_details(service,message):
                 st.caption('无可显示条目')
 
 
-@st.fragment(run_every='5s')
-def chat_history(service,current):
-    history=service.history(current)
-    if not history and not st.session_state.get('sending'):
-        st.subheader('今天有什么事要安排？')
+def chat_groups(history, jobs):
+    """Order turns by submission, binding message rows by identity even for repeated text."""
+    job_by_request = {j['request_id']: j for j in jobs}
+    owner = {j[field]: j['request_id'] for j in jobs for field in ('user_id','answer_id') if j.get(field) is not None}
+    groups = {}
     for message in history:
-        message['session']=current
-        with st.chat_message(message['role']):
-            st.write(message['text'])
-            bubble_details(service,message)
+        request_id = message.get('request_id') or owner.get(message['id'])
+        key = ('request', request_id) if request_id else ('message', message['id'])
+        group = groups.setdefault(key, {'messages': [], 'job': job_by_request.get(request_id)})
+        group['messages'].append(message)
+    for rid, job in job_by_request.items():
+        if job['status'] != 'done':
+            groups.setdefault(('request', rid), {'messages': [], 'job': job})
+
+    def stamp(group):
+        job = group['job'] or {}
+        raw = job.get('submitted_at') or group['messages'][0]['created_at']
+        when = datetime.fromisoformat(raw.replace('Z', '+00:00'))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        first_id = job.get('user_id') or min((m['id'] for m in group['messages']), default=float('inf'))
+        return when, first_id
+
+    return sorted(groups.values(), key=stamp)
+
+
+def render_message(service, message, show_details=True):
+    with st.chat_message(message['role']):
+        st.write(message['text'])
+        if show_details:
+            bubble_details(service, message)
+
+
+@st.fragment(run_every='1s')
+def chat_history(service, current):
+    if current != st.session_state.get('session') or st.session_state.get('page') != '聊天':
+        return
+    if refresh_epoch(service):
+        # Full rerun clears any open source dialog and results belonging to a revoked epoch.
+        st.rerun()
+    history, jobs = service.chat_view(current)
+    sync_result(service, current, jobs)
+    if refresh_epoch(service):
+        st.rerun()
+    failures = st.session_state.get('submission_failures', {}).get(current, [])
+    known_requests = {job['request_id'] for job in jobs}
+    groups = chat_groups(history, [*jobs, *(j for j in failures if j['request_id'] not in known_requests)])
+    if not groups:
+        st.subheader('今天有什么事要安排？')
+    for group in groups:
+        job = group['job'] or {}
+        state = job.get('status')
+        users = [m for m in group['messages'] if m['role'] == 'user']
+        replies = [m for m in group['messages'] if m['role'] != 'user']
+        for message in users:
+            render_message(service, message, show_details=state in (None, 'done'))
+        if not users and state in ('queued', 'running', 'error') and job.get('text'):
+            render_message(service, {'role':'user','text':job['text']}, show_details=False)
+        if state == 'error':
+            error = escape(job.get('error') or '这条消息处理失败。')
+            st.markdown(f'<div class="request-state request-error" role="alert">{error}</div>',
+                        unsafe_allow_html=True)
+        elif state in ('queued', 'running') and not replies:
+            stage = job.get('stage') or ('已收到，等待处理' if state == 'queued' else '正在处理消息')
+            st.markdown('<div class="request-state" role="status">'
+                        f'<span class="thinking-wheel" aria-hidden="true"></span>{escape(stage)}</div>',
+                        unsafe_allow_html=True)
+        for message in replies:
+            render_message(service, message)
+
+
+@st.fragment(run_every='2s')
+def watch_privacy(service):
+    if refresh_epoch(service):
+        st.rerun()
 
 
 def main():
@@ -128,7 +237,11 @@ def main():
     [data-testid^="stChatMessageAvatar"] {display:none}
     [data-testid="stChatMessage"] p {line-height:1.55;color:inherit}
     [data-stale="true"] {opacity:1!important;transition:none!important}
-    .thinking-wheel {display:inline-block;width:1rem;height:1rem;vertical-align:middle;
+    .request-state {display:flex;justify-content:flex-end;gap:.4rem;align-items:center;
+        margin:-.45rem .3rem .35rem auto;max-width:88%;font-size:.85rem;text-align:right;
+        color:var(--text-color);opacity:.8;overflow-wrap:anywhere}
+    .request-error {color:#b2412c;opacity:1}
+    .thinking-wheel {display:inline-block;flex-shrink:0;width:.8rem;height:.8rem;vertical-align:middle;
         border:2px solid #8996a466;border-top-color:#47749f;border-radius:50%;animation:thinking .8s linear infinite}
     @keyframes thinking {to {transform:rotate(360deg)}}
     button[kind="primary"] {background:#35624e}
@@ -153,7 +266,7 @@ def main():
         retrieval_mode = st.selectbox('向量检索方案', ['Qwen3-Embedding-0.6B · 单向量', '原版 · BM25 + BGE'],
                                       key='retrieval_mode', disabled=not hybrid)
         filter_labels = {None:'按服务配置', 'llm':'分批筛选', 'joint':'分批筛选＋跨批复核',
-                         'source':'按原文核验证据（实验）', 'all':'全部候选（对照）'}
+                         'source':'按原文核验证据（实验）', 'fast':'快速筛选（同批候选）', 'all':'全部候选（对照）'}
         evidence_filter_mode = st.selectbox('送入回答的证据', list(filter_labels),
                                             format_func=filter_labels.get, key='evidence_filter_mode')
         st.caption('分批筛选会调用管理模型核验证据；候选多时耗时会增加。')
@@ -171,9 +284,7 @@ def main():
         st.session_state['session'] = next(iter(service.sessions()),uuid.uuid4().hex[:10])
         st.session_state['picker'] = st.session_state['session']
         reset_context()
-    if st.session_state.get('epoch') != service.epoch():
-        reset_context()
-        st.session_state['epoch'] = service.epoch()
+    refresh_epoch(service)
     current = st.session_state['session']
     with st.sidebar:
         if st.button('新建会话',use_container_width=True):
@@ -183,7 +294,8 @@ def main():
             reset_context()
             st.rerun()
         st.selectbox('会话',list(dict.fromkeys([current]+service.sessions())),key='picker',on_change=switch_session)
-    text=st.session_state.pop('pending',None)
+    if page != '聊天':
+        watch_privacy(service)
     pending = service.pending_tasks()
     if page=='已安排事务':
         st.title('已安排事务')
@@ -268,6 +380,8 @@ def main():
             st.write('暂无有效记忆。')
     elif page=='性能与上下文':
         st.title(page)
+        _, jobs = service.chat_view(current)
+        sync_result(service, current, jobs)
         last = st.session_state.get('last')
         if last:
             metrics = last['metrics']
@@ -298,43 +412,12 @@ def main():
         st.title('简序')
         if missing:
             st.warning('请在 .env 或环境变量中配置 '+ '、'.join(missing)+' 后发送消息。')
-        st.session_state['sending']=bool(text)
-        chat_history(service,current)
-        if 'notice' in st.session_state:
-            with st.chat_message('assistant'):
-                st.write(st.session_state.pop('notice'))
-        if text:
-            with st.chat_message('user'):
-                st.write(text)
-            reply_slot=st.empty()
-            with reply_slot.container():
-                with st.chat_message('assistant'):
-                    status = st.empty()
-                    def show_progress(stage):
-                        status.markdown(f'<span class="thinking-wheel" role="status"></span> {stage}',unsafe_allow_html=True)
-                    show_progress('正在处理消息')
-        st.chat_input('说件想记住的事，或安排一个提醒…',max_chars=6000,key='input',on_submit=queue_input,disabled=bool(text or missing))
-        if text:
-            st.session_state.pop('last',None)
-            try:
-                result=service.turn(current,text,st.session_state.get('previous',[]),hybrid,
-                                   strategy=strategy,start=start,end=end,progress=show_progress,
-                                   original_retrieval=retrieval_mode=='原版 · BM25 + BGE',
-                                   evidence_filter_mode=evidence_filter_mode)
-            except Exception as exc:
-                if st.session_state.get('epoch') != service.epoch():
-                    reset_context()
-                st.session_state['notice']=str(exc)
-            else:
-                st.session_state['previous']=result['ids']
-                st.session_state['epoch']=result['epoch']
-                if result['mutated']:
-                    reset_context()
-                    st.session_state.pop('notice',None)
-                else:
-                    st.session_state['last']=result
-            reply_slot.empty()
-            st.rerun()
+        chat_history(service, current)
+        input_key = 'chat_input_' + current
+        st.chat_input('说件想记住的事，或安排一个提醒…', max_chars=6000, key=input_key,
+                      disabled=bool(missing), on_submit=submit_input,
+                      args=(service, current, input_key, hybrid, strategy, start, end,
+                            retrieval_mode=='原版 · BM25 + BGE', evidence_filter_mode))
 
 
 if __name__=='__main__':

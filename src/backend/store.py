@@ -1,6 +1,7 @@
 """SQLite 存储：原始片段、两类记忆、来源关系、版本及持久化向量。"""
 import hashlib
 import json
+import os
 import sqlite3
 import threading
 from datetime import date, datetime, timezone
@@ -23,14 +24,11 @@ from .secretary import SCHEMA, apply_task
 class Store:
     def __init__(self, path, log_path=None):
         self.path = str(Path(path).resolve())
+        self.log_path = str(Path(log_path or Path(path).with_suffix('.logs.sqlite3')).resolve())
         Path(self.path).parent.mkdir(parents=True, exist_ok=True)
-        self.lock = threading.RLock()
-        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=15)
-        self.db.row_factory = sqlite3.Row
-        # Rollback journals allow one atomic commit across both attached on-disk databases.
-        log_path = Path(log_path) if log_path else Path(self.path).with_suffix('.logs.sqlite3')
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        self.db.execute('ATTACH DATABASE ? AS logs', (str(log_path),))
+        Path(self.log_path).parent.mkdir(parents=True, exist_ok=True)
+        self._updates = threading.Condition()
+        self._connect()
         self.db.executescript("""
         PRAGMA main.journal_mode=DELETE;
         PRAGMA logs.journal_mode=DELETE;
@@ -38,10 +36,19 @@ class Store:
         CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER NOT NULL);
         INSERT OR IGNORE INTO meta VALUES('revision',0);
         INSERT OR IGNORE INTO meta VALUES('privacy_epoch',0);
+        INSERT OR IGNORE INTO meta VALUES('read_generation',0);
         CREATE TABLE IF NOT EXISTS messages(
             id INTEGER PRIMARY KEY, session TEXT NOT NULL, role TEXT NOT NULL,
             text TEXT NOT NULL, created_at TEXT NOT NULL, usable INTEGER NOT NULL DEFAULT 1);
         CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session,id);
+        CREATE TABLE IF NOT EXISTS turn_requests(
+            request_id TEXT PRIMARY KEY, session TEXT NOT NULL,
+            user_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id),
+            answer_message_id INTEGER UNIQUE REFERENCES messages(id),
+            status TEXT NOT NULL, owner_pid INTEGER NOT NULL, epoch INTEGER NOT NULL,
+            generation INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'unknown', snapshot_ready INTEGER NOT NULL DEFAULT 0,
+            publish_user INTEGER NOT NULL DEFAULT 1, confirmation_answer_id INTEGER);
+        CREATE INDEX IF NOT EXISTS turn_requests_session ON turn_requests(session,user_message_id);
         CREATE TABLE IF NOT EXISTS memories(
             id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('semantic','episode')),
             text TEXT NOT NULL, slot TEXT NOT NULL DEFAULT '',
@@ -67,12 +74,156 @@ class Store:
             id INTEGER PRIMARY KEY, session TEXT, created_at TEXT, metrics TEXT NOT NULL);
         """ + SCHEMA + reps.SCHEMA + graph_review.SCHEMA)
         try:
+            if 'snapshot_ready' not in {r['name'] for r in self.db.execute('PRAGMA table_info(turn_requests)')}:
+                with self.db:
+                    self.db.execute('BEGIN IMMEDIATE')
+                    if 'snapshot_ready' not in {r['name'] for r in self.db.execute('PRAGMA table_info(turn_requests)')}:
+                        self.db.execute('ALTER TABLE turn_requests ADD COLUMN snapshot_ready INTEGER NOT NULL DEFAULT 0')
             provenance.migrate(self.db)
             from . import derive_queue
             derive_queue.install(self.db)
         except Exception:
             self.db.close()
             raise
+
+    def _connect(self):
+        self.lock = threading.RLock()
+        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=15)
+        self.db.row_factory = sqlite3.Row
+        self.db.execute('PRAGMA foreign_keys=ON')
+        self.db.execute('ATTACH DATABASE ? AS logs',(self.log_path,))
+
+    def fork(self):
+        """A worker owns its connection, indexes and transactions, and shares only notifications."""
+        child = object.__new__(Store)
+        child.path,child.log_path,child._updates = self.path,self.log_path,self._updates
+        child._connect()
+        return child
+
+    def _notify(self):
+        with self._updates:
+            self._updates.notify_all()
+
+    def request_info(self, request_id):
+        with self.lock:
+            row = self.db.execute('SELECT * FROM turn_requests WHERE request_id=?',(request_id,)).fetchone()
+            return dict(row) if row else None
+
+    def reserve_request(self, session, request_id, text):
+        if not isinstance(request_id,str) or not request_id.strip() or not isinstance(text,str) or not text.strip() or len(text)>6000:
+            raise ValueError('需要有效的请求编号与 1～6000 字符的消息。')
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            old = self.request_info(request_id)
+            if old:
+                original=self.db.execute('SELECT text FROM messages WHERE id=?',(old['user_message_id'],)).fetchone()[0]
+                if old['session']!=session or original!=text:
+                    raise ValueError('同一请求编号不能重复用于不同消息。')
+                return dict(old,created=False)
+            pending=self.pending_changes(session)
+            uid=self.db.execute("""INSERT INTO messages(session,role,text,created_at,usable)
+                VALUES(?,'user',?,?,0)""",(session,text,now())).lastrowid
+            self.db.execute("""INSERT INTO turn_requests(request_id,session,user_message_id,status,owner_pid,
+                epoch,generation,confirmation_answer_id) VALUES(?,?,?,'queued',?,?,?,?)""",
+                (request_id,session,uid,os.getpid(),self.epoch(),self.read_generation(),
+                 pending['answer_id'] if pending else None))
+            return dict(self.request_info(request_id),created=True)
+
+    def claim_request(self, request_id):
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            row=self.request_info(request_id)
+            if row is None or row['status']!='queued' or row['owner_pid']!=os.getpid():
+                raise ValueError('请求已经处理或正在运行。')
+            self.db.execute("UPDATE turn_requests SET status='running',owner_pid=? WHERE request_id=?",(os.getpid(),request_id))
+
+    def completed_request(self, request_id):
+        with self.lock:
+            self.expire()
+            row=self.db.execute("""SELECT r.*,m.text FROM turn_requests r JOIN messages m ON m.id=r.answer_message_id
+                WHERE r.request_id=? AND r.status='completed' AND m.usable AND r.epoch=(
+                    SELECT value FROM meta WHERE key='privacy_epoch')""",(request_id,)).fetchone()
+            if not row:
+                raise RuntimeError('之前完成的回复已失效。')
+            delivery=self.db.execute('SELECT detail FROM logs.bubble_retrieval WHERE message_id=?',(row['answer_message_id'],)).fetchone()
+            sent=json.loads(delivery[0]).get('sent',[]) if delivery else []
+            return dict(answer=row['text'],receipts=[],memories=[],ids=sent,messages=[],metrics={'request_id':request_id,'answer_mode':'already_completed'},
+                        mutated=False,epoch=row['epoch'],request_id=request_id,user_message_id=row['user_message_id'],
+                        answer_message_id=row['answer_message_id'])
+
+    def fail_request(self, request_id):
+        with self.lock,self.db:
+            self.db.execute("UPDATE turn_requests SET status='failed' WHERE request_id=? AND status IN ('queued','running')",(request_id,))
+        self._notify()
+
+    def recover_abandoned(self, session=None):
+        import psutil
+        with self.lock:
+            sql = """SELECT r.request_id,r.owner_pid,m.created_at FROM turn_requests r
+                JOIN messages m ON m.id=r.user_message_id WHERE r.status IN ('queued','running')"""
+            rows = list(self.db.execute(sql if session is None else sql+' AND r.session=?',() if session is None else (session,)))
+        abandoned = []
+        for rid,pid,created in rows:
+            try:
+                proc=psutil.Process(pid)
+                dead = proc.create_time()>datetime.fromisoformat(created).timestamp()+1 or proc.status()==psutil.STATUS_ZOMBIE
+            except psutil.NoSuchProcess:
+                dead=True
+            except (psutil.AccessDenied, OSError):
+                continue
+            if dead:
+                abandoned.append((rid,pid))
+        if abandoned:
+            with self.lock,self.db:
+                changed=self.db.executemany("""UPDATE turn_requests SET status='failed' WHERE request_id=? AND owner_pid=?
+                    AND status IN ('queued','running')""",abandoned).rowcount
+            self._notify()
+            return changed
+        return 0
+
+    def read_generation(self):
+        return self.db.execute("SELECT value FROM meta WHERE key='read_generation'").fetchone()[0]
+
+    def guard_request(self, request_id, *, inside_transaction=False):
+        if not request_id:
+            return
+        with self.lock:
+            if not inside_transaction:
+                self.expire()
+            row=self.request_info(request_id)
+            if (not row or row['status']!='running' or row['epoch']!=self.epoch()
+                    or (row['snapshot_ready'] and row['generation']!=self.read_generation()) or (inside_transaction and self.db.execute(
+                       """SELECT 1 FROM memories WHERE (active=1 OR reason='superseded')
+                          AND expires_at IS NOT NULL AND julianday(expires_at)<=julianday(?) LIMIT 1""",(now(),)).fetchone())):
+                raise RuntimeError('处理期间来源权限、版本或状态已变化，请重新提问。')
+
+    def request_phase(self, request_id, phase):
+        with self.lock,self.db:
+            self.db.execute("UPDATE turn_requests SET phase=? WHERE request_id=? AND status='running'",(phase,request_id))
+        self._notify()
+
+    def wait_for_prior_effects(self, request_id, progress=None):
+        current=self.request_info(request_id)
+        notified=False
+        while True:
+            self.guard_request(request_id)
+            with self.lock:
+                blocked=self.db.execute("""SELECT 1 FROM turn_requests WHERE session=? AND user_message_id<?
+                    AND status IN ('queued','running') AND phase NOT IN ('readonly','ready') LIMIT 1""",
+                    (current['session'],current['user_message_id'])).fetchone()
+            if not blocked:
+                with self.lock,self.db:
+                    self.db.execute('BEGIN IMMEDIATE')
+                    self.guard_request(request_id,inside_transaction=True)
+                    self.db.execute('UPDATE turn_requests SET generation=?,snapshot_ready=1 WHERE request_id=?',
+                                    (self.read_generation(),request_id))
+                return
+            if progress and not notified:
+                progress('等待前一条消息的写入结果')
+                notified=True
+            self.recover_abandoned(current['session'])
+            with self._updates:
+                self._updates.wait(.10)
 
     def schedule_review(self, delay=60):
         with self.lock:
@@ -189,7 +340,9 @@ class Store:
         return [dict(row) for row in self.db.execute(sql,args)]
 
     def raw(self):
-        return [dict(r) for r in self.db.execute("SELECT * FROM messages WHERE usable=1 AND role='user' ORDER BY id")]
+        return [dict(r) for r in self.db.execute("""SELECT m.* FROM messages m WHERE m.usable=1 AND m.role='user'
+            AND NOT EXISTS(SELECT 1 FROM turn_requests r WHERE r.user_message_id=m.id AND r.status IN ('queued','running'))
+            ORDER BY m.id""")]
 
     def sessions(self):
         return [r[0] for r in self.db.execute("SELECT session FROM messages GROUP BY session ORDER BY MAX(id) DESC")]
@@ -200,7 +353,7 @@ class Store:
             (session, limit)).fetchall()
         return [dict(r) for r in reversed(rows)]
 
-    def planning_history(self,session,limit=8):
+    def planning_history(self,session,limit=8,*,before_user_id=None):
         """Use derived context for earlier user turns; the chat screen still displays the originals."""
         rows=self.db.execute("""SELECT m.id,m.role,m.created_at,CASE WHEN m.role='assistant' THEN substr(m.text,1,1600)
             ELSE coalesce((SELECT group_concat(text,'；') FROM (
@@ -208,7 +361,12 @@ class Store:
                 JOIN readable_revisions a ON a.id=k.id WHERE s.message_id=m.id AND k.active
                 GROUP BY k.id ORDER BY min(s.source_id))),
                  (SELECT details FROM logs.intent_details WHERE message_id=m.id),'先前对话') END AS text
-            FROM messages m WHERE m.session=? AND m.usable ORDER BY m.id DESC LIMIT ?""",(session,limit)).fetchall()
+            FROM messages m
+            LEFT JOIN turn_requests r ON r.user_message_id=m.id OR r.answer_message_id=m.id
+            WHERE m.session=? AND m.usable AND (r.request_id IS NULL OR r.status='completed')
+              AND (? IS NULL OR coalesce(r.user_message_id,m.id)<?)
+            ORDER BY coalesce(r.user_message_id,m.id) DESC,m.id DESC LIMIT ?""",
+            (session,before_user_id,before_user_id,limit)).fetchall()
         return [dict(r) for r in reversed(rows)]
 
     def evidence(self, memory_id):
@@ -462,14 +620,23 @@ class Store:
             clean.append(item)
         return clean
 
-    def pending_changes(self,session):
-        row=self.db.execute('''SELECT p.*,m.text FROM pending_changes p JOIN messages m ON m.id=p.source_id
-            WHERE p.session=? AND m.session=p.session AND m.usable AND p.answer_id=(
-                SELECT MAX(id) FROM messages WHERE session=p.session)''',(session,)).fetchone()
+    def pending_changes(self,session,request_id=None):
+        if request_id:
+            row=self.db.execute('''SELECT p.*,m.text FROM pending_changes p JOIN messages m ON m.id=p.source_id
+                JOIN turn_requests r ON r.confirmation_answer_id=p.answer_id AND r.session=p.session
+                WHERE p.session=? AND r.request_id=? AND r.status='running' AND m.session=p.session AND m.usable''',
+                (session,request_id)).fetchone()
+        else:
+            row=self.db.execute('''SELECT p.*,m.text FROM pending_changes p JOIN messages m ON m.id=p.source_id
+            LEFT JOIN turn_requests r ON r.answer_message_id=p.answer_id
+            WHERE p.session=? AND m.session=p.session AND m.usable AND
+              NOT EXISTS(SELECT 1 FROM messages u WHERE u.session=p.session AND u.role='user'
+                  AND u.id>coalesce(r.user_message_id,p.answer_id))''',(session,)).fetchone()
         if row is not None:
             return dict(row,choices=json.loads(row['choices']))
 
-    def commit(self, session, text, operations, *, independent_tasks=False, confirmation=None, source_message=None, expected_revision=None):
+    def commit(self, session, text, operations, *, independent_tasks=False, confirmation=None, source_message=None,
+               expected_revision=None, request_id=None, planning_revision=None):
         with self.lock:
             if not isinstance(operations,list) or len(operations)>1000:
                 raise ValueError('操作列表无效。')
@@ -480,16 +647,22 @@ class Store:
             receipts = []
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
+                self.guard_request(request_id,inside_transaction=True)
                 if expected_revision is not None and self.revision()!=expected_revision:
                     raise ValueError('条件核验后记忆已更新')
                 operations = self.validate(memory_ops, confirmation['text'] if confirmation else text)
                 mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
-                if source_message is not None and not self.db.execute(
-                        "SELECT 1 FROM messages WHERE id=? AND session=? AND role='user' AND text=?",
-                        (source_message,session,text)).fetchone():
-                    raise ValueError('依赖操作未绑定本轮原句')
+                if (planning_revision is not None and planning_revision!=self.revision()
+                        and (mutating or any(o['action'] in ('PLAN_STATUS','LINK') for o in operations))):
+                    raise ValueError('核对后维护目标已变更，请重新确认。')
+                if source_message is not None:
+                    row=self.db.execute("SELECT text FROM messages WHERE id=? AND session=? AND role='user'",
+                                        (source_message,session)).fetchone()
+                    if (not row or (request_id is None and row[0]!=text) or (request_id is not None and
+                            (text not in row[0] or self.request_info(request_id)['user_message_id']!=source_message))):
+                        raise ValueError('依赖操作未绑定本轮原句')
                 if confirmation:
-                    current=self.pending_changes(session)
+                    current=self.pending_changes(session,request_id)
                     if current!=confirmation or len(operations)!=1:
                         raise ValueError('待确认事项已发生变化，请重新核对。')
                     target=operations[0]['target_id']
@@ -498,7 +671,11 @@ class Store:
                     if (not self.db.execute('SELECT 1 FROM memories m JOIN readable_revisions a ON a.id=m.id WHERE m.active AND m.id=?',(target,)).fetchone()
                             or (status[0] if status else None)!=choice['status_stamp']):
                         raise ValueError('这项记录已经变更，请重新核对。')
-                self.db.execute('DELETE FROM pending_changes WHERE session=?',(session,))
+                if request_id:
+                    self.db.execute('''DELETE FROM pending_changes WHERE session=? AND answer_id=(
+                        SELECT confirmation_answer_id FROM turn_requests WHERE request_id=?)''',(session,request_id))
+                else:
+                    self.db.execute('DELETE FROM pending_changes WHERE session=?',(session,))
                 for task in task_ops:
                     try:
                         task_receipt=apply_task(self.db,session,task)
@@ -585,12 +762,31 @@ class Store:
                     receipts.append(receipt)
                 if writes or mutating:
                     self.bump(privacy=mutating)
+                if any(o['action']=='PLAN_STATUS' for o in operations):
+                    self.db.execute("UPDATE meta SET value=value+1 WHERE key='read_generation'")
+                if request_id:
+                    self.db.execute("""UPDATE turn_requests SET epoch=?,generation=?,publish_user=min(publish_user,?)
+                        WHERE request_id=?""",(self.epoch(),self.read_generation(),int(not mutating),request_id))
+                    if writes and not mutating:
+                        self.db.execute('''UPDATE messages SET usable=1 WHERE id=? AND EXISTS(
+                            SELECT 1 FROM turn_requests WHERE request_id=? AND publish_user=1)''',(source_message,request_id))
                 return receipts, mutating
 
-    def add_answer(self, session, text, written=(), cited=(), user_message=None, recall=None, details=None, asked=None, retrieval=None, choices=(), choice_source=None):
-        with self.db:
+    def add_answer(self, session, text, written=(), cited=(), user_message=None, recall=None, details=None, asked=None, retrieval=None, choices=(), choice_source=None,
+                   *, request_id=None,metrics=None,trace=None,trace_epoch=None):
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.guard_request(request_id,inside_transaction=True)
+            if request_id:
+                req=self.request_info(request_id)
+                if (req['session'],req['user_message_id'])!=(session,user_message):
+                    raise ValueError('回复与提交的消息不匹配。')
+                if req['publish_user']:
+                    self.db.execute('UPDATE messages SET usable=1 WHERE id=?',(user_message,))
             answer_id=self.db.execute("INSERT INTO messages(session,role,text,created_at) VALUES(?,?,?,?)", (session,'assistant',text,now())).lastrowid
-            if choices:
+            if request_id:
+                self.db.execute("UPDATE turn_requests SET answer_message_id=?,status='completed',phase='ready' WHERE request_id=?",(answer_id,request_id))
+            if choices and not self.db.execute("""SELECT 1 FROM messages WHERE session=? AND role='user' AND id>? LIMIT 1""",(session,user_message)).fetchone():
                 self.db.execute('INSERT OR REPLACE INTO pending_changes VALUES(?,?,?,?)',
                     (session,answer_id,choice_source or user_message,json.dumps(choices,ensure_ascii=False)))
             if asked:
@@ -605,16 +801,23 @@ class Store:
                     if recall:
                         self.db.execute('INSERT OR REPLACE INTO logs.recall_summaries VALUES(?,?)',(mid,recall))
                     self.db.execute('INSERT OR REPLACE INTO bubble_details VALUES(?,?,?)',(mid,json.dumps(written),json.dumps(cited)))
-            return answer_id
+            if metrics is not None:
+                self._write_metrics(session,metrics,trace if trace_epoch is None or trace_epoch==self.epoch() else None)
+        self._notify()
+        return answer_id
 
     def forget(self, memory_id):
         return self.commit('界面操作', '通过界面要求遗忘该记忆。', [{'action':'DELETE','target_id':memory_id}])
 
-    def log_metrics(self, session, metrics, trace=None):
-        with self.db:
-            logged=self.db.execute("INSERT INTO logs.turns(session,created_at,metrics) VALUES(?,?,?)", (session,now(),json.dumps(metrics)))
-            if trace is not None:
-                self.db.execute('INSERT INTO logs.turn_context VALUES(?,?)',(logged.lastrowid,json.dumps(trace,ensure_ascii=False)))
+    def _write_metrics(self, session, metrics, trace):
+        logged=self.db.execute("INSERT INTO logs.turns(session,created_at,metrics) VALUES(?,?,?)", (session,now(),json.dumps(metrics)))
+        if trace is not None:
+            self.db.execute('INSERT INTO logs.turn_context VALUES(?,?)',(logged.lastrowid,json.dumps(trace,ensure_ascii=False)))
+
+    def log_metrics(self, session, metrics, trace=None, *, trace_epoch=None):
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self._write_metrics(session,metrics,trace if trace_epoch is None or trace_epoch==self.epoch() else None)
 
 
 def re_relative(text):

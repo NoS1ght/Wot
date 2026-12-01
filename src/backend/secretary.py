@@ -127,6 +127,8 @@ def apply_after_lookup(store, session, op, dependencies, reports, steps):
            reports[key]['coverage']!='complete' for key in dependencies):
         return ask
     from .representations import representation
+    from .models import active_request
+    snapshot_revision=store.revision()
     instants = set()
     plan_ids = set()
     for key in dependencies:
@@ -171,7 +173,11 @@ def apply_after_lookup(store, session, op, dependencies, reports, steps):
         return ask
     try:
         due = instants.pop() + timedelta(minutes=op['offset_minutes'])
-        with store.db:
+        with store.lock,store.db:
+            store.db.execute('BEGIN IMMEDIATE')
+            store.guard_request(active_request.get(),inside_transaction=True)
+            if store.revision()!=snapshot_revision:
+                return ask
             scheduled=dict(op,due=due.isoformat())
             scheduled.pop('plan_id',None)
             if len(plan_ids)==1:

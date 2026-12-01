@@ -99,8 +99,8 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
     if not isinstance(settings, dict):
         settings = {}
     mode = settings.get('MEMORY_EVIDENCE_FILTER', 'llm') if mode is None else mode
-    if mode not in ('llm', 'joint', 'all', 'source'):
-        raise ValueError('MEMORY_EVIDENCE_FILTER 仅支持 llm、joint、source 或 all')
+    if mode not in ('llm', 'fast', 'joint', 'all', 'source'):
+        raise ValueError('MEMORY_EVIDENCE_FILTER 仅支持 llm、fast、joint、source 或 all')
     keep = set(packets).intersection(protected)
     started = time.monotonic()
     audit = dict(mode=mode, protected=sorted(keep), batches=[], candidates=len(packets), elapsed_ms=0)
@@ -157,7 +157,7 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
                 {'questions':questions,'candidates':batch}, ensure_ascii=False, separators=(',', ':')))]
             began = time.monotonic()
             try:
-                channel = 'EVIDENCE' if mode == 'source' else 'MANAGER'
+                channel = 'EVIDENCE' if mode in ('source','fast') else 'MANAGER'
                 verdict, metric = client.checked(channel, messages, validate, '证据筛选')
             except RuntimeError:
                 unavailable = True

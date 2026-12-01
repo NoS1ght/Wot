@@ -1,5 +1,7 @@
 """管理/回答分别配置。只读取根目录 .env，绝不回写配置。"""
 from contextvars import ContextVar
+from contextlib import nullcontext
+from copy import copy, deepcopy
 from .query_plan import parse_plan, view_error
 from .validation import PLAN_FIELDS, normalize_plan_lists, plan_errors, strings, validate_facts
 from .calendar_query import calendar_window
@@ -8,6 +10,7 @@ import json
 import os
 import re
 import time
+import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -112,6 +115,9 @@ S 编号表示仍可访问的原始对话片段，问题或猜测不能作为已
 
 
 model_calls = ContextVar('model_calls',default=None)
+call_stage = ContextVar('call_stage',default=None)
+active_request = ContextVar('active_request',default=None)
+before_model_use = ContextVar('before_model_use',default=None)
 
 
 def decode_object(output):
@@ -220,15 +226,46 @@ def operation_problem(op, items, allowed, raw):
     return None
 
 
+class _BorrowedTransport:
+    """Keep an explicitly supplied transport and its metering on concurrent children."""
+    def __init__(self,session,lock):
+        self.session,self.lock=session,lock
+
+    def post(self,*args,**kwargs):
+        with self.lock:
+            return self.session.post(*args,**kwargs)
+
+    def close(self):
+        pass  # the injecting caller owns this transport
+
+
 class Client:
     def __init__(self, settings=None):
         self.settings = settings if settings is not None else config()
         self.session = requests.Session()
+        self._transport_lock=threading.RLock()
+
+    def _plain_transport(self):
+        return (type(self.session) is requests.Session
+                and not {'post','request','send'}.intersection(vars(self.session))
+                and all(type(a) is requests.adapters.HTTPAdapter for a in self.session.adapters.values()))
+
+    def fork(self):
+        """Use a separate HTTP session for concurrent requests to the same configuration."""
+        child=copy(self)
+        if self._plain_transport():
+            child.session=deepcopy(self.session)
+        else:
+            child.session=_BorrowedTransport(self.session,self._transport_lock)
+        return child
 
     def call(self, prefix, messages):
         audit = model_calls.get()
+        call_record = {'channel':prefix,'messages':messages}
+        if call_stage.get():
+            call_record['stage'],call_record['attempt']=call_stage.get()
         if audit is not None:
-            audit.append({'channel':prefix,'messages':messages})
+            audit.append(call_record)
         provider = 'MANAGER' if prefix == 'EVIDENCE' else prefix
         base = self.settings.get(provider+'_BASE_URL','').strip().rstrip('/')
         model = self.settings.get(provider+'_MODEL','').strip()
@@ -259,8 +296,19 @@ class Client:
                     if effort not in ('none','low','high','max'):
                         raise ValueError('ANSWER_REASONING_EFFORT 需为 none / low / high / max')
                     payload['reasoning_effort']=effort
-            response = self.session.post(base+'/chat/completions', headers=headers,
-                json=payload, timeout=(10,120))
+            guard = before_model_use.get()
+            with nullcontext() if self._plain_transport() else self._transport_lock:
+                if guard:
+                    guard()
+                http_start=time.perf_counter()
+                try:
+                    response = self.session.post(base+'/chat/completions', headers=headers,
+                        json=payload, timeout=(10,120))
+                finally:
+                    call_record['http_ms']=round((time.perf_counter()-http_start)*1000,2)
+            if guard:
+                guard()
+            call_record['http_status']=response.status_code
             if response.status_code != 200:
                 if prefix=='ANSWER' and response.status_code in (400,413,422):
                     if response.status_code==413 or re.search(
@@ -272,6 +320,7 @@ class Client:
             choice=data['choices'][0]
             text=choice['message'].get('content')
             usage=data.get('usage') or {}
+            call_record.update(usage=usage,finish_reason=choice.get('finish_reason'))
             if not isinstance(text,str) or not text.strip():
                 raise ValueError(f"{prefix} 接口未返回正文（结束原因 {choice.get('finish_reason') or '未报告'}，"
                                  f"输出 token {usage.get('completion_tokens','未报告')}）。")
@@ -280,13 +329,19 @@ class Client:
             raise RuntimeError(f'{prefix} 连接失败或超时。') from None
         except (KeyError,IndexError,TypeError):
             raise ValueError(f'{prefix} 响应格式不兼容。') from None
+        finally:
+            call_record['elapsed_ms']=round((time.perf_counter()-began)*1000,2)
 
     def checked(self, channel, messages, validate, stage, attempts=2):
         """One initial generation and at most one correction. Never retry transport failures."""
         messages=list(messages)
         total_ms=0
         for attempt in range(attempts):
-            output,metric=self.call(channel,messages)
+            stage_token=call_stage.set((stage,attempt+1))
+            try:
+                output,metric=self.call(channel,messages)
+            finally:
+                call_stage.reset(stage_token)
             total_ms+=metric.get('model_ms',0)
             audit=model_calls.get()
             attempt_log=None

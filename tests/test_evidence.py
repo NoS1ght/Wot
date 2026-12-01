@@ -1,16 +1,58 @@
 import json
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
 from v3.src.backend import representations as reps
-from v3.src.backend.evidence import run
+from v3.src.backend.evidence import run, run_queries
 from v3.src.backend.query_plan import execute,parse_plan
 from v3.src.backend.retrieval import Index
 from v3.src.backend.store import Store
 
 class EvidenceTests(unittest.TestCase):
+    def test_independent_query_lanes_overlap_with_isolated_connections_and_ordered_join(self):
+        from v3.src.backend.models import Client, active_request, before_model_use
+        ref=self.write('marker is blue','marker','color','blue')
+        req=self.s.reserve_request('s','req-q','combined question')
+        self.s.claim_request('req-q')
+        gate=threading.Barrier(2)
+        sessions={}
+        completed=set()
+        lock=threading.Lock()
+        def execute(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress):
+            if query in ('first','second'):
+                self.assertIsNot(store,self.s)
+                self.assertEqual(active_request.get(),'req-q')
+                before_model_use.get()()
+                with lock:
+                    sessions[query]=(id(store.db),id(client.session))
+                gate.wait(timeout=5)
+                with lock:
+                    completed.add(query)
+            else:
+                self.assertEqual(completed,{'first','second'})
+            rows=[r for r in store.memories() if r['id']==ref]
+            step=dict(phase=query,query=query,outcome=dict(hits=[ref]))
+            return rows,dict(steps=[step],raw_ids=[],source_reasons={},full_ids=[]),dict(
+                answer_status='found',coverage='partial' if query=='second' else 'complete')
+        deps={'first':[], 'dependent':['first'],'second':[], 'blocked':['second']}
+        items={k:dict(quote=k,depends_on=ds) for k,ds in deps.items()}
+        queries=[dict(intent_id=k,query=k,plan=parse_plan(dict(operation='lookup'))) for k in deps]
+        token=active_request.set('req-q')
+        try:
+            with patch('v3.src.backend.evidence.run',side_effect=execute):
+                rows,metrics,reports=run_queries(self.s,self.index,Client({}),queries,False,[],{},None,None,
+                    req['user_message_id'],lambda stage:None,items)
+        finally:
+            active_request.reset(token)
+        self.assertNotEqual(sessions['first'][0],sessions['second'][0])
+        self.assertNotEqual(sessions['first'][1],sessions['second'][1])
+        self.assertEqual([s['intent_id'] for s in metrics['steps']],['first','dependent','second'])
+        self.assertEqual(list(rows[0]['query_views']),['first','dependent','second'])
+        self.assertEqual(reports['blocked']['stop_reason'],'dependency')
+
     def setUp(self):
         tmp=tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)

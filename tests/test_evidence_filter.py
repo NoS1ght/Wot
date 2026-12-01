@@ -15,6 +15,39 @@ class EvidenceFilterTests(unittest.TestCase):
     def setUp(self):
         self.client = Client(dict(MANAGER_BASE_URL='http://offline.invalid', MANAGER_MODEL='offline'))
 
+    def test_fast_uses_same_question_cards_and_batch_membership(self):
+        packets={n:({'text':str(n)},{'summary':str(n)}) for n in range(45)}
+        requests=[]
+        def reply(channel,messages):
+            requests.append((channel,messages))
+            ids=[c['id'] for c in json.loads(messages[1]['content'])['candidates']]
+            return json.dumps(dict(keep=ids,uncertain=[],drop=[])),{}
+        with patch.object(self.client,'call',side_effect=reply):
+            old,_=select_evidence(self.client,['q'],packets,protected=[9],mode='llm')
+            new,_=select_evidence(self.client,['q'],packets,protected=[9],mode='fast')
+        self.assertEqual(old,new)
+        self.assertEqual([ch for ch,_ in requests],['MANAGER','MANAGER','EVIDENCE','EVIDENCE'])
+        self.assertEqual([m for _,m in requests[:2]],[m for _,m in requests[2:]])
+
+    def test_concurrent_client_keeps_an_injected_transport(self):
+        from unittest.mock import Mock
+        from v3.src.backend.models import model_calls
+        response=Mock(status_code=200)
+        response.json.return_value={'choices':[{'message':{'content':'{}'}}],'usage':{'completion_tokens':1}}
+        audit=[]
+        token=model_calls.set(audit)
+        try:
+            with patch.object(self.client.session,'post',return_value=response) as transport:
+                child=self.client.fork()
+                child.checked('MANAGER',[],json.loads,'补查决策')
+                child.session.close()
+                self.assertEqual(transport.call_count,1)
+        finally:
+            model_calls.reset(token)
+        self.assertEqual((audit[0]['stage'],audit[0]['attempt']),('补查决策',1))
+        self.assertGreaterEqual(audit[0]['http_ms'],0)
+        self.assertEqual(audit[0]['usage'],{'completion_tokens':1})
+
     def test_batches_cover_every_revision_and_keep_uncertainty(self):
         packets = {i: ({'text': str(i)}, {'label': f'M{i}', 'sources': [{'raw_text':'private raw'}]})
                    for i in range(1, 88)}

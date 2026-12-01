@@ -1,17 +1,21 @@
 """串行双模型流程；没有后台写入竞态，也不缓存生成的答案。"""
 from datetime import date, datetime, timezone
+from contextlib import closing
+from copy import copy
 from . import graph_review, representations as reps
 from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots, tiered_reader_input
 from .evidence_filter import select_evidence
 from .source_screen import read_spans, neighboring_candidates, grounded_packets, read_observations, scoped_exact_ids
 import json
 import re
+import threading
 import time
+import uuid
 
 from .query_plan import parse_plan, execute
 from .calendar_query import calendar_window, calendar_question, requested_kind
 from .secretary import profile, tasks, apply_after_lookup
-from .models import ANSWER, AnswerCapacityError, answer_output_reserve, clock, forgetting, model_calls, turn_clock
+from .models import ANSWER, AnswerCapacityError, answer_output_reserve, clock, forgetting, model_calls, turn_clock, active_request, before_model_use
 from .retrieval import Index, QWEN_MODEL, source_retrieval, source_retrieval_enabled
 
 
@@ -35,41 +39,81 @@ class Engine:
     def __init__(self, store, client, model=QWEN_MODEL, embedder=None):
         self.store, self.client = store, client
         self.index = Index(store,model,embedder)
+        self._execution = threading.RLock()
 
-    def turn(self, session, text, previous=(), hybrid=True, top_k=None, strategy='stable', start=None, end=None, progress=lambda stage: None, *, evidence_filter_mode=None):
+    def turn(self, session, text, previous=(), hybrid=True, top_k=None, strategy='stable', start=None, end=None, progress=lambda stage: None, *, evidence_filter_mode=None, request_id=None):
+        args=(session,text,previous,hybrid,top_k,strategy,start,end,progress)
+        options=dict(evidence_filter_mode=evidence_filter_mode,request_id=request_id)
+        if self._execution.acquire(blocking=False):
+            try:
+                return self._run_owned(*args,**options)
+            finally:
+                self._execution.release()
+        # A later request may be waiting for an earlier submission. That earlier
+        # worker must never queue behind the waiting worker's index/connection.
+        with closing(self.store.fork()) as worker:
+            client=self.client.fork() if hasattr(self.client,'fork') else copy(self.client)
+            try:
+                return Engine(worker,client,self.index.model,self.index.embedder)._run_owned(*args,**options)
+            finally:
+                transport=getattr(client,'session',None)
+                if transport is not None and transport is not getattr(self.client,'session',None):
+                    transport.close()
+
+    def _run_owned(self, session, text, previous, hybrid, top_k, strategy, start, end, progress, *, evidence_filter_mode, request_id):
         """Answer retrieval is adaptive; top_k remains an accepted legacy argument."""
         began = time.perf_counter()
         stage_start = began
         stage = '等待处理'
-        trace={'input':text,'model_calls':[], 'stage_times':[], 'embedding_model':self.index.model if hybrid else None}
+        request_id = request_id or uuid.uuid4().hex
+        req = self.store.reserve_request(session,request_id,text)
+        if req['status']=='completed':
+            return self.store.completed_request(request_id)
+        self.store.claim_request(request_id)
+        trace={'input':text,'request_id':request_id,'user_message_id':req['user_message_id'],
+               'model_calls':[], 'stage_times':[], 'embedding_model':self.index.model if hybrid else None}
         def advance(label):
             nonlocal stage,stage_start
             current=time.perf_counter()
             trace['stage_times'].append(dict(stage=stage,ms=round((current-stage_start)*1000,2)))
             stage,stage_start=label,current
             progress(label)
+            self.store.guard_request(request_id)
         settings = getattr(self.client, 'settings', {})
         mode = evidence_filter_mode or (settings.get('MEMORY_EVIDENCE_FILTER') if isinstance(settings, dict) else None)
-        with self.store.lock, source_retrieval(mode == 'source'):
-            self.store.expire()
-            epoch=self.store.epoch()
+        with source_retrieval(mode == 'source'):
+            epoch=req['epoch']
             clock_token=turn_clock.set(datetime.now(timezone.utc))
             token=model_calls.set(trace['model_calls'])
+            request_token=active_request.set(request_id)
+            guard_token=before_model_use.set(lambda:self.store.guard_request(request_id))
             try:
-                return self._turn(session,text,previous,hybrid,strategy,start,end,trace,advance,evidence_filter_mode)
+                self.store.guard_request(request_id)
+                result=self._turn(session,text,previous,hybrid,strategy,start,end,trace,advance,evidence_filter_mode)
+                saved=self.store.request_info(request_id)
+                if saved['status']!='completed' or saved['epoch']!=self.store.epoch():
+                    raise RuntimeError('本轮回复已失效，请重新提问。')
+                result.update(request_id=request_id,user_message_id=saved['user_message_id'],
+                              answer_message_id=saved['answer_message_id'],epoch=saved['epoch'])
+                return result
             except Exception as exc:
+                self.store.fail_request(request_id)
                 trace['error_type']=type(exc).__name__
                 trace.update(error_stage=stage,error_message=str(exc)[:500])
                 trace['stage_times'].append(dict(stage=stage,ms=round((time.perf_counter()-stage_start)*1000,2)))
-                self.store.log_metrics(session,{'answer_mode':'error','total_ms':round((time.perf_counter()-began)*1000,2),
-                    'error_stage':stage},trace if self.store.epoch()==epoch else None)
+                self.store.log_metrics(session,{'request_id':request_id,'answer_mode':'error','total_ms':round((time.perf_counter()-began)*1000,2),
+                    'error_stage':stage},trace,trace_epoch=epoch)
                 raise
             finally:
                 model_calls.reset(token)
                 turn_clock.reset(clock_token)
+                active_request.reset(request_token)
+                before_model_use.reset(guard_token)
 
-    def _confirm_pending(self,session,text,trace):
-        pending=self.store.pending_changes(session)
+    def _confirm_pending(self,session,text,trace,*,publish=True,progress=None):
+        rid=trace['request_id']
+        uid=trace['user_message_id']
+        pending=self.store.pending_changes(session,rid)
         if not pending:
             return None
         phrase=re.sub(r'[\s，,。.!！]','',text)
@@ -78,69 +122,78 @@ class Engine:
         decline=phrase in ('不','不是','不对','不是这个','不是这场','算了','先别改','先不用','不用了')
         if not accept and not decline:
             return None
+        self.store.request_phase(rid,'writing')
+        self.store.wait_for_prior_effects(rid,progress)
+        trace_epoch=self.store.epoch()
         choices=pending['choices']
         if explicit:
             choices=[c for c in choices if c['logical']==int(explicit[1])]
         if accept and len(choices)!=1:
             # An unqualified yes cannot choose between multiple outstanding actions.
             question='你想确认哪一项？请回复对应编号：'+'；'.join(f"M{c['logical']} {c['title']}" for c in pending['choices'])
-            receipts,_=self.store.commit(session,text,[])
-            uid=self.store.db.execute('SELECT MAX(id) FROM messages WHERE session=?',(session,)).fetchone()[0]
-            self.store.add_answer(session,question,user_message=uid,choices=pending['choices'],choice_source=pending['source_id'])
-            metrics=dict(answer_mode='confirmation',answer_usage={},answer_ms=0,manager_calls=0)
-            self.store.log_metrics(session,metrics,dict(trace,answer=question))
-            return dict(answer=question,memories=[],ids=[],receipts=receipts,messages=[],metrics=metrics,mutated=False,epoch=self.store.epoch())
+            receipts,_=self.store.commit(session,text,[],source_message=uid,request_id=rid)
+            metrics=dict(request_id=rid,answer_mode='confirmation',answer_usage={},answer_ms=0,manager_calls=0)
+            if publish:
+                self.store.add_answer(session,question,user_message=uid,choices=pending['choices'],choice_source=pending['source_id'],
+                                      request_id=rid,metrics=metrics,trace=dict(trace,answer=question),trace_epoch=trace_epoch)
+            return dict(answer=question,memories=[],ids=[],receipts=receipts,messages=[],metrics=metrics,mutated=False,
+                        pending_choices=pending['choices'],choice_source=pending['source_id'])
         mutated=False
         if decline:
-            receipts,_=self.store.commit(session,text,[])
+            receipts,_=self.store.commit(session,text,[],source_message=uid,request_id=rid)
             result='好，这次先不改。'
         else:
             op=choices[0]['op']
             try:
-                receipts,mutated=self.store.commit(session,text,[op],confirmation=pending)
+                receipts,mutated=self.store.commit(session,text,[op],confirmation=pending,source_message=uid,request_id=rid)
             except ValueError:
-                receipts,_=self.store.commit(session,text,[])
+                receipts,_=self.store.commit(session,text,[],source_message=uid,request_id=rid)
                 result='这项记录已经变了，我先保留现状。你想改的是哪一项？'
             else:
                 verb={'cancelled':'已取消','written':'已标记写完','submitted':'已标记提交','completed':'已标记完成'}.get(op.get('status'),'已更新')
                 result=f"{choices[0]['title']}，{verb}。"
-        user_id=self.store.db.execute("SELECT MAX(id) FROM messages WHERE session=? AND role='user'",(session,)).fetchone()[0]
         written=[r['id'] for r in receipts if r['action'] in ('PLAN_STATUS','REPLACEMENT')]
-        self.store.add_answer(session,result,written,(),user_id,'本轮处理上轮确认。')
-        metrics=dict(answer_mode='confirmation',answer_usage={},answer_ms=0,manager_calls=0)
+        metrics=dict(request_id=rid,answer_mode='confirmation',answer_usage={},answer_ms=0,manager_calls=0)
         trace.update(receipts=receipts,answer=result)
-        self.store.log_metrics(session,metrics,None if mutated else trace)
+        if publish:
+            self.store.add_answer(session,result,written,(),uid,'本轮处理上轮确认。',request_id=rid,
+                                  metrics=metrics,trace=None if mutated else trace,trace_epoch=trace_epoch)
         return dict(answer=result,memories=[],ids=[],receipts=receipts,messages=[],metrics=metrics,mutated=mutated,epoch=self.store.epoch())
 
     def _turn(self,session,text,previous,hybrid,strategy,start,end,trace,progress,evidence_filter_mode=None):
         if not text.strip() or len(text)>6000:
             raise ValueError('请输入 1～6000 字符。')
         began = time.perf_counter()
-        with self.store.lock:
+        with self._execution:
+            rid,user_message=trace['request_id'],trace['user_message_id']
             self.store.expire()
-            resolved=self._confirm_pending(session,text,trace)
+            confirmation=None
+            decomposition=None
+            resolved=self._confirm_pending(session,text,trace,progress=progress)
             if resolved is not None:
                 return resolved
             # An explicit standalone confirmation can precede a fresh question.
             # Keep the original transactional binding and check the remainder is
             # independent before accepting any change.
-            if self.store.pending_changes(session):
+            if self.store.pending_changes(session,rid):
                 pair=re.fullmatch(r'((?:确认|确定|对|是的|对的|没错|就是这个|不是这个|算了|(?:确认)?[Mm]\d+))[，,。！!；;\n]+\s*(.+)',text,re.S)
                 if pair and not re.match(r'但|不过|除非|如果|前提|先别|先不',pair[2]):
-                    tail_items,_=self.client.decompose(pair[2],self.store.planning_history(session),self.store.language_habits())
+                    tail_items,tail_metric=self.client.decompose(pair[2],self.store.planning_history(session,before_user_id=user_message),self.store.language_habits())
                     if tail_items and all(i['kind']=='query' and not i.get('depends_on') for i in tail_items):
-                        confirmation=self._confirm_pending(session,pair[1],dict(trace))
+                        confirmation=self._confirm_pending(session,pair[1],dict(trace),publish=False,progress=progress)
                         if confirmation is not None:
-                            # Both are durable turns. The response to this request includes both receipts.
-                            remaining=self._turn(session,pair[2],(),hybrid,strategy,start,end,trace,progress,evidence_filter_mode)
-                            remaining['answer']=confirmation['answer']+'\n\n'+remaining['answer']
-                            remaining['receipts']=confirmation['receipts']+remaining['receipts']
-                            remaining['mutated'] |= confirmation['mutated']
-                            return remaining
-            history = self.store.planning_history(session)
-            all_rows = self.store.memories()
+                            text=pair[2]
+                            previous=()
+                            decomposition=(tail_items,tail_metric)
+            history = self.store.planning_history(session,before_user_id=user_message)
             progress('意图助手 · 拆解请求')
-            items, split_metric = self.client.decompose(text,history,self.store.language_habits())
+            items, split_metric = decomposition or self.client.decompose(text,history,self.store.language_habits())
+            readonly=bool(items) and all(i.get('kind') in ('query','chat') for i in items)
+            self.store.request_phase(rid,'readonly' if readonly else 'writing')
+            self.store.wait_for_prior_effects(rid,progress)
+            history=self.store.planning_history(session,before_user_id=user_message)
+            planning_revision=self.store.revision()
+            all_rows = self.store.memories()
             trace['intent_items'] = [i.copy() for i in items]
             item_map = {item['id']:item for item in items}
             progress('检索模块 · 准备管理候选')
@@ -378,7 +431,10 @@ class Engine:
                         immediate.append(standalone_episode(op,refs))
                 operations = immediate
             progress('记忆与事务模块 · 提交本轮操作')
-            receipts, mutated = self.store.commit(session,text,operations,independent_tasks=bool(queries or len(items)>1))
+            receipts, mutated = self.store.commit(session,text,operations,independent_tasks=bool(queries or len(items)>1),
+                source_message=user_message,request_id=rid,planning_revision=planning_revision)
+            if not deferred:
+                self.store.request_phase(rid,'ready')
             if mutated:
                 # Keep counts, never carry old text, memory IDs or raw excerpts across the privacy boundary.
                 trail=[dict(stage=s['stage'].split(' · ')[0],count=s['count'],ids=[],summary='维护前的来源快照已清理') for s in trail]
@@ -388,7 +444,6 @@ class Engine:
             fulfilled.update(saved_assertions)
             fulfilled.update(r['intent_id'] for r in receipts if r.get('intent_id') and
                              r['action'] in ('TASK_CREATE','TASK_MOVE','TASK_CANCEL','TASK_LIST'))
-            user_message=self.store.db.execute("SELECT id FROM messages WHERE session=? AND role='user' ORDER BY id DESC LIMIT 1",(session,)).fetchone()[0]
             # Verify conditional memory writes before executing reads that depend
             # on them. The expected revision is checked inside the write transaction.
             intent_order={item['id']:n for n,item in enumerate(items)}
@@ -443,7 +498,7 @@ class Engine:
                         # was filled by the prerequisite earlier in this turn.
                         if op['action']=='ADD' and self.store.validate([prepared],text)[0]['action']!='ADD':
                             raise ValueError('该属性已有不同记录')
-                        extra,changed=self.store.commit(session,text,[prepared],source_message=user_message,expected_revision=stamp)
+                        extra,changed=self.store.commit(session,text,[prepared],source_message=user_message,expected_revision=stamp,request_id=rid)
                     except ValueError:
                         valid=False
                     else:
@@ -528,6 +583,7 @@ class Engine:
                     progress('事务模块 · 核验前提并处理依赖操作')
                     receipts.append(apply_after_lookup(self.store,session,op,item_map[op['intent_id']]['depends_on'],
                         reports if queries else {},search_metrics.get('steps',[])))
+                self.store.request_phase(rid,'ready')
                 steps=search_metrics.get('steps',[])
                 # Advisory sources join only after structured execution and action
                 # preconditions. They must never count as matched collection members.
@@ -893,6 +949,11 @@ class Engine:
                     result += f'\n\n方便说说你和{topic}现在是什么关系吗？'
                 if self.store.epoch()!=answer_epoch:
                     raise RuntimeError('检索期间证据已更新，请重试。')
+                if confirmation is not None:
+                    result=confirmation['answer']+'\n\n'+result
+                    receipts=confirmation['receipts']+receipts
+                    mutated |= confirmation['mutated']
+                    trace['receipts']=receipts
                 written=[r['id'] for r in receipts if r['action'] in ('ADD','REPLACEMENT','PLAN_STATUS','DEDUP')]
                 cited=reps.citation_ids(result,[item for item,_ in evidence])
                 cited=list(dict.fromkeys(cited+[c['op']['target_id'] for c in choices]))
@@ -910,10 +971,8 @@ class Engine:
                     delivery.update(actual_tiers)
                     search_metrics.update(answer_evidence_count=len(actual_tiers['answer_evidence']),
                                           supporting_context_count=len(actual_tiers['supporting_context']))
-                self.store.add_answer(session,result,written,cited,user_message,recall_summary(search_metrics,len(selected)),
-                    [i['goal'] for i in items] if not mutated else None,topic,delivery,choices if not mutated else ())
                 trace.update(written=written,cited=cited,evidence_ids=sent_ids)
-                metrics = {'total_ms':round((time.perf_counter()-began)*1000,2),
+                metrics = {'request_id':rid,'total_ms':round((time.perf_counter()-began)*1000,2),
                     'intent_ms':split_metric.get('model_ms',0),'intent_usage':split_metric.get('usage',{}),
                     'manager_calls':len(managers),'manager_ms':sum(m.get('model_ms',0) for m in managers),
                     'manager_input_chars':sum(m.get('input_chars',0) for m in managers),
@@ -923,9 +982,13 @@ class Engine:
                     'manager_usage':[m.get('usage',{}) for m in managers], 'answer_usage':answer_metric.get('usage',{}),
                     **{k:v for k,v in search_metrics.items() if k not in ('steps','followups')}}
                 trace.update(answer=result,answer_messages=[] if 'skipped' in answer_metric else messages)
-                self.store.log_metrics(session,metrics,trace if self.store.epoch()==trace_epoch and not mutated else None)
                 if intent:
                     metrics['retrieval_intent']=intent
+                pending_choices=choices or (confirmation or {}).get('pending_choices',())
+                self.store.add_answer(session,result,written,cited,user_message,recall_summary(search_metrics,len(selected)),
+                    [i['goal'] for i in items] if not mutated else None,topic,delivery,pending_choices if not mutated else (),
+                    (confirmation or {}).get('choice_source'),request_id=rid,metrics=metrics,
+                    trace=None if mutated else trace,trace_epoch=trace_epoch)
                 return {'answer':result,'memories':[item for item,_ in evidence], 'ids':[item['id'] for item,_ in evidence],
                         **({'evidence_tiers':actual_tiers} if tiers is not None else {}),
                         'receipts':receipts,'messages':messages,'metrics':metrics,'mutated':mutated,'epoch':self.store.epoch()}

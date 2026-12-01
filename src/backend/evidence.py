@@ -1,8 +1,11 @@
 """Run a validated plan and bounded follow-ups under the original access and filter scope."""
 from copy import deepcopy
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 import json
 from functools import lru_cache
 import re
+import time
 from . import representations as reps
 from .query_plan import execute,parse_plan,entity_terms,mentions_entity
 from .retrieval import source_retrieval_enabled
@@ -243,6 +246,9 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
             except (ValueError,RuntimeError):
                 break
             with store.db:
+                from .models import active_request
+                store.db.execute('BEGIN IMMEDIATE')
+                store.guard_request(active_request.get(),inside_transaction=True)
                 changed=False
                 for d in derived:
                     if not isinstance(d,dict) or d.get('id') not in allowed:continue
@@ -349,32 +355,106 @@ def run_queries(store, index, client, queries, hybrid, previous, anchor, start, 
     raw_ids, strong_ids = set(), set()
     source_reasons={}
     full_ids=set()
-    for query in queries:
+    from .models import active_request, before_model_use, model_calls
+    from .retrieval import Index
+    request_id=active_request.get()
+    def execute_query(query,db,idx,model,notify):
         key = query['intent_id']
-        if query.get('invalid'):
-            field=query['invalid']
-            reports[key]=dict(action='QUERY_RESULT',intent_id=key,answer_status='unsupported',coverage='unknown',
-                stop_reason='unsupported_'+field,coverage_reasons=['查询计划未通过字段校验'],missing_facts=[field])
-            continue
         original=items[key]['quote']
         mode=source_mode(original)
         plan = dict(query['plan'], _current_message=message, evidence_detail='raw' if mode else 'facts',
                     subqueries=[dict(s,evidence_detail='raw' if mode else 'facts') for s in query['plan']['subqueries']])
 
-        depends = items[key].get('depends_on', [])
-        if any(d not in fulfilled and (d not in reports or reports[d]['answer_status'] != 'found' or reports[d]['coverage']!='complete') for d in depends):
-            reports[key] = dict(action='QUERY_RESULT', intent_id=key, answer_status='unknown',
-                                coverage='partial', coverage_reasons=['查询前提未核验'], stop_reason='dependency')
-            continue
-        progress('检索模块 · 执行查询计划')
+        notify('检索模块 · 执行查询计划')
         # Preserve the user's discriminating words even when the manager paraphrases or translates.
         lookup=original if original.strip() else query['query']
         plan['_reformulation']=query['query']
         if source_retrieval_enabled():
             plan['_perspectives'] = list(query.get('perspectives', ()))
-        selected, metrics, report = run(store,index,client,plan,lookup,hybrid,previous,anchor,start,end,progress)
+        selected, metrics, report = run(db,idx,model,plan,lookup,hybrid,previous,anchor,start,end,notify)
         report['intent_id'] = key
-        reports[key] = report
+        return selected,metrics,report
+
+    def isolated(query):
+        db=store.fork()
+        worker=client.fork()
+        guard=before_model_use.set(lambda:db.guard_request(request_id))
+        parent_audit=model_calls.get()
+        calls=[]
+        audit_token=model_calls.set(calls if parent_audit is not None else None)
+        stage_times=[]
+        last=None
+        stamp=time.perf_counter()
+        def mark(stage):
+            nonlocal last,stamp
+            now=time.perf_counter()
+            if last is not None:
+                stage_times.append(dict(stage=last,ms=round((now-stamp)*1000,2)))
+            last,stamp=stage,now
+        try:
+            db.guard_request(request_id)
+            outcome=execute_query(query,db,Index(db,index.model,index.embedder),worker,mark)
+            mark(None)
+            db.guard_request(request_id)
+            return outcome,stage_times
+        finally:
+            before_model_use.reset(guard)
+            model_calls.reset(audit_token)
+            if parent_audit is not None:
+                parent_audit.extend(dict(c,query_intent_id=query['intent_id']) for c in calls)
+            worker.session.close()
+            db.close()
+
+    pending={q['intent_id']:q for q in queries}
+    outcomes={}
+    timings={}
+    while pending:
+        ready=[]
+        # In synchronous compatibility calls retain the original evaluation order.
+        waiting_at_start=set(pending)
+        current=list(pending.values()) if request_id else [next(iter(pending.values()))]
+        for query in current:
+            key=query['intent_id']
+            deps=[d for d in items[key].get('depends_on',[]) if d not in fulfilled]
+            if query.get('invalid'):
+                field=query['invalid']
+                reports[key]=dict(action='QUERY_RESULT',intent_id=key,answer_status='unsupported',coverage='unknown',
+                    stop_reason='unsupported_'+field,coverage_reasons=['查询计划未通过字段校验'],missing_facts=[field])
+            elif request_id and any(d in waiting_at_start for d in deps):
+                continue
+            elif any(d not in reports or reports[d]['answer_status']!='found' or reports[d]['coverage']!='complete' for d in deps):
+                reports[key]=dict(action='QUERY_RESULT',intent_id=key,answer_status='unknown',
+                    coverage='partial',coverage_reasons=['查询前提未核验'],stop_reason='dependency')
+            else:
+                ready.append(query)
+            del pending[key]
+        if not ready:
+            if pending and all(q['intent_id'] in pending for q in current):
+                raise ValueError('查询计划包含循环依赖')
+            continue
+        if len(ready)>1:
+            progress(f'检索模块 · 并行执行 {len(ready)} 项独立查询')
+            # Every lane gets its own Context and SQLite/HTTP handles. Results
+            # are joined in plan order, independently of completion order.
+            with ThreadPoolExecutor(max_workers=min(4,len(ready)),thread_name_prefix='memory-query') as pool:
+                futures=[pool.submit(copy_context().run,isolated,q) for q in ready]
+                for q,future in zip(ready,futures):
+                    key=q['intent_id']
+                    outcomes[key],timings[key]=future.result()
+                    reports[key]=outcomes[key][2]
+        else:
+            q=ready[0]
+            key=q['intent_id']
+            outcomes[key]=execute_query(q,store,index,client,progress)
+            reports[key]=outcomes[key][2]
+
+    reports={q['intent_id']:reports[q['intent_id']] for q in queries}
+    for query in queries:
+        key=query['intent_id']
+        if key not in outcomes:
+            continue
+        selected,metrics,_=outcomes[key]
+        mode=source_mode(items[key]['quote'])
         for row in selected:
             mid=row['id']
             prior=rows.get(mid,{})
@@ -402,6 +482,8 @@ def run_queries(store, index, client, queries, hybrid, previous, anchor, start, 
     stats.update(selection=stats.get('selection','structured'), steps=steps,
                  fallback_ids=sorted(set(rows)-strong_ids), raw_ids=sorted(raw_ids),full_ids=sorted(full_ids),source_reasons=source_reasons)
     stats['blocked_plans']=sum(r['answer_status']=='unsupported' for r in reports.values())
+    if timings:
+        stats['parallel_query_stages']=timings
     return list(rows.values()), stats, reports
 
 

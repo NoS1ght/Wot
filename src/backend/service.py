@@ -2,11 +2,15 @@
 import hashlib
 import json
 import os
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from uuid import uuid4
 
 from . import derive_queue, models, representations, store as storage
 from .engine import Engine
-from .retrieval import ORIGINAL_BGE
+from .retrieval import ORIGINAL_BGE, QWEN_MODEL
 from .scheduler import start_worker
 from .secretary import describe, profile, tasks
 
@@ -30,9 +34,12 @@ class SecretaryService:
         root = Path(runtime)
         self._store = storage.Store(root / 'data' / 'live.sqlite3', root / 'logs' / 'turns.sqlite3')
         settings = models.config()
-        client = models.Client(settings)
-        self._engine = Engine(self._store, client)
-        self._comparison_engine = Engine(self._store, client, settings.get('BGE_MODEL') or ORIGINAL_BGE)
+        self._settings = settings
+        self._pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-turn')
+        self._jobs_lock = threading.Lock()
+        self._active = {}
+        self._latest = {}
+        self._errors = {}
         self._worker = None
         self._derivations = None
         if settings.get('MANAGER_MODEL') and settings.get('MANAGER_BASE_URL'):
@@ -50,15 +57,108 @@ class SecretaryService:
         with self._store.lock:
             return self._store.sessions()
 
-    def turn(self, *args, original_retrieval=False, **kwargs):
-        engine = self._comparison_engine if original_retrieval else self._engine
+    def _execute_turn(self,args,options,original):
+        model=(self._settings.get('BGE_MODEL') or ORIGINAL_BGE) if original else QWEN_MODEL
+        with closing(self._store.fork()) as store:
+            client=models.Client(self._settings)
+            try:
+                return Engine(store,client,model).turn(*args,**options)
+            finally:
+                client.session.close()
+
+    def turn(self,*args,original_retrieval=False,**kwargs):
+        kwargs.setdefault('request_id',uuid4().hex)
         try:
-            return engine.turn(*args, **kwargs)
+            return self._execute_turn(args,kwargs,original_retrieval)
         finally:
-            self._store.schedule_review()
-            if self._derivations:
-                self._derivations.wake()
-            self.pending_tasks()
+            self._after_turn()
+
+    def _after_turn(self):
+        self._store.schedule_review()
+        if self._derivations:
+            self._derivations.wake()
+        self.pending_tasks()
+
+    def submit_turn(self,session,text,previous=(),hybrid=True,*,request_id,original_retrieval=False,**options):
+        """Persist the input in submission order, then release the UI thread."""
+        if not isinstance(text,str) or not text.strip() or len(text)>6000:
+            raise ValueError('请输入 1～6000 字符。')
+        if not isinstance(request_id,str) or not request_id.strip():
+            raise ValueError('消息缺少请求编号。')
+        with self._store.lock:
+            self._store.recover_abandoned(session)
+            req=self._store.reserve_request(session,request_id,text)
+            with self._jobs_lock:
+                if not req['created'] or req['status']!='queued' or request_id in self._active:
+                    return request_id
+                self._active[request_id]='等待处理'
+            try:
+                self._pool.submit(self._run_request,session,request_id,text,tuple(previous or ()),
+                                  hybrid,original_retrieval,dict(options),req['epoch'])
+            except RuntimeError:
+                self._mark_failed(request_id)
+                with self._jobs_lock:
+                    self._active.pop(request_id,None)
+                raise
+        return request_id
+
+    def _mark_failed(self,request_id):
+        self._store.fail_request(request_id)
+
+    def _run_request(self,session,rid,text,previous,hybrid,original,options,epoch):
+        def progress(stage):
+            with self._jobs_lock:
+                self._active[rid]=stage
+        try:
+            options.update(request_id=rid,progress=progress)
+            result=self._execute_turn((session,text,previous,hybrid),options,original)
+            with self._store.lock:
+                if result['epoch']==self._store.epoch():
+                    # The latest input owns the front-end continuity, even if an
+                    # older model call happens to finish afterwards.
+                    if result['mutated']:
+                        result=dict(result,messages=[],memories=[])
+                    with self._jobs_lock:
+                        prior=self._latest.get(session)
+                        if not prior or prior['user_message_id']<=result['user_message_id']:
+                            self._latest[session]=result
+        except Exception as exc:
+            self._mark_failed(rid)
+            with self._jobs_lock:
+                self._errors[rid]=(epoch,str(exc))
+        finally:
+            try:
+                self._after_turn()
+            finally:
+                with self._jobs_lock:
+                    self._active.pop(rid,None)
+
+    def close(self):
+        self._pool.shutdown(wait=True)
+        self._store.close()
+
+    def turn_result(self,session,request_id):
+        with self._store.lock:
+            self._store.expire()
+            epoch=self._store.epoch()
+            req=self._store.request_info(request_id)
+            if not req or req['session']!=session or req['status']!='completed':
+                return None
+            with self._jobs_lock:
+                cached=self._latest.get(session)
+                if cached and cached.get('request_id')==request_id and cached['epoch']==epoch:
+                    return cached
+            if req['epoch']!=epoch:
+                return None
+            row=self._store.db.execute("""SELECT t.metrics,c.trace FROM logs.turns t
+                JOIN logs.turn_context c ON c.turn_id=t.id WHERE t.session=?
+                AND json_extract(c.trace,'$.request_id')=? ORDER BY t.id DESC LIMIT 1""",(session,request_id)).fetchone()
+            if row is None:
+                return None
+            trace=json.loads(row['trace'])
+            return dict(request_id=request_id,user_message_id=req['user_message_id'],answer_message_id=req['answer_message_id'],
+                        answer=trace.get('answer',''),ids=trace.get('evidence_ids',[]),receipts=trace.get('receipts',[]),
+                        metrics=json.loads(row['metrics']),messages=trace.get('answer_messages',[]),mutated=False,epoch=epoch)
 
     def pending_tasks(self):
         with self._store.lock:
@@ -138,28 +238,80 @@ class SecretaryService:
                 self._derivations.wake()
 
     def history(self, session):
+        return self.chat_view(session)[0]
+
+    def _decorate_history(self,session,history):
+        for message in history:
+            mid=message['id']
+            message['session'] = session
+            summary=self._store.db.execute('SELECT summary FROM logs.recall_summaries WHERE message_id=?',(mid,)).fetchone()
+            if summary:
+                message['recall']=summary[0]
+            details=self._store.db.execute('SELECT details FROM logs.intent_details WHERE message_id=?',(mid,)).fetchone()
+            if details:
+                message['intents']=json.loads(details[0])
+            saved=self._store.db.execute('SELECT detail FROM logs.bubble_retrieval WHERE message_id=?',(mid,)).fetchone()
+            bound=message.get('request_id')
+            trail=json.loads(saved[0]) if saved else (None if bound else self._legacy_trail(message))
+            if trail:
+                for step in trail['steps']:
+                    step['labels']=[label for _,label,_ in self._summaries(step['ids'])]
+                trail['evidence']=self._summaries(trail['sent'])
+                message['retrieval']=trail
+            if bound:
+                row=self._store.db.execute('SELECT written,cited FROM bubble_details WHERE message_id=?',(mid,)).fetchone()
+                record={k:json.loads(row[k]) for k in ('written','cited')} if row else None
+            else:
+                record=representations.bubble_record(self._store.db,message)
+            if record is not None:
+                message['details']={key:self._summaries(ids) for key,ids in record.items()}
+        return history
+
+    def chat_view(self,session):
+        """Read user/answer pairs and stage information using explicit message IDs."""
         with self._store.lock:
             self._store.expire()
-            history = self._store.history(session, 40)
-            for message in history:
-                message['session'] = session
-                summary = self._store.db.execute('SELECT summary FROM logs.recall_summaries WHERE message_id=?', (message['id'],)).fetchone()
-                if summary:
-                    message['recall'] = summary[0]
-                details = self._store.db.execute('SELECT details FROM logs.intent_details WHERE message_id=?',(message['id'],)).fetchone()
-                if details:
-                    message['intents'] = json.loads(details[0])
-                saved=self._store.db.execute('SELECT detail FROM logs.bubble_retrieval WHERE message_id=?',(message['id'],)).fetchone()
-                trail=json.loads(saved[0]) if saved else self._legacy_trail(message)
-                if trail:
-                    for step in trail['steps']:
-                        step['labels']=[label for _,label,_ in self._summaries(step['ids'])]
-                    trail['evidence']=self._summaries(trail['sent'])
-                    message['retrieval']=trail
-                record = representations.bubble_record(self._store.db, message)
-                if record is not None:
-                    message['details'] = {key: self._summaries(ids) for key, ids in record.items()}
-            return history
+            self._store.recover_abandoned(session)
+            with self._store.db:
+                self._store.db.execute('BEGIN')
+                epoch=self._store.epoch()
+                messages={msg['id']:msg for msg in self._store.history(session,40)}
+                floor=min(messages,default=0)
+                rows=self._store.db.execute("""SELECT r.request_id,r.status,r.epoch,r.publish_user,
+                    u.id AS user_id,u.usable AS visible,u.created_at AS submitted_at,
+                    CASE WHEN u.usable OR (r.status!='completed' AND r.publish_user AND r.epoch=?)
+                         THEN u.text END AS user_text,
+                    a.id AS answer_id FROM turn_requests r JOIN messages u ON u.id=r.user_message_id
+                    LEFT JOIN messages a ON a.id=r.answer_message_id AND a.usable=1
+                    WHERE r.session=? AND (u.id>=? OR a.id>=? OR r.status IN ('queued','running'))
+                    ORDER BY u.id""",(epoch,session,floor,floor)).fetchall()
+                jobs=[]
+                with self._jobs_lock:
+                    active=dict(self._active)
+                    self._errors={rid:data for rid,data in self._errors.items() if data[0]==epoch}
+                    self._latest={name:value for name,value in self._latest.items() if value['epoch']==epoch}
+                    errors=dict(self._errors)
+                for row in rows:
+                    rid=row['request_id']
+                    provisional=(row['status']!='completed' and row['publish_user'] and row['epoch']==epoch)
+                    for mid in (row['user_id'] if row['visible'] else None,row['answer_id']):
+                        if mid is None:
+                            continue
+                        if mid not in messages:
+                            msg=self._store.db.execute('SELECT id,role,text,created_at FROM messages WHERE id=? AND usable=1',(mid,)).fetchone()
+                            if msg:
+                                messages[mid]=dict(msg)
+                        if mid in messages:
+                            messages[mid]['request_id']=rid
+                    if not row['visible'] and not provisional:
+                        continue
+                    status={'completed':'done','failed':'error'}.get(row['status'],row['status'])
+                    error=errors.get(rid,(None,''))[1]
+                    jobs.append(dict(request_id=rid,user_id=row['user_id'],answer_id=row['answer_id'],
+                                     text=row['user_text'],submitted_at=row['submitted_at'],
+                                     status=status,stage=active.get(rid,''),error=error))
+                history=self._decorate_history(session,[messages[i] for i in sorted(messages)])
+        return history,jobs
 
     def _legacy_trail(self,message):
         """Older traces only expose candidate payloads and executed query steps."""

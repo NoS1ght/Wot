@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 from contextlib import contextmanager
 from contextvars import ContextVar
 from .representations import load_representations
@@ -22,6 +23,12 @@ BGE_QUERY_PREFIX = '为这个句子生成表示以用于检索相关文章：'
 _source_enabled = ContextVar('source_retrieval_enabled', default=False)
 SOURCE_CACHE_SUFFIX = '::source-summary-facts-v1'
 OBSERVATION_CACHE_SUFFIX = '::explicit-source-captions-v1'
+_model_locks = {}
+_model_registry = threading.Lock()
+
+
+class _IndexMoved(RuntimeError):
+    pass
 
 
 @contextmanager
@@ -107,14 +114,45 @@ class Index:
         self.bm25 = None
         self.matrix = None
         self._source_vectors = {}
+        self._state_lock = threading.RLock()
         self.counts = {'document_encodes':0,'query_encodes':0,'bm25_rebuilds':0}
 
     def _encode(self, texts):
-        embed = self.embedder or encoder(self.model, self.weights)
-        return np.asarray(embed.encode(texts, batch_size=4 if self.model == QWEN_MODEL else 32,
-                                      normalize_embeddings=True, show_progress_bar=False), dtype=np.float32)
+        options=dict(batch_size=4 if self.model == QWEN_MODEL else 32,normalize_embeddings=True,show_progress_bar=False)
+        if self.embedder is not None:
+            return np.asarray(self.embedder.encode(texts,**options),dtype=np.float32)
+        # The shared local encoder and its tokenizer mutate inference settings.
+        # Only this model call is serialized; no SQLite or UI lock is involved.
+        with _model_registry:
+            lock=_model_locks.setdefault((self.model,self.weights),threading.Lock())
+        with lock:
+            return np.asarray(encoder(self.model,self.weights).encode(texts,**options),dtype=np.float32)
+
+    @contextmanager
+    def _cache_transaction(self):
+        with self.store.lock,self.store.db:
+            self.store.db.execute('BEGIN IMMEDIATE')
+            if self.store.revision()!=self.revision:
+                raise _IndexMoved()
+            yield
+
+    def _stable(self, work, *args):
+        with self._state_lock:
+            for _ in range(3):
+                try:
+                    result=work(*args)
+                    self.store.expire()
+                    if self.revision==self.store.revision():
+                        return result
+                except _IndexMoved:
+                    pass
+                self.revision=-1
+            raise RuntimeError('检索期间记忆持续更新，请重试。')
 
     def sync(self, hybrid=True):
+        return self._stable(self._sync,hybrid)
+
+    def _sync(self, hybrid=True):
         self.store.expire()
         revision = self.store.revision()
         if revision != self.revision:
@@ -155,7 +193,7 @@ class Index:
         if missing:
             vectors = self._encode([r['index_text'] for r in missing])
             self.counts['document_encodes'] += len(missing)
-            with self.store.db:
+            with self._cache_transaction():
                 for row, vector in zip(missing, vectors):
                     blob = vector.tobytes()
                     self.store.db.execute('INSERT OR REPLACE INTO embeddings VALUES(?,?,?,?)',(row['id'],self.model,row['content_hash'],blob))
@@ -188,7 +226,7 @@ class Index:
             if vectors.shape!=(len(inputs),dimension) or not np.isfinite(vectors).all():
                 raise ValueError('来源检索表示的向量形状或数值无效')
         if pending or stale:
-            with self.store.db:
+            with self._cache_transaction():
                 for mid,content_hash,start,length in pending:
                     block = vectors[start:start+length]
                     self.store.db.execute('INSERT OR REPLACE INTO embeddings VALUES(?,?,?,?)',
@@ -284,10 +322,13 @@ class Index:
         return rrf, strengths, raw, signals
 
     def search(self, query, top_k=None, hybrid=True, kind=None, start=None, end=None, previous=(), require_dated=False, allowed_ids=None, preselected_ids=()):
+        return self._stable(self._search,query,top_k,hybrid,kind,start,end,previous,require_dated,allowed_ids,preselected_ids)
+
+    def _search(self, query, top_k, hybrid, kind, start, end, previous, require_dated, allowed_ids, preselected_ids):
         began = time.perf_counter()
         before = self.counts.copy()
-        with self.store.lock:
-            self.sync(hybrid)
+        with self._state_lock:
+            self._sync(hybrid)
             eligible = []
             for i,r in enumerate(self.rows):
                 if allowed_ids is not None and r['id'] not in allowed_ids:
