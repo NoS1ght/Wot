@@ -1,9 +1,9 @@
 :root {
-    --wot-ink: var(--text-color, #182c2d);
-    --wot-paper: var(--background-color, #fff);
-    --wot-accent: #12665b;
-    --wot-line: color-mix(in srgb, var(--wot-ink) 22%, var(--wot-paper));
-    --wot-surface: color-mix(in srgb, var(--wot-paper) 93%, #57958b);
+    --wot-ink: #20373e;
+    --wot-paper: #fbfdfe;
+    --wot-accent: #08778c;
+    --wot-line: #c3d8dd;
+    --wot-surface: #eff3f4; --wot-send: #c3eaf1; --wot-on-send: #082d37; --wot-halo: #e3f4f7;
 }
 .block-container {
     max-width: 52rem;
@@ -20,7 +20,7 @@ h1, h2, h3 { color: var(--wot-ink); letter-spacing: -.025em; }
 button[kind="primary"] { background: var(--wot-accent); border-color: var(--wot-accent); color: white; }
 [data-testid="stChatInput"] {
     border: 1px solid var(--wot-line);
-    border-radius: 1.25rem;
+    border-radius: 1.7rem;
 }
 [data-testid="stChatInput"]:focus-within { outline: 2px solid #368879; }
 [data-testid="stChatInput"] textarea::placeholder { font-size: 1rem; color: var(--wot-ink); }
@@ -35,7 +35,7 @@ button[kind="primary"] { background: var(--wot-accent); border-color: var(--wot-
 }
 [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
     margin-left: auto; margin-right: 0;
-    background: var(--wot-accent) !important; color: white;
+    background: var(--wot-send) !important; color: var(--wot-on-send);
     border-color: transparent;
     border-radius: 1.25rem 1.25rem .3rem 1.25rem !important;
 }
@@ -105,3 +105,19 @@ div[class*="st-key-turn_progress_"] { width: min(92%, 30rem); margin-left: auto;
         padding-bottom: 1.25rem;
     }
 }
+
+.stApp, [data-testid="stBottom"] > div { background: var(--wot-paper); color: var(--wot-ink); }
+.wot-hero {
+    position: relative; isolation: isolate; overflow: hidden; text-align: center;
+    background: radial-gradient(ellipse at 50% 22%, var(--wot-halo), transparent 72%);
+    padding: .5rem 0 1.4rem; border-bottom: 1px solid var(--wot-line);
+}
+.wot-hero svg { position: absolute; inset: 0; width: 100%; height: 80%; z-index: -1;
+    fill: none; stroke: var(--wot-accent); stroke-width: .65; opacity: .16; }
+.wot-hero img { width: 6.5rem; height: 6.5rem; object-fit: cover;
+    mask-image: radial-gradient(circle, black 32%, transparent 72%); }
+.wot-hero h1 { font: italic 3rem/1 Georgia, serif; padding: 0; margin: -.2rem 0 .45rem; }
+.wot-hero p { font-size: 1rem; color: var(--wot-ink); margin: 0; letter-spacing: .1em; }
+.wot-hero p::before { content: ""; display: inline-block; width: .4rem; height: .4rem;
+    border-radius: 50%; background: var(--wot-accent); vertical-align: middle; margin-right: .5rem; }
+[data-testid="stChatInputSubmitButton"] { border-radius: 50%; background: #287c8e; color: white; }

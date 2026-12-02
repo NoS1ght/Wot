@@ -1,4 +1,5 @@
 """Wot v3 的 Streamlit 页面。"""
+import base64
 import json
 import math
 import sys
@@ -41,6 +42,22 @@ def switch_session():
 def new_session():
     st.session_state['picker'] = uuid.uuid4().hex[:10]
     switch_session()
+
+
+@st.cache_data
+def portrait_url():
+    image = Path(__file__).with_name('wot-portrait.png').read_bytes()
+    return 'data:image/png;base64,' + base64.b64encode(image).decode('ascii')
+
+
+def render_header():
+    contours = ''.join(
+        f'<path d="M{-85+i*6} {73+i*6}C{26+i*4} {139+i*5},{97+i*3} {45+i*6},{102+i*4} -20 '
+        f'M{293+i*6} -22C{283+i*4} 29,{332+i*4} {37+i*4},462 {52+i*5}"/>'
+        for i in range(10))
+    st.html(f'<header class="wot-hero"><svg viewBox="0 0 432 150" preserveAspectRatio="none" '
+            f'aria-hidden="true">{contours}</svg><img src="{portrait_url()}" alt="">'
+            '<h1>Wot</h1><p>私人秘书</p></header>')
 
 
 def refresh_epoch(service):
@@ -497,7 +514,7 @@ def main():
                 if record:
                     st.json(record,expanded=False)
     else:
-        st.title('Wot')
+        render_header()
         if missing:
             st.warning('请在 .env 或环境变量中配置 '+ '、'.join(missing)+' 后发送消息。')
         chat_history(service, current)
