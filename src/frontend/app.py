@@ -1,4 +1,4 @@
-"""简序 v3 的 Streamlit 页面。"""
+"""Wot v3 的 Streamlit 页面。"""
 import json
 import math
 import sys
@@ -16,7 +16,7 @@ from v3.src.backend.service import SecretaryService, configuration
 
 MEMORY_CHECK_NOTICE = '我正在查询实际记忆，看看有没有更新'
 
-st.set_page_config(page_title='简序 · 私人秘书',page_icon='✦',layout='centered')
+st.set_page_config(page_title='Wot · 私人秘书',page_icon='💬',layout='wide')
 
 
 @st.cache_resource(max_entries=1)
@@ -32,7 +32,13 @@ def reset_context():
 
 def switch_session():
     st.session_state['session'] = st.session_state['picker']
+    st.session_state['page'] = '聊天'
     reset_context()
+
+
+def new_session():
+    st.session_state['picker'] = uuid.uuid4().hex[:10]
+    switch_session()
 
 
 def refresh_epoch(service):
@@ -90,14 +96,14 @@ def show_source(service,revision):
         st.info('这条来源已失效。')
         return
     if revision<0:
-        st.caption(f'原始片段 S{-revision}')
+        st.write(f'原始片段 S{-revision}')
     else:
-        st.caption(f"M{version['memory_id']} · 版本 {version['version']}")
+        st.write(f"M{version['memory_id']} · 版本 {version['version']}")
     for item in sources:
-        st.caption(f"会话 {item['session']} · 原始消息 #{item['message_id']} · {item['created_at']}")
+        st.write(f"会话 {item['session']} · 原始消息 #{item['message_id']} · {item['created_at']}")
         st.text(item['quote'])
         if item['text']!=item['quote']:
-            st.caption('完整原文')
+            st.write('完整原文')
             st.text(item['text'])
 
 
@@ -105,21 +111,21 @@ def bubble_details(service,message):
     row=message.get('details')
     with st.expander('本轮记忆',expanded=False):
         if message.get('intents'):
-            st.caption('本轮理解')
+            st.write('本轮理解')
             for goal in message['intents']:
                 st.text('· '+goal)
         if message.get('recall'):
-            st.caption(message['recall'])
+            st.write(message['recall'])
         trail=message.get('retrieval')
         if trail:
-            st.caption('本轮检索过程')
+            st.write('本轮检索过程')
             for n,step in enumerate(trail['steps'],1):
                 st.text(f"{n}. {step['stage']} · {step['count']} 条")
                 if step.get('labels'):
-                    st.caption('、'.join(step['labels']))
+                    st.write('、'.join(step['labels']))
                 if step.get('summary'):
-                    st.caption(step['summary'])
-            st.caption('实际送入回答模型的证据')
+                    st.write(step['summary'])
+            st.write('实际送入回答模型的证据')
             grouped='answer_evidence' in trail and 'supporting_context' in trail
             sections=[(None,trail['evidence'])]
             if grouped:
@@ -128,18 +134,18 @@ def bubble_details(service,message):
                           ('辅助背景',[e for e in trail['evidence'] if e[0] not in core])]
             for title,entries in sections:
                 if title:
-                    st.caption(f'{title} · {len(entries)} 条')
+                    st.write(f'{title} · {len(entries)} 条')
                 for revision,label,summary in entries:
                     if st.button(label,key=f"sent_{message['id']}_{revision}"):
                         show_source(service,revision)
                     st.write(summary)
             if not grouped and not trail['evidence']:
-                st.caption('无')
+                st.write('无')
         if not row:
-            st.caption('这条消息没有可用的逐轮记录。')
+            st.write('这条消息没有可用的逐轮记录。')
             return
         for field,label in [('written','本轮记住'),('cited','回复引用')]:
-            st.caption(label)
+            st.write(label)
             for revision, ref, summary in row[field]:
                 cols=st.columns([1,4])
                 with cols[0]:
@@ -147,7 +153,7 @@ def bubble_details(service,message):
                         show_source(service,revision)
                 cols[1].write(summary)
             if not row[field]:
-                st.caption('无可显示条目')
+                st.write('无可显示条目')
 
 
 def chat_groups(history, jobs):
@@ -179,7 +185,7 @@ def chat_groups(history, jobs):
 def render_message(service, message, show_details=True, reply_to=None):
     with st.chat_message(message['role']):
         if reply_to:
-            st.caption(reply_to)
+            st.write(reply_to)
         st.write(message['text'])
         if show_details:
             bubble_details(service, message)
@@ -197,7 +203,7 @@ def render_progress(job):
         time_label = '预计剩余时间 · 暂无估算'
     else:
         time_label = f'预计剩余约 {math.ceil(eta)} 秒'
-    if state in ('queued', 'running') and job.get('eta_basis'):
+    if eta is None and state in ('queued', 'running') and job.get('eta_basis'):
         time_label += f"（{job['eta_basis']}）"
     stage = job.get('stage') or {'queued':'等待处理', 'running':'正在处理', 'done':'已完成',
                                  'error':'处理已停止'}.get(state, '')
@@ -240,20 +246,20 @@ def render_preview(service, session, job, visible_requests):
     if preview or question:
         with st.chat_message('assistant'):
             if preview:
-                st.caption('初步回答')
+                st.write('初步回答')
                 st.write(preview)
             if job['status'] in ('queued', 'running'):
-                st.caption(MEMORY_CHECK_NOTICE)
+                st.write(MEMORY_CHECK_NOTICE)
             elif job['status'] == 'done':
-                st.caption(f'初答时提示「{MEMORY_CHECK_NOTICE}」 · 核查已完成')
+                st.write('记忆核查已完成。')
             if question:
                 st.write(question)
     for item in clarifications:
         if item.get('followup_id') in visible_requests:
-            st.caption('已收到补充，后续答复会显示在补充消息下方。')
+            st.write('已收到补充，后续答复会显示在补充消息下方。')
             continue
         with st.chat_message('user'):
-            st.caption('对本轮问题的补充')
+            st.write('对本轮问题的补充')
             st.write(item['text'])
     if question and not clarifications and job['status'] in ('queued', 'running', 'done'):
         rid = job['request_id']
@@ -300,8 +306,13 @@ def chat_history(service, current):
             render_message(service, {'role':'user','text':job['text']}, show_details=False, reply_to=reply_to)
         experience = job.get('experience_enabled', 'stage_total' in job)
         if experience:
-            render_progress(job)
-            render_preview(service, current, job, questions)
+            if state == 'done':
+                with st.expander('查看初答与补充'):
+                    render_progress(job)
+                    render_preview(service, current, job, questions)
+            else:
+                render_progress(job)
+                render_preview(service, current, job, questions)
         if state == 'error':
             error = escape(job.get('error') or '这条消息处理失败。')
             st.markdown(f'<div class="request-state request-error" role="alert">{error}</div>',
@@ -323,36 +334,18 @@ def watch_privacy(service):
 
 def main():
     fingerprint, runtime, missing = configuration()
-    st.html('''<style>
-    .stApp {background:var(--background-color)}
-    [data-testid="stSidebar"] h2 {letter-spacing:.16em}
-    [data-testid="stChatInput"] {border:1px solid #79988888;border-radius:1.1rem}
-    [data-testid="stChatMessage"] {width:fit-content;max-width:88%;min-width:2.8rem;
-        padding:.62rem 1rem!important;margin:0 auto .45rem 0;border-radius:1.3rem 1.3rem 1.3rem .32rem!important;
-        background:#e8ebef!important;color:#20252b;overflow-wrap:anywhere}
-    [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) {
-        margin-left:auto!important;margin-right:0!important;background:#176bd5!important;color:white;
-        border-radius:1.3rem 1.3rem .32rem 1.3rem!important}
-    [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) * {color:inherit}
-    [data-testid^="stChatMessageAvatar"] {display:none}
-    [data-testid="stChatMessage"] p {line-height:1.55;color:inherit}
-    [data-stale="true"] {opacity:1!important;transition:none!important}
-    .request-state {display:flex;justify-content:flex-end;gap:.4rem;align-items:center;
-        margin:-.45rem .3rem .35rem auto;max-width:88%;font-size:.85rem;text-align:right;
-        color:var(--text-color);opacity:.8;overflow-wrap:anywhere}
-    .request-error {color:#b2412c;opacity:1}
-    div[class*="st-key-turn_progress_"] {width:min(88%,30rem);margin-left:auto;gap:.15rem}
-    .thinking-wheel {display:inline-block;flex-shrink:0;width:.8rem;height:.8rem;vertical-align:middle;
-        border:2px solid #8996a466;border-top-color:#47749f;border-radius:50%;animation:thinking .8s linear infinite}
-    @keyframes thinking {to {transform:rotate(360deg)}}
-    button[kind="primary"] {background:#35624e}
-    .block-container {max-width:49rem;padding-top:3.5rem}
-    h1 {font-family:Georgia,"Songti SC",serif;font-weight:500;letter-spacing:.04em}
-
-    [data-testid="stSidebar"] {border-right:1px solid #87998e44}
-    </style>''')
+    st.html('<style>' + Path(__file__).with_name('wot.css').read_text(encoding='utf-8') + '</style>')
+    service = get_service(fingerprint, runtime)
+    if 'session' not in st.session_state:
+        st.session_state['session'] = next(iter(service.sessions()),uuid.uuid4().hex[:10])
+        st.session_state['picker'] = st.session_state['session']
+        reset_context()
+    refresh_epoch(service)
+    current = st.session_state['session']
     with st.sidebar:
-        st.header('简序')
+        st.header('会话')
+        st.button('新建会话', use_container_width=True, on_click=new_session)
+        st.selectbox('会话',list(dict.fromkeys([current]+service.sessions())),key='picker',on_change=switch_session)
         page=st.session_state.setdefault('page','聊天')
         def nav(label):
             st.button(label,use_container_width=True,type='primary' if label==page else 'secondary',
@@ -370,7 +363,7 @@ def main():
                          'source':'按原文核验证据（实验）', 'fast':'快速筛选（同批候选）', 'all':'全部候选（对照）'}
         evidence_filter_mode = st.selectbox('送入回答的证据', list(filter_labels),
                                             format_func=filter_labels.get, key='evidence_filter_mode')
-        st.caption('分批筛选会调用管理模型核验证据；候选多时耗时会增加。')
+        st.write('分批筛选会调用管理模型核验证据；候选多时耗时会增加。')
         strategy = 'relevance'
         start = end = None
         if st.checkbox('按事件日期筛选'):
@@ -379,28 +372,13 @@ def main():
             if start>end:
                 st.error('开始日期不能晚于结束日期。')
                 st.stop()
-        st.caption('日期筛选检查事件范围，长期事实仍可入选。计划的月份范围不表示整月都在目的地。')
-    service = get_service(fingerprint, runtime)
-    if 'session' not in st.session_state:
-        st.session_state['session'] = next(iter(service.sessions()),uuid.uuid4().hex[:10])
-        st.session_state['picker'] = st.session_state['session']
-        reset_context()
-    refresh_epoch(service)
-    current = st.session_state['session']
-    with st.sidebar:
-        if st.button('新建会话',use_container_width=True):
-            current = uuid.uuid4().hex[:10]
-            st.session_state['session'] = current
-            st.session_state['picker'] = current
-            reset_context()
-            st.rerun()
-        st.selectbox('会话',list(dict.fromkeys([current]+service.sessions())),key='picker',on_change=switch_session)
+        st.write('日期筛选检查事件范围，长期事实仍可入选。计划的月份范围不表示整月都在目的地。')
     if page != '聊天':
         watch_privacy(service)
     pending = service.pending_tasks()
     if page=='已安排事务':
         st.title('已安排事务')
-        st.caption('按北京时间排列 · 到期后投递到创建提醒的会话')
+        st.write('按北京时间排列 · 到期后投递到创建提醒的会话')
         for task in pending:
             with st.container(border=True):
                 st.write(task['description'])
@@ -421,21 +399,21 @@ def main():
                 else:
                     st.error('请填写长期系统提示词。')
         st.subheader('从交流中学到的偏好')
-        st.caption('从你明确表达的沟通习惯中总结。在「记忆与来源」中可查看或撤销对应记忆。')
+        st.write('从你明确表达的沟通习惯中总结。在「记忆与来源」中可查看或撤销对应记忆。')
         for item in learned:
             st.write(f"· {item['summary']}　[M{item['id']}]")
         if not learned:
             st.write('尚无交流偏好。试着告诉我“以后回答简短一些”。')
     elif page=='记忆与来源':
         st.title(page)
-        st.caption('遗忘会移除原句重叠的记忆并隐藏原始整段；独立原句支持的事实保留。失效版本不再检索。')
+        st.write('遗忘会移除原句重叠的记忆并隐藏原始整段；独立原句支持的事实保留。失效版本不再检索。')
         with st.expander('空闲整理报告'):
             report = service.review_report()
             if not report:
-                st.caption('暂无待确认的关系线索。')
+                st.write('暂无待确认的关系线索。')
             for person,proofs in report:
                 st.text(f'与{person}有 {len(proofs)} 天的共同活动记录；关系待确认。')
-                st.caption(' · '.join(f'{day} [M{mid}]' for day,mid in proofs))
+                st.write(' · '.join(f'{day} [M{mid}]' for day,mid in proofs))
         kind = st.radio('显示类别',['全部','语义记忆','情景记忆'],horizontal=True)
         rows = service.memories()
         for row in rows:
@@ -447,19 +425,19 @@ def main():
                 st.write(row['text'])
                 if row.get('derivation_state'):
                     state = row['derivation_state']
-                    st.caption({'pending':'等待后台补提取', 'running':'正在补提取关键词与事实',
+                    st.write({'pending':'等待后台补提取', 'running':'正在补提取关键词与事实',
                                 'failed':'后台补提取失败，原文和已保存事实仍可查询'}[state])
                     if state == 'failed' and row['derivation_available'] and st.button(
                             '重试后台提取', key=f"derive_retry_{row['id']}"):
                         service.retry_derivation(row['id'])
                         st.rerun()
                 if row['agenda_status']:
-                    st.caption('日程状态：'+{'cancelled':'已取消','written':'已写完','completed':'已完成','submitted':'已提交'}[row['agenda_status']])
+                    st.write('日程状态：'+{'cancelled':'已取消','written':'已写完','completed':'已完成','submitted':'已提交'}[row['agenda_status']])
                 if row['related']:
-                    st.caption('同一主体及属性的其他记录：'+'、'.join(f'M{i}' for i in row['related']))
-                st.caption(f"事件范围：{row['event_start'] or '未指定'} ～ {row['event_end'] or '未指定'}；过期：{row['expires_at'] or '不自动过期'}")
+                    st.write('同一主体及属性的其他记录：'+'、'.join(f'M{i}' for i in row['related']))
+                st.write(f"事件范围：{row['event_start'] or '未指定'} ～ {row['event_end'] or '未指定'}；过期：{row['expires_at'] or '不自动过期'}")
                 for source in row['sources']:
-                    st.caption(f"原始消息 #{source['message_id']} · {source['created_at']} · 会话 {source['session']}")
+                    st.write(f"原始消息 #{source['message_id']} · {source['created_at']} · 会话 {source['session']}")
                     st.text(source['quote'])
                     if source['text'] != source['quote']:
                         st.text('原始片段：'+source['text'])
@@ -487,7 +465,7 @@ def main():
         if last:
             metrics = last['metrics']
             st.json(metrics)
-            st.caption('model_ms 为完整非流式调用耗时，不是首 token 延迟。input_chars 是字符数；真实 token 仅以 usage 为准。')
+            st.write('model_ms 为完整非流式调用耗时，不是首 token 延迟。input_chars 是字符数；真实 token 仅以 usage 为准。')
             usage = metrics['answer_usage']
             cached = (usage.get('prompt_tokens_details') or {}).get('cached_tokens')
             st.write('服务商报告的缓存 token：',cached if cached is not None else '未报告')
@@ -495,7 +473,7 @@ def main():
             if used:
                 st.write('发送给回答模型的记忆 ID：',last['ids'])
             else:
-                st.caption('本轮由程序生成回执，未向回答模型发送上下文。')
+                st.write('本轮由程序生成回执，未向回答模型发送上下文。')
             st.json(last['receipts'])
             if used:
                 st.code(json.dumps(last['messages'],ensure_ascii=False,indent=2),language='json')
@@ -510,7 +488,7 @@ def main():
                 if record:
                     st.json(record,expanded=False)
     else:
-        st.title('简序')
+        st.title('Wot')
         if missing:
             st.warning('请在 .env 或环境变量中配置 '+ '、'.join(missing)+' 后发送消息。')
         chat_history(service, current)

@@ -41,19 +41,19 @@ class ConcurrentInterfaceTests(unittest.TestCase):
             bars = [element.proto for element in app.get('progress')]
             self.assertEqual([bar.value for bar in bars], [25, 25, 0, 50])
             self.assertIn('约 6 秒', bars[0].text)
-            self.assertIn('同模型历史耗时', bars[0].text)
+            self.assertIn('同模型样本不足', bars[2].text)
             self.assertIn('暂无估算', bars[2].text)
             self.assertIn('2/4', bars[3].text)
             self.assertEqual([m.value for m in app.markdown if m.value.startswith(('原始请求', '初答', '具体日期'))],
                              ['原始请求a', '初答a', '具体日期a？', '原始请求b', '初答b', '具体日期b？'])
-            self.assertEqual(sum(c.value == '我正在查询实际记忆，看看有没有更新' for c in app.caption), 2)
+            self.assertEqual(sum(c.value == '我正在查询实际记忆，看看有没有更新' for c in app.markdown), 2)
 
             jobs[1].update(status='done', stage_index=4, stage='已完成', answer_id=3)
             history.append(dict(id=3, role='assistant', text='最终答复b', created_at=stamp, request_id='b'))
             app.run()
-            self.assertEqual(sum(c.value == '我正在查询实际记忆，看看有没有更新' for c in app.caption), 1)
-            self.assertIn('初答时提示「我正在查询实际记忆，看看有没有更新」 · 核查已完成',
-                          [c.value for c in app.caption])
+            self.assertEqual(sum(c.value == '我正在查询实际记忆，看看有没有更新' for c in app.markdown), 1)
+            self.assertIn('记忆核查已完成。',
+                          [c.value for c in app.markdown])
             self.assertFalse(app.chat_input[0].disabled)
             def submit_b():
                 app.text_input(key='clarification_input_2_s_b').set_value('仅指周五')
@@ -74,7 +74,7 @@ class ConcurrentInterfaceTests(unittest.TestCase):
             submit_b()
             self.assertEqual(service.submit_clarification.call_args.kwargs['submission_id'], first_id)
             self.assertEqual([m.value for m in app.markdown].count('仅指周五'), 1)
-            self.assertIn('补充回复 · 具体日期b？', [c.value for c in app.caption])
+            self.assertIn('补充回复 · 具体日期b？', [c.value for c in app.markdown])
             self.assertEqual(len(app.text_input), 1)
             app.run()
             self.assertEqual(service.submit_clarification.call_count, 2)
@@ -253,7 +253,7 @@ class InterfaceTests(unittest.TestCase):
                     self.assertTrue(entered.wait(4))
                     app.run()
                     self.assertEqual(len(app.get('progress')), 2)
-                    self.assertIn('我正在查询实际记忆，看看有没有更新', [c.value for c in app.caption])
+                    self.assertIn('我正在查询实际记忆，看看有没有更新', [c.value for c in app.markdown])
                     self.assertFalse(app.chat_input[0].disabled)
                     app.chat_input[0].set_value('快问题').run()
                     wait_done(opened[-1],'快问题')
