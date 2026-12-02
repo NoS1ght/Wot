@@ -12,7 +12,7 @@ button.small{border-radius:20px;background:var(--chip);color:var(--sub);padding:
 @keyframes enter{from{transform:translateX(-100%)}to{transform:translateX(0)}}@media(prefers-reduced-motion:reduce){*{animation:none!important}}
 #hero{flex:none;position:relative;z-index:1}
 #hero::after{content:"";position:absolute;top:100%;inset-inline:0;height:26px;pointer-events:none;background:linear-gradient(to bottom,var(--bg) 0%,color-mix(in srgb,var(--bg) 68%,transparent) 32%,transparent 100%)}
-</style><link rel="stylesheet" href="/avatar.css">
+</style><link rel="stylesheet" href="/avatar.css"><link rel="stylesheet" href="/bubble-markdown.css">
 <body>
 <main id="stage">
  <header id="hero" aria-label="Wot 私人秘书"><div id="heroArt"></div><canvas id="planetFace" width="96" height="96" aria-hidden="true"></canvas><img id="photoFace" alt="" hidden></header>
@@ -86,22 +86,26 @@ function rings(p,x,y,a,b){
 }
 function thread(p,msgs,expanded=null,receipts=true){
   let y=15,out='';for(const m of msgs){
-    const rows=wrap(m.s,18), q=m.quote;
-    const measured=Math.max(...rows.map(row=>Array.from(row).reduce((v,c)=>v+units(c),0)*16));
+    const md=bubbleMarkdown.get(m.id), q=m.quote;
+    const rows=md?null:wrap(m.s,18);
+    const measured=md?md.width:Math.max(...rows.map(row=>Array.from(row).reduce((v,c)=>v+units(c),0)*16));
     const task=!m.me&&m.followup;
     const w=Math.min(348,Math.max(q?256:m.replyTo?192:58,measured+34)),x=m.me?408-w:24;
     const quoteHeight=q?33:0;
-    const h=rows.length*25+21+quoteHeight, fill=m.me?p.send:p.bubble,fg=m.me?p.onSend:p.ink;
+    const h=(md?md.height:rows.length*25)+21+quoteHeight, fill=m.me?p.send:p.bubble,fg=m.me?p.onSend:p.ink;
     const details=expanded===m.id;
     const drawerH=task?(details?92:40)*task.open:0;
     let bubble=rect(x,y,w,h+drawerH,21,fill);
     const end=m.me?x+w:x,sgn=m.me?1:-1;
     if(!task)bubble+=`<path d="M${end-sgn*23} ${y+h-2} Q${end-sgn*3} ${y+h+1} ${end+sgn*3} ${y+h-1} Q${end-sgn*3} ${y+h-5} ${end-sgn*1} ${y+h-22} L${end-sgn*12} ${y+h-20} Z" fill="${fill}"/>`;
     if(q){
-      bubble+=rect(x+16,y+12,2,22,1,p.quote)+icon('reply',x+25,y+17,12,p.quote)+txt(x+43,y+28,Array.from(q.s).slice(0,14).join('')+(Array.from(q.s).length>14?'…':''),13,p.quote);
+      const excerpt=Array.from(bubbleMarkdown.excerpt(q));
+      bubble+=rect(x+16,y+12,2,22,1,p.quote)+icon('reply',x+25,y+17,12,p.quote)+txt(x+43,y+28,excerpt.slice(0,14).join('')+(excerpt.length>14?'…':''),13,p.quote);
     }
-    rows.forEach((s,i)=>bubble+=txt(x+17,y+29+quoteHeight+i*25,s,16,fg));
-    out+=action('reply:'+m.id,'引用这条消息',bubble);y+=h;
+    if(rows)rows.forEach((s,i)=>bubble+=txt(x+17,y+29+quoteHeight+i*25,s,16,fg));
+    out+=action('reply:'+m.id,'引用这条消息',bubble);
+    if(md)out+=`<foreignObject x="${x+17}" y="${y+10+quoteHeight}" width="${w-34}" height="${md.height}" data-do="reply:${esc(m.id)}"><div xmlns="http://www.w3.org/1999/xhtml" class="wot-markdown">${md.html}</div></foreignObject>`;
+    y+=h;
     if(m.me&&receipts&&!m.pending&&m.read!==false){out+=icon('read',322,y+10,14,p.accent)+txt(342,y+22,'已读  '+m.t,11,p.sub);y+=27}
     if(task){
       const clip='reply-drawer-'+Array.from(m.id,c=>c.codePointAt(0).toString(16)).join('-');
@@ -131,6 +135,7 @@ const msgs=()=>chats[active].messages;
 function resize(){el('stage').style.setProperty('--scale',Math.min(innerWidth/432,innerHeight/768))}
 function renderHistory(){
  const p=palettes[mode];
+ bubbleMarkdown.prepare(msgs());
  const sc=thread(p,msgs(),expanded,receipts);
  el('history').innerHTML=msgs().length?svg(sc.body,sc.h):'<div class="empty"><strong>新对话</strong>想聊些什么？</div>';
 }
@@ -156,11 +161,14 @@ function dispatch(a){
  const [kind,...parts]=a.split(':');const id=parts.join(':');
  if(kind==='menu')openDrawer();if(kind==='theme')theme(mode==='light'?'dark':'light');if(kind==='avatar')avatarMenu.toggle();if(kind==='send')send();
  if(kind==='new'){if(msgs().length){chats.push(emptyChat());switchTo(chats.length-1)}el('draft').focus()}
- if(kind==='reply'){let m=msgs().find(v=>v.id===id);if(m){quoted={id,who:m.me?'我':'Wot',s:m.s.replace(/\n/g,' ')};refresh();el('draft').focus()}}
+ if(kind==='reply'){let m=msgs().find(v=>v.id===id);if(m){quoted={id,who:m.me?'我':'Wot',s:bubbleMarkdown.excerpt(m).replace(/\n/g,' ')};refresh();el('draft').focus()}}
  if(kind==='progress'){expanded=expanded===id?null:id;refresh();if(expanded)el('history').querySelector('[data-do="'+CSS.escape('progress:'+id)+'"]').scrollIntoView({block:'nearest'})}
 }
-document.addEventListener('click',e=>{const a=e.target.closest('[data-do]');if(a)dispatch(a.dataset.do)});
-document.addEventListener('keydown',e=>{const a=e.target.closest('[data-do]');if(a&&[' ','Enter'].includes(e.key)){e.preventDefault();dispatch(a.dataset.do)}if(!el('backdrop').hidden){if(e.key==='Escape')closeDrawer();if(e.key==='Tab'){let list=[...el('drawer').querySelectorAll('button,input,select,textarea,summary')],first=list[0],last=list.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}}}});
+document.addEventListener('click',e=>{
+ if(e.target.closest('.wot-markdown a') || (e.target.closest('.wot-markdown') && !window.getSelection().isCollapsed))return;
+ const a=e.target.closest('[data-do]');if(a)dispatch(a.dataset.do);
+});
+document.addEventListener('keydown',e=>{if(e.target.closest('.wot-markdown a'))return;const a=e.target.closest('[data-do]');if(a&&[' ','Enter'].includes(e.key)){e.preventDefault();dispatch(a.dataset.do)}if(!el('backdrop').hidden){if(e.key==='Escape')closeDrawer();if(e.key==='Tab'){let list=[...el('drawer').querySelectorAll('button,input,select,textarea,summary')],first=list[0],last=list.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}}}});
 el('draft').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();send()}};
 el('cancelQuote').onclick=()=>{quoted=null;refresh();el('draft').focus()};el('close').onclick=closeDrawer;el('backdrop').onclick=e=>{if(e.target===el('backdrop'))closeDrawer()};
 el('themeSelect').onchange=e=>theme(e.target.value);el('receipt').onchange=e=>{receipts=e.target.checked;storage.write('receipts',receipts);refresh()};
@@ -169,5 +177,7 @@ el('pick').onclick=()=>{closeDrawer();avatarMenu.open()};
 <script src="/drawer-settings.js"></script>
 <script src="/jovian-renderer.js"></script>
 <script src="/avatar.js"></script>
+<script src="/markdown-it.min.js"></script>
+<script src="/bubble-markdown.js"></script>
 <script src="/live.js"></script>
 </body></html>

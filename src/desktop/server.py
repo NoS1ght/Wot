@@ -14,6 +14,9 @@ from .settings_api import settings_action
 
 FRONTEND = Path(__file__).resolve().parents[1] / 'frontend'
 ASSETS = {'/': ('Wot-Reply-Drawer.html', 'text/html; charset=utf-8'),
+          '/markdown-it.min.js': ('vendor/markdown-it.min.js', 'text/javascript; charset=utf-8'),
+          '/bubble-markdown.js': ('bubble-markdown.js', 'text/javascript; charset=utf-8'),
+          '/bubble-markdown.css': ('bubble-markdown.css', 'text/css; charset=utf-8'),
           '/avatar.js': ('avatar.js', 'text/javascript; charset=utf-8'),
           '/avatar.css': ('avatar.css', 'text/css; charset=utf-8'),
           '/jovian-renderer.js': ('jovian-renderer.js', 'text/javascript; charset=utf-8'),

@@ -28,10 +28,14 @@ function emptyChat(sid = crypto.randomUUID(), name = '新对话') {
 function paintHistory() {
   const scroll = el('scroll');
   const follow = scroll.scrollTop + scroll.clientHeight >= scroll.scrollHeight - 32;
-  const focus = el('history').contains(document.activeElement) && document.activeElement?.dataset?.do;
+  const activeElement = el('history').contains(document.activeElement) ? document.activeElement : null;
+  const focus = activeElement?.closest('[data-do]')?.dataset.do;
+  const link = activeElement?.closest('.wot-markdown a');
+  const linkIndex = link ? [...link.closest('.wot-markdown').querySelectorAll('a')].indexOf(link) : -1;
   renderHistory();
   if (focus) {
-    const target = el('history').querySelector('[data-do="'+CSS.escape(focus)+'"]')
+    const body = el('history').querySelector('foreignObject[data-do="'+CSS.escape(focus)+'"]');
+    const target = body?.querySelectorAll('a')[linkIndex] || el('history').querySelector('[data-do="'+CSS.escape(focus)+'"]')
       || el('history').querySelector('[data-do="'+CSS.escape(focus.replace('progress:', 'reply:'))+'"]');
     target?.focus({preventScroll:true});
   }

@@ -54,7 +54,8 @@ class DesktopHTMLTests(unittest.TestCase):
             self.assertIn('id="stage"', page)
             self.assertIn('src="/live.js"', page)
             self.assertNotIn('function replyPair(', page)
-            for route in ('/live.js','/drawer-settings.js','/avatar.js','/avatar.css',
+            for route in ('/live.js','/drawer-settings.js','/markdown-it.min.js','/bubble-markdown.js',
+                          '/bubble-markdown.css','/avatar.js','/avatar.css',
                           '/jovian-renderer.js','/jovian-map.jpg','/health','/api/state'):
                 http.request('GET', route)
                 response = http.getresponse()
