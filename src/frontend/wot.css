@@ -72,6 +72,10 @@ div[class*="st-key-turn_progress_"] .element-container:has(.ring-values) {
 }
 .ring-values::after { inset: 21%; background: conic-gradient(var(--wot-accent) var(--node), var(--wot-line) 0); }
 .wot-receipt { color: var(--wot-ink); text-align: right; font-size: 1rem; }
+.wot-day { display: flex; gap: .85rem; align-items: center; justify-content: center; color: var(--wot-ink); }
+.wot-day::before, .wot-day::after {
+    content: ""; height: 1px; width: min(21%, 9rem); background: var(--wot-line);
+}
 .st-key-wot_quote { border-inline-start: 3px solid var(--wot-accent); padding: .3rem .75rem;
     background: var(--wot-surface); max-width: 52rem; margin: auto; }
 .st-key-wot_quote [data-testid="stHorizontalBlock"] { align-items: center; flex-wrap: nowrap; }
@@ -147,3 +151,65 @@ div[class*="st-key-reply_"] button { background: transparent; border: 0; min-hei
 .wot-hero p::before { content: ""; display: inline-block; width: .4rem; height: .4rem;
     border-radius: 50%; background: var(--wot-accent); vertical-align: middle; margin-right: .5rem; }
 [data-testid="stChatInputSubmitButton"] { border-radius: 50%; background: #287c8e; color: white; }
+
+/* Keep navigation within reach while the history scrolls beneath the portrait. */
+[data-testid="stHeader"] { display: none; }
+.block-container { padding-top: 0; }
+.st-key-wot_masthead { position: relative; background: var(--wot-paper); gap: 0; }
+[data-testid="stVerticalBlockBorderWrapper"]:has(> div > .st-key-wot_masthead) {
+    position: sticky; top: 0; z-index: 3;
+}
+.st-key-open_settings, .st-key-new_chat, .st-key-switch_theme {
+    position: absolute; width: auto !important; top: .7rem; left: .5rem;
+}
+.st-key-new_chat { top: 3.6rem; }
+.st-key-switch_theme { left: auto; right: .5rem; }
+.st-key-wot_masthead button { height: 2.65rem; width: 2.65rem; border: 0; border-radius: 50%;
+    background: transparent; color: var(--wot-ink); }
+.st-key-switch_theme button, .st-key-wot_masthead button:hover { background: var(--wot-halo); }
+.st-key-wot_masthead button p {
+    position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden;
+}
+.st-key-wot_masthead button [data-testid="stIconMaterial"] { font-size: 1.4rem; }
+.st-key-wot_settings_closed { display: none !important; }
+.st-key-wot_settings_open {
+    position: fixed; z-index: 1001; inset: 0 auto 0 0;
+    width: min(28rem, calc(100vw - 1rem)) !important; padding: 1.35rem 1.3rem 2.5rem;
+    background: var(--wot-paper); border-right: 1px solid var(--wot-line);
+    color: var(--wot-ink); overflow: auto; overscroll-behavior: contain;
+    box-shadow: 8px 0 40px #06192028;
+}
+.st-key-wot_settings_open :is(.element-container, [data-testid="stText"], [data-testid="stCode"],
+    [data-testid="stJson"], [data-testid="stTextArea"], [data-testid="stSelectbox"]) {
+    max-width: 100% !important; min-width: 0; overflow-wrap: anywhere;
+}
+.st-key-wot_settings_open [data-testid="stHeading"] h1 { font-size: 1.5rem; }
+.st-key-close_settings { align-self: flex-end; width: auto !important; }
+.st-key-settings_backdrop {
+    position: fixed !important; inset: 0; width: 100vw !important; height: 100dvh; z-index: 1000;
+}
+.st-key-settings_backdrop button {
+    width: 100%; height: 100%; border: none; border-radius: 0;
+    background: #04182366 !important;
+}
+.st-key-settings_backdrop button p { clip-path: inset(50%); }
+.stApp:has(.st-key-wot_settings_open) [data-testid="stBottom"] {
+    visibility: hidden; pointer-events: none;
+}
+html:has(.wot-night) {
+    --wot-paper: #162126; --wot-ink: #e4f5fa; --wot-line: #47626b; --wot-surface: #28373d;
+    --wot-accent: #a0dce6; --wot-send: #365861; --wot-on-send: #eef9fb; --wot-halo: #223b45;
+}
+.stApp :is(label, [data-testid="stMarkdownContainer"], [data-testid="stText"]) { color: inherit; }
+.stApp :is([data-testid="stChatInput"], [data-testid="stChatInput"] textarea) {
+    background-color: var(--wot-paper); color: var(--wot-ink);
+}
+html:has(.wot-night) :is(.stApp button, input, textarea, [data-baseweb="select"] > div,
+    [data-baseweb="textarea"], [role="listbox"], [role="option"], details) {
+    color: var(--wot-ink); background-color: var(--wot-surface); border-color: var(--wot-line);
+}
+@media (max-height: 600px) {
+    .wot-hero img { width: 3rem; height: 3rem; }
+    .wot-hero h1 { font-size: 2rem; }
+    .wot-hero { padding-bottom: .5rem; }
+}

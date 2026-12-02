@@ -48,6 +48,14 @@ class ConcurrentInterfaceTests(unittest.TestCase):
                 'v3.src.backend.service.configuration', return_value=('progress-ui-test', '', [])):
             app = AppTest.from_file(script, default_timeout=15).run()
             self.assertFalse(app.exception, str(app.exception))
+            self.assertFalse(any(b.label == '性格配置' for b in app.button))
+            app.button(key='switch_theme').click().run()
+            self.assertEqual(app.button(key='switch_theme').label, '切换白天模式')
+            app.button(key='open_settings').click().run()
+            self.assertTrue(any(b.label == '性格配置' for b in app.button))
+            app.checkbox(key='show_receipts').uncheck().run()
+            app.button(key='close_settings').click().run()
+            self.assertFalse(any('class="wot-receipt"' in el.proto.body for el in app.get('html')))
             self.assertEqual(progress_rings(app), [(.25, .25), (0, .5)])
             labels = [m.value for m in app.markdown]
             self.assertIn('预计剩余约 6 秒', labels)
@@ -173,7 +181,9 @@ class ConcurrentInterfaceTests(unittest.TestCase):
                 self.assertFalse(app.exception,str(app.exception))
                 self.assertFalse(app.chat_input[0].disabled)
             send('先问的问题')
+            app.button(key='open_settings').click().run()
             app.selectbox(key='evidence_filter_mode').select('fast').run()
+            app.button(key='close_settings').click().run()
             send('后问的问题')
             self.assertIsNone(captured[0][3]['evidence_filter_mode'])
             self.assertEqual(captured[1][3]['evidence_filter_mode'],'fast')
@@ -208,6 +218,7 @@ class ConcurrentInterfaceTests(unittest.TestCase):
             send('另一个会话')
             self.assertNotEqual(captured[-1][0],first_session)
             self.assertEqual(captured[-1][2],[])
+            app.button(key='open_settings').click().run()
             app.selectbox(key='picker').select(first_session).run()
             self.assertEqual(app.session_state['last']['answer'],'后问先答')
             current_epoch[0] += 1
@@ -265,7 +276,9 @@ class InterfaceTests(unittest.TestCase):
                     script=str(Path(__file__).resolve().parents[1]/'src/frontend/app.py')
                     app=AppTest.from_file(script,default_timeout=8).run()
                     self.assertEqual(app.session_state['session'],'legacy')
+                    app.button(key='open_settings').click().run()
                     app.checkbox(key='hybrid').uncheck().run()
+                    app.button(key='close_settings').click().run()
                     app.chat_input[0].set_value('慢问题').run()
                     self.assertTrue(entered.wait(4))
                     app.run()
@@ -283,6 +296,7 @@ class InterfaceTests(unittest.TestCase):
                     wait_done(opened[-1],'慢问题')
                     app.run()
                     self.assertFalse(app.chat_message)
+                    app.button(key='open_settings').click().run()
                     app.selectbox(key='picker').select('legacy').run()
                     self.assertFalse(app.exception,str(app.exception))
                     expected=['没有请求编号的旧消息','没有请求编号的旧回复','慢问题','慢问题的回答','快问题','快问题的回答']
@@ -332,7 +346,9 @@ class InterfaceTests(unittest.TestCase):
                         self.assertTrue(app.chat_input[0].disabled)
                         self.assertTrue(any('MANAGER_MODEL' in w.value for w in app.warning))
                     app.run()
+                    app.button(key='open_settings').click().run()
                     app.checkbox(key='hybrid').uncheck().run()
+                    app.button(key='close_settings').click().run()
                     def send(text,*operations,answer='已查询。'):
                         client.plan.return_value=(list(operations),{})
                         client.reply.return_value=(answer,{})
@@ -369,6 +385,8 @@ class InterfaceTests(unittest.TestCase):
                          dict(action='ADD',kind='episode',text='在咖啡店点了拿铁',quote='我点了拿铁觉得太甜'),
                          dict(action='ADD',kind='semantic',text='偏好不加糖的美式',quote='我平时更喜欢不加糖的美式'))
                     def navigate(page):
+                        if not app.session_state.filtered_state.get('settings_open'):
+                            app.button(key='open_settings').click().run()
                         next(b for b in app.button if b.label==page).click().run()
                         self.assertFalse(app.exception,str(app.exception))
                     self.assertFalse(any('语义' in e.label for e in app.expander))
