@@ -58,6 +58,19 @@
     box.append(row('使用向量检索', hybrid), row('向量检索方案', method),
       row('回答使用的证据', evidence), row('事件开始日期', start), row('事件结束日期', end),
       node('p', '日期可留空。长期事实仍可参与检索。'));
+    const saved = storage.read('retrieval', {}) || {};
+    hybrid.checked = saved.hybrid !== false;
+    method.value = saved.original_retrieval ? 'original' : 'qwen';
+    method.disabled = !hybrid.checked;
+    if ([...evidence.options].some(o => o.value === saved.evidence_filter_mode)) {
+      evidence.value = saved.evidence_filter_mode;
+    }
+    start.value = saved.start || '';
+    end.value = saved.end || '';
+    start.max = end.value; end.min = start.value;
+    box.addEventListener('change', () => {
+      if (start.validity.valid && end.validity.valid) storage.write('retrieval', getRetrievalOptions());
+    });
     return box;
   }
   window.getRetrievalOptions = () => {
