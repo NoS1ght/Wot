@@ -4,6 +4,7 @@ import json
 import os
 import sqlite3
 import threading
+import time
 from datetime import date, datetime, timezone
 from pathlib import Path
 
@@ -20,6 +21,8 @@ from . import graph_review, provenance, representations as reps
 from .calendar_query import KINDS, CERTAINTIES, legacy_time
 from .secretary import SCHEMA, apply_task
 
+PREVIEW_FALLBACK='我先按你目前提供的信息来处理。'
+QUESTION_FALLBACK='这次你最希望我优先考虑哪个条件？'
 
 class Store:
     def __init__(self, path, log_path=None):
@@ -49,6 +52,14 @@ class Store:
             generation INTEGER NOT NULL, phase TEXT NOT NULL DEFAULT 'unknown', snapshot_ready INTEGER NOT NULL DEFAULT 0,
             publish_user INTEGER NOT NULL DEFAULT 1, confirmation_answer_id INTEGER);
         CREATE INDEX IF NOT EXISTS turn_requests_session ON turn_requests(session,user_message_id);
+        CREATE TABLE IF NOT EXISTS turn_experience(
+            request_id TEXT PRIMARY KEY REFERENCES turn_requests(request_id), epoch INTEGER NOT NULL,
+            parent_id TEXT REFERENCES turn_requests(request_id), options TEXT NOT NULL,
+            preview TEXT, question TEXT, sealed INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS turn_clarifications(
+            submission_id TEXT PRIMARY KEY, request_id TEXT NOT NULL REFERENCES turn_experience(request_id)
+            ON DELETE CASCADE, text TEXT, followup_id TEXT REFERENCES turn_requests(request_id), created_at TEXT NOT NULL);
+        CREATE INDEX IF NOT EXISTS clarifications_by_request ON turn_clarifications(request_id);
         CREATE TABLE IF NOT EXISTS memories(
             id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('semantic','episode')),
             text TEXT NOT NULL, slot TEXT NOT NULL DEFAULT '',
@@ -114,20 +125,23 @@ class Store:
             raise ValueError('需要有效的请求编号与 1～6000 字符的消息。')
         with self.lock,self.db:
             self.db.execute('BEGIN IMMEDIATE')
-            old = self.request_info(request_id)
-            if old:
-                original=self.db.execute('SELECT text FROM messages WHERE id=?',(old['user_message_id'],)).fetchone()[0]
-                if old['session']!=session or original!=text:
-                    raise ValueError('同一请求编号不能重复用于不同消息。')
-                return dict(old,created=False)
-            pending=self.pending_changes(session)
-            uid=self.db.execute("""INSERT INTO messages(session,role,text,created_at,usable)
-                VALUES(?,'user',?,?,0)""",(session,text,now())).lastrowid
-            self.db.execute("""INSERT INTO turn_requests(request_id,session,user_message_id,status,owner_pid,
-                epoch,generation,confirmation_answer_id) VALUES(?,?,?,'queued',?,?,?,?)""",
-                (request_id,session,uid,os.getpid(),self.epoch(),self.read_generation(),
-                 pending['answer_id'] if pending else None))
-            return dict(self.request_info(request_id),created=True)
+            return self._reserve_in_transaction(session,request_id,text)
+
+    def _reserve_in_transaction(self,session,request_id,text):
+        old = self.request_info(request_id)
+        if old:
+            original=self.db.execute('SELECT text FROM messages WHERE id=?',(old['user_message_id'],)).fetchone()[0]
+            if old['session']!=session or original!=text:
+                raise ValueError('同一请求编号不能重复用于不同消息。')
+            return dict(old,created=False)
+        pending=self.pending_changes(session)
+        uid=self.db.execute("""INSERT INTO messages(session,role,text,created_at,usable)
+            VALUES(?,'user',?,?,0)""",(session,text,now())).lastrowid
+        self.db.execute("""INSERT INTO turn_requests(request_id,session,user_message_id,status,owner_pid,
+            epoch,generation,confirmation_answer_id) VALUES(?,?,?,'queued',?,?,?,?)""",
+            (request_id,session,uid,os.getpid(),self.epoch(),self.read_generation(),
+             pending['answer_id'] if pending else None))
+        return dict(self.request_info(request_id),created=True)
 
     def claim_request(self, request_id):
         with self.lock,self.db:
@@ -136,6 +150,129 @@ class Store:
             if row is None or row['status']!='queued' or row['owner_pid']!=os.getpid():
                 raise ValueError('请求已经处理或正在运行。')
             self.db.execute("UPDATE turn_requests SET status='running',owner_pid=? WHERE request_id=?",(os.getpid(),request_id))
+
+    def enable_experience(self,rid,epoch,options):
+        with self.lock,self.db:
+            self.db.execute("""INSERT OR IGNORE INTO turn_experience(request_id,epoch,options)
+                SELECT request_id,epoch,? FROM turn_requests WHERE request_id=? AND epoch=?
+                AND epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",
+                (json.dumps(options,ensure_ascii=False),rid,epoch))
+
+    def save_preview(self,session,rid,text,question,epoch):
+        with self.lock,self.db:
+            changed=self.db.execute("""UPDATE turn_experience SET preview=?,question=?
+                WHERE request_id=? AND epoch=? AND sealed=0 AND preview IS NULL
+                AND epoch=(SELECT value FROM meta WHERE key='privacy_epoch')
+                AND EXISTS(SELECT 1 FROM turn_requests WHERE request_id=? AND session=?
+                    AND status IN ('queued','running') AND publish_user)""",
+                (text,question,rid,epoch,rid,session)).rowcount
+        self._notify()
+        return bool(changed)
+
+    def request_experience(self,session,rid):
+        row=self.db.execute("""SELECT e.* FROM turn_experience e JOIN turn_requests r USING(request_id)
+            WHERE e.request_id=? AND r.session=? AND e.epoch=r.epoch AND r.publish_user
+            AND e.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",(rid,session)).fetchone()
+        if not row:
+            return {}
+        clarifications=[dict(c) for c in self.db.execute("""SELECT c.submission_id,c.followup_id,
+            coalesce(c.text,m.text) AS text FROM turn_clarifications c LEFT JOIN turn_requests r
+            ON r.request_id=c.followup_id LEFT JOIN messages m ON m.id=r.user_message_id
+            WHERE c.request_id=? ORDER BY c.rowid""",(rid,))]
+        return dict(experience_enabled=True,preview=row['preview'] or '',clarifying_question=row['question'] or '',
+                    parent_id=row['parent_id'],sealed=bool(row['sealed']),clarifications=clarifications)
+
+    def seal_experience(self,session,rid,wait_seconds=0):
+        """The writer and submit_clarification share this exact cutoff."""
+        exp=self.request_experience(session,rid)
+        if not exp:
+            return {}
+        deadline=time.monotonic()+wait_seconds
+        while not exp['preview'] and time.monotonic()<deadline:
+            with self._updates:
+                self._updates.wait(min(.10,max(0.,deadline-time.monotonic())))
+            exp=self.request_experience(session,rid)
+            if not exp:
+                return {}
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute("""UPDATE turn_experience SET sealed=1,
+                preview=coalesce(preview,?),question=coalesce(question,?)
+                WHERE request_id=? AND epoch=(SELECT value FROM meta WHERE key='privacy_epoch')
+                AND EXISTS(SELECT 1 FROM turn_requests WHERE request_id=? AND session=?)""",
+                (PREVIEW_FALLBACK,QUESTION_FALLBACK,rid,rid,session))
+            return self.request_experience(session,rid)
+
+    def add_clarification(self,session,rid,text,submission_id):
+        if not isinstance(text,str) or not text.strip() or len(text)>6000 or not isinstance(submission_id,str) or not submission_id.strip():
+            raise ValueError('需要补充内容与提交编号，最多 6000 字。')
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            exp=self.request_experience(session,rid)
+            row=self.request_info(rid)
+            if not exp or row['status']=='failed':
+                raise ValueError('原请求已失效，请从聊天输入框重新发送。')
+            old=self.db.execute('SELECT request_id,followup_id FROM turn_clarifications WHERE submission_id=?',(submission_id,)).fetchone()
+            options=json.loads(self.db.execute('SELECT options FROM turn_experience WHERE request_id=?',(rid,)).fetchone()[0])
+            if old:
+                entry=next((c for c in exp['clarifications'] if c['submission_id']==submission_id),None)
+                if old['request_id']!=rid or not entry or entry['text']!=text:
+                    raise ValueError('该提交编号已用于另一条补充。')
+                child=old['followup_id']
+                return dict(mode='followup' if child else 'integrated',followup_id=child,created=False,options=options)
+            child=None
+            if exp['sealed'] or row['status']=='completed':
+                import uuid
+                child=uuid.uuid4().hex
+                self._reserve_in_transaction(session,child,text)
+                self.db.execute('UPDATE turn_requests SET confirmation_answer_id=NULL WHERE request_id=?',(child,))
+                self.db.execute('INSERT INTO turn_experience(request_id,epoch,parent_id,options) VALUES(?,?,?,?)',
+                                (child,row['epoch'],rid,json.dumps(options,ensure_ascii=False)))
+            self.db.execute('INSERT INTO turn_clarifications VALUES(?,?,?,?,?)',(submission_id,rid,None if child else text,child,now()))
+        self._notify()
+        return dict(mode='followup' if child else 'integrated',followup_id=child,created=True,options=options)
+
+    def clarification_context(self,session,rid):
+        """Keep a marked follow-up attached to its actual question across interleaved chat."""
+        ancestry=[]
+        while True:
+            parent=self.db.execute("""SELECT e.parent_id,u.text,CASE WHEN a.usable THEN a.text END
+                FROM turn_experience e JOIN turn_requests r ON r.request_id=e.parent_id
+                JOIN messages u ON u.id=r.user_message_id LEFT JOIN messages a ON a.id=r.answer_message_id
+                WHERE e.request_id=? AND r.session=? AND r.publish_user AND
+                e.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",(rid,session)).fetchone()
+            if not parent:break
+            child=rid
+            rid=parent[0]
+            exp=self.request_experience(session,rid)
+            if not exp:break
+            previous=[]
+            for item in exp['clarifications']:
+                if item['followup_id']==child:
+                    break
+                previous.append(item['text'])
+            ancestry.append(dict(original_question=parent[1],preliminary_reply=exp['preview'],
+                                 clarifying_question=exp['clarifying_question'],
+                                 user_details=previous,
+                                 prior_reply=parent[2]))
+        return list(reversed(ancestry))
+
+    def await_parent_answer(self,session,rid,progress):
+        # A late continuation may retrieve in parallel; its final answer can
+        # also use the parent's published reply. The parent never waits on it.
+        notified=False
+        while True:
+            parent=self.db.execute("""SELECT p.status FROM turn_experience e JOIN turn_requests p
+                ON p.request_id=e.parent_id WHERE e.request_id=? AND p.session=?""",(rid,session)).fetchone()
+            if not parent or parent[0] not in ('queued','running'):
+                return self.clarification_context(session,rid)
+            self.guard_request(rid)
+            if not notified:
+                progress('回答助手 · 等待原问题的终答')
+                notified=True
+            self.recover_abandoned(session)
+            with self._updates:
+                self._updates.wait(.15)
 
     def completed_request(self, request_id):
         with self.lock:
@@ -275,6 +412,7 @@ class Store:
         self.db.execute("UPDATE meta SET value=value+1 WHERE key='revision'")
         self.db.execute("DELETE FROM graph_review")
         if privacy:
+            self.db.execute('DELETE FROM turn_experience')
             self.db.execute('DELETE FROM pending_changes')
             self.db.execute("DELETE FROM logs.intent_details")
             self.db.execute("DELETE FROM review_questions")
@@ -781,6 +919,10 @@ class Store:
                 req=self.request_info(request_id)
                 if (req['session'],req['user_message_id'])!=(session,user_message):
                     raise ValueError('回复与提交的消息不匹配。')
+                # Immediate program receipts may finish before the preview transport returns.
+                self.db.execute("""UPDATE turn_experience SET sealed=1,preview=coalesce(preview,?),
+                    question=coalesce(question,?) WHERE request_id=? AND sealed=0""",
+                    (PREVIEW_FALLBACK,QUESTION_FALLBACK,request_id))
                 if req['publish_user']:
                     self.db.execute('UPDATE messages SET usable=1 WHERE id=?',(user_message,))
             answer_id=self.db.execute("INSERT INTO messages(session,role,text,created_at) VALUES(?,?,?,?)", (session,'assistant',text,now())).lastrowid

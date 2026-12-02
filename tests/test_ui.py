@@ -15,6 +15,83 @@ from v3.src.backend.store import Store
 
 
 class ConcurrentInterfaceTests(unittest.TestCase):
+    def test_progress_and_targeted_clarifications_with_retries_and_privacy_reset(self):
+        service = Mock()
+        service.epoch.return_value = 2
+        service.sessions.return_value = ['s']
+        service.pending_tasks.return_value = []
+        service.turn_result.return_value = None
+        stamp = '2026-12-01T00:00:01Z'
+        jobs, history = [], []
+        for n, rid in enumerate(('a', 'b'), 1):
+            text = f'原始请求{rid}'
+            jobs.append(dict(request_id=rid, status='running', text=text, submitted_at=stamp,
+                             user_id=n, experience_enabled=True, preview=f'初答{rid}',
+                             clarifying_question=f'具体日期{rid}？', clarifications=[], stage_index=n,
+                             stage_total=4, stage='正在检索', eta_seconds=None, time_fraction=0.0,
+                             eta_basis='同模型样本不足'))
+            history.append(dict(id=n, role='user', text=text, created_at=stamp, request_id=rid))
+        jobs[0].update(eta_seconds=5.4, time_fraction=.25, eta_basis='同模型历史耗时')
+        service.chat_view.return_value = (history, jobs)
+        script = str(Path(__file__).resolve().parents[1] / 'src/frontend/app.py')
+        with patch('v3.src.backend.service.SecretaryService', return_value=service), patch(
+                'v3.src.backend.service.configuration', return_value=('progress-ui-test', '', [])):
+            app = AppTest.from_file(script, default_timeout=15).run()
+            self.assertFalse(app.exception, str(app.exception))
+            bars = [element.proto for element in app.get('progress')]
+            self.assertEqual([bar.value for bar in bars], [25, 25, 0, 50])
+            self.assertIn('约 6 秒', bars[0].text)
+            self.assertIn('同模型历史耗时', bars[0].text)
+            self.assertIn('暂无估算', bars[2].text)
+            self.assertIn('2/4', bars[3].text)
+            self.assertEqual([m.value for m in app.markdown if m.value.startswith(('原始请求', '初答', '具体日期'))],
+                             ['原始请求a', '初答a', '具体日期a？', '原始请求b', '初答b', '具体日期b？'])
+            self.assertEqual(sum(c.value == '我正在查询实际记忆，看看有没有更新' for c in app.caption), 2)
+
+            jobs[1].update(status='done', stage_index=4, stage='已完成', answer_id=3)
+            history.append(dict(id=3, role='assistant', text='最终答复b', created_at=stamp, request_id='b'))
+            app.run()
+            self.assertEqual(sum(c.value == '我正在查询实际记忆，看看有没有更新' for c in app.caption), 1)
+            self.assertIn('初答时提示「我正在查询实际记忆，看看有没有更新」 · 核查已完成',
+                          [c.value for c in app.caption])
+            self.assertFalse(app.chat_input[0].disabled)
+            def submit_b():
+                app.text_input(key='clarification_input_2_s_b').set_value('仅指周五')
+                [b for b in app.button if b.label == '提交本轮补充'][1].click().run()
+                self.assertFalse(app.exception, str(app.exception))
+
+            service.submit_clarification.side_effect = OSError('连接中断')
+            submit_b()
+            self.assertTrue(app.error)
+            self.assertEqual(service.submit_clarification.call_args.args, ('s', 'b', '仅指周五'))
+            first_id = service.submit_clarification.call_args.kwargs['submission_id']
+            def accept(sid, rid, text, *, submission_id):
+                jobs[1]['clarifications'].append({'text': text, 'followup_id':'new'})
+                jobs.append(dict(request_id='new', parent_id=rid, user_id=4, status='queued', text=text,
+                                 submitted_at=stamp, experience_enabled=True, stage_total=4, stage_index=0))
+                return {'mode':'followup', 'followup_id':'new'}
+            service.submit_clarification.side_effect = accept
+            submit_b()
+            self.assertEqual(service.submit_clarification.call_args.kwargs['submission_id'], first_id)
+            self.assertEqual([m.value for m in app.markdown].count('仅指周五'), 1)
+            self.assertIn('补充回复 · 具体日期b？', [c.value for c in app.caption])
+            self.assertEqual(len(app.text_input), 1)
+            app.run()
+            self.assertEqual(service.submit_clarification.call_count, 2)
+            service.submit_turn.assert_not_called()
+            self.assertFalse(app.chat_input[0].disabled)
+
+            app.text_input[0].set_value('私密草稿')
+            service.epoch.return_value = 3
+            jobs.clear()
+            history.clear()
+            app.run()
+            self.assertFalse(app.exception, str(app.exception))
+            self.assertFalse(app.text_input)
+            self.assertFalse(app.get('progress'))
+            self.assertFalse(any('仅指周五' in m.value or '初答' in m.value for m in app.markdown))
+            self.assertFalse(any(key.startswith('clarification_') for key in app.session_state.filtered_state))
+
     def test_identical_text_same_timestamp_and_legacy_message(self):
         from v3.src.frontend.app import chat_groups
 
@@ -163,6 +240,7 @@ class InterfaceTests(unittest.TestCase):
                     'v3.src.backend.models.Client',autospec=True) as factory:
                 client=factory.return_value
                 client.session=Mock()
+                client.preliminary.return_value=({'reply':'我先核对现有记录。','question':'具体是哪一天？'}, {})
                 client.decompose.return_value=([],{})
                 client.plan.return_value=([],{})
                 client.reply.side_effect=reply
@@ -173,6 +251,9 @@ class InterfaceTests(unittest.TestCase):
                     app.checkbox(key='hybrid').uncheck().run()
                     app.chat_input[0].set_value('慢问题').run()
                     self.assertTrue(entered.wait(4))
+                    app.run()
+                    self.assertEqual(len(app.get('progress')), 2)
+                    self.assertIn('我正在查询实际记忆，看看有没有更新', [c.value for c in app.caption])
                     self.assertFalse(app.chat_input[0].disabled)
                     app.chat_input[0].set_value('快问题').run()
                     wait_done(opened[-1],'快问题')
@@ -190,6 +271,15 @@ class InterfaceTests(unittest.TestCase):
                     expected=['没有请求编号的旧消息','没有请求编号的旧回复','慢问题','慢问题的回答','快问题','快问题的回答']
                     self.assertEqual([m.value for m in app.markdown if m.value in expected],expected)
                     self.assertEqual(app.session_state['last']['answer'],'快问题的回答')
+                    slow = next(j for j in opened[-1].chat_view('legacy')[1] if j['text']=='慢问题')
+                    app.text_input[0].set_value('只看周五')
+                    next(b for b in app.button if b.label=='提交本轮补充').click().run()
+                    wait_done(opened[-1],'只看周五')
+                    app.run()
+                    self.assertFalse(app.exception, str(app.exception))
+                    self.assertEqual(sum(m.value=='只看周五' for m in app.markdown), 1)
+                    child = next(j for j in opened[-1].chat_view('legacy')[1] if j['text']=='只看周五')
+                    self.assertEqual(child['parent_id'], slow['request_id'])
                 finally:
                     release.set()
                     for service in opened:
@@ -213,6 +303,8 @@ class InterfaceTests(unittest.TestCase):
                      'MANAGER_BASE_URL':'http://test.invalid','ANSWER_BASE_URL':'http://test.invalid'}
                 with patch.dict(os.environ,env), patch('v3.src.backend.service.SecretaryService',TrackedService), patch('v3.src.backend.models.Client',autospec=True) as factory:
                     client=factory.return_value
+                    client.session=Mock()
+                    client.preliminary.return_value=({'reply':'我先核对现有记录。','question':'需要限定日期吗？'}, {})
                     client.decompose.return_value=([],{})
                     client.reply.return_value=('已查询。',{})
                     client.plan.return_value=([],{})

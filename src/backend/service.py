@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import threading
+import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
@@ -12,6 +13,7 @@ from . import derive_queue, models, representations, store as storage
 from .engine import Engine
 from .retrieval import ORIGINAL_BGE, QWEN_MODEL
 from .scheduler import start_worker
+from .progress_estimate import TurnProgress
 from .secretary import describe, profile, tasks
 
 RUNTIME = Path(__file__).resolve().parents[2] / 'runtime'
@@ -36,8 +38,10 @@ class SecretaryService:
         settings = models.config()
         self._settings = settings
         self._pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-turn')
+        self._preview_pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-preview')
         self._jobs_lock = threading.Lock()
         self._active = {}
+        self._progress = {}
         self._latest = {}
         self._errors = {}
         self._worker = None
@@ -68,6 +72,13 @@ class SecretaryService:
 
     def turn(self,*args,original_retrieval=False,**kwargs):
         kwargs.setdefault('request_id',uuid4().hex)
+        session=args[0] if args else kwargs['session']
+        text=args[1] if len(args)>1 else kwargs['text']
+        with self._store.lock:
+            req=self._store.reserve_request(session,kwargs['request_id'],text)
+            if req['created']:
+                options={k:kwargs[k] for k in ('start','end','strategy','evidence_filter_mode') if k in kwargs}
+                self._enable_preview(session,req,text,args[3] if len(args)>3 else kwargs.get('hybrid',True),original_retrieval,options)
         try:
             return self._execute_turn(args,kwargs,original_retrieval)
         finally:
@@ -88,19 +99,82 @@ class SecretaryService:
         with self._store.lock:
             self._store.recover_abandoned(session)
             req=self._store.reserve_request(session,request_id,text)
-            with self._jobs_lock:
-                if not req['created'] or req['status']!='queued' or request_id in self._active:
-                    return request_id
-                self._active[request_id]='等待处理'
-            try:
-                self._pool.submit(self._run_request,session,request_id,text,tuple(previous or ()),
-                                  hybrid,original_retrieval,dict(options),req['epoch'])
-            except RuntimeError:
-                self._mark_failed(request_id)
-                with self._jobs_lock:
-                    self._active.pop(request_id,None)
-                raise
+            if req['created']:
+                self._launch(session,req,text,previous,hybrid,original_retrieval,options)
         return request_id
+
+    def _launch(self,session,req,text,previous,hybrid,original,options):
+        rid=req['request_id']
+        try:
+            tracker=TurnProgress.from_history(self._store.db,self._settings,text)
+            self._enable_preview(session,req,text,hybrid,original,options)
+            with self._jobs_lock:
+                self._active[rid]='等待处理'
+                self._progress[rid]=tracker
+            self._pool.submit(self._run_request,session,rid,text,tuple(previous or ()),hybrid,
+                              original,dict(options),req['epoch'])
+        except Exception:
+            self._mark_failed(rid)
+            with self._jobs_lock:
+                self._active.pop(rid,None)
+                self._progress.pop(rid,None)
+            raise
+
+    def _enable_preview(self,session,req,text,hybrid,original,options):
+        saved={k:(v.isoformat() if hasattr(v,'isoformat') else v) for k,v in options.items()
+               if k in ('start','end','strategy','evidence_filter_mode')}
+        self._store.enable_experience(req['request_id'],req['epoch'],dict(saved,hybrid=hybrid,original_retrieval=original))
+        self._preview_pool.submit(self._generate_preview,session,req,text)
+
+    def submit_clarification(self,session,request_id,text,*,submission_id):
+        with self._store.lock:
+            self._store.expire()
+            result=self._store.add_clarification(session,request_id,text,submission_id)
+            if result['mode']=='followup' and result['created']:
+                req=self._store.request_info(result['followup_id'])
+                opts=dict(result['options'])
+                self._launch(session,req,text,(),opts.pop('hybrid',True),opts.pop('original_retrieval',False),opts)
+        return {k:v for k,v in result.items() if k!='options'}
+
+    def _generate_preview(self,session,req,text):
+        rid,epoch=req['request_id'],req['epoch']
+        with closing(self._store.fork()) as store:
+            def guard():
+                store.expire()
+                row=store.request_info(rid)
+                if (not row or row['status'] not in ('queued','running') or not row['publish_user']
+                        or row['epoch']!=epoch or store.epoch()!=epoch):
+                    raise RuntimeError('该请求已结束或上下文已失效')
+            try:
+                guard()
+                # Only conversation messages visible when this request was submitted.
+                history=list(store.db.execute("""SELECT m.role,substr(m.text,1,1600) AS text
+                    FROM messages m LEFT JOIN turn_requests r
+                    ON r.user_message_id=m.id OR r.answer_message_id=m.id
+                    WHERE m.session=? AND m.usable AND m.id<? AND
+                    (r.request_id IS NULL OR (r.status='completed' AND r.answer_message_id<?))
+                    ORDER BY m.id DESC LIMIT 8""",(session,req['user_message_id'],req['user_message_id'])))
+                recent=[dict(row) for row in reversed(history)]
+                parent=store.clarification_context(session,rid)
+                if parent:
+                    recent.append(dict(role='context',text=json.dumps(parent,ensure_ascii=False)))
+                if not self._settings.get('ANSWER_BASE_URL') or not self._settings.get('ANSWER_MODEL'):
+                    store.save_preview(session,rid,storage.PREVIEW_FALLBACK,storage.QUESTION_FALLBACK,epoch)
+                    return
+                token=models.before_model_use.set(guard)
+                client=models.Client(self._settings)
+                try:
+                    body,_=client.preliminary(text,recent)
+                finally:
+                    models.before_model_use.reset(token)
+                    client.session.close()
+                guard()
+                store.save_preview(session,rid,body['reply'],body['question'],epoch)
+            except (ValueError,RuntimeError):
+                store.save_preview(session,rid,storage.PREVIEW_FALLBACK,storage.QUESTION_FALLBACK,epoch)
+                return
+            except Exception as exc:
+                logging.getLogger(__name__).warning('请求初答生成失败 (%s)',type(exc).__name__)
 
     def _mark_failed(self,request_id):
         self._store.fail_request(request_id)
@@ -109,6 +183,8 @@ class SecretaryService:
         def progress(stage):
             with self._jobs_lock:
                 self._active[rid]=stage
+                if rid in self._progress:
+                    self._progress[rid].advance(stage)
         try:
             options.update(request_id=rid,progress=progress)
             result=self._execute_turn((session,text,previous,hybrid),options,original)
@@ -125,16 +201,19 @@ class SecretaryService:
         except Exception as exc:
             self._mark_failed(rid)
             with self._jobs_lock:
-                self._errors[rid]=(epoch,str(exc))
+                tracker=self._progress.get(rid)
+                self._errors[rid]=(epoch,str(exc),self._active.get(rid,''),tracker.snapshot('error') if tracker else {})
         finally:
             try:
                 self._after_turn()
             finally:
                 with self._jobs_lock:
                     self._active.pop(rid,None)
+                    self._progress.pop(rid,None)
 
     def close(self):
         self._pool.shutdown(wait=True)
+        self._preview_pool.shutdown(wait=True)
         self._store.close()
 
     def turn_result(self,session,request_id):
@@ -288,6 +367,8 @@ class SecretaryService:
                 jobs=[]
                 with self._jobs_lock:
                     active=dict(self._active)
+                    progress={row['request_id']:self._progress[row['request_id']].snapshot(row['status'])
+                              for row in rows if row['request_id'] in self._progress}
                     self._errors={rid:data for rid,data in self._errors.items() if data[0]==epoch}
                     self._latest={name:value for name,value in self._latest.items() if value['epoch']==epoch}
                     errors=dict(self._errors)
@@ -306,10 +387,14 @@ class SecretaryService:
                     if not row['visible'] and not provisional:
                         continue
                     status={'completed':'done','failed':'error'}.get(row['status'],row['status'])
-                    error=errors.get(rid,(None,''))[1]
+                    _,error,last_stage,stopped_progress=errors.get(rid,(None,'','',{}))
+                    experience=self._store.request_experience(session,rid)
+                    timing=progress.get(rid,stopped_progress)
+                    if experience and not timing:
+                        timing=TurnProgress().snapshot(status)
                     jobs.append(dict(request_id=rid,user_id=row['user_id'],answer_id=row['answer_id'],
                                      text=row['user_text'],submitted_at=row['submitted_at'],
-                                     status=status,stage=active.get(rid,''),error=error))
+                                     status=status,stage=active.get(rid,last_stage),error=error,**experience,**timing))
                 history=self._decorate_history(session,[messages[i] for i in sorted(messages)])
         return history,jobs
 

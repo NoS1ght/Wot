@@ -5,6 +5,7 @@ from copy import copy
 from . import graph_review, representations as reps
 from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots, tiered_reader_input
 from .evidence_filter import select_evidence
+from .progress_estimate import history_profile
 from .source_screen import read_spans, neighboring_candidates, grounded_packets, read_observations, scoped_exact_ids
 import json
 import re
@@ -186,12 +187,24 @@ class Engine:
                             previous=()
                             decomposition=(tail_items,tail_metric)
             history = self.store.planning_history(session,before_user_id=user_message)
+            parent_context=self.store.clarification_context(session,rid)
+            parent_history=[dict(role='assistant',text='当前消息是在回答以下初答的追问。下面是只用于消解指代的历史资料，不能重新执行原操作：'
+                                 +json.dumps(parent_context,ensure_ascii=False))] if parent_context else []
+            history+=parent_history
+            planning_text=text
+            if parent_context:
+                planning_text=(parent_context[0]['original_question']+'\n针对这次答复的用户补充：'+text)
             progress('意图助手 · 拆解请求')
-            items, split_metric = decomposition or self.client.decompose(text,history,self.store.language_habits())
+            items, split_metric = decomposition or self.client.decompose(planning_text,history,self.store.language_habits())
+            if parent_context and (not items or any(i.get('kind')!='query' for i in items)):
+                # This form refines an answer. Never replay an action from its
+                # parent or turn an answer to a clarification into a new order.
+                items=[dict(id=items[0]['id'] if items else 'followup',kind='query',
+                            quote=planning_text,goal='结合补充与实际记忆回答原问题',depends_on=[])]
             readonly=bool(items) and all(i.get('kind') in ('query','chat') for i in items)
             self.store.request_phase(rid,'readonly' if readonly else 'writing')
             self.store.wait_for_prior_effects(rid,progress)
-            history=self.store.planning_history(session,before_user_id=user_message)
+            history=self.store.planning_history(session,before_user_id=user_message)+parent_history
             planning_revision=self.store.revision()
             all_rows = self.store.memories()
             trace['intent_items'] = [i.copy() for i in items]
@@ -222,7 +235,7 @@ class Engine:
             elif maintenance:
                 pairs = [(all_rows,[])]
             else:
-                candidates, scores = self.index.search(text,top_k=20,hybrid=False)
+                candidates, scores = self.index.search(planning_text,top_k=20,hybrid=False)
                 record('关键词初筛',candidates,scores)
                 # 姓名/住址等互斥属性和少量最新记录，避免词面变化找不到旧值。
                 combined = {r['id']:r for r in candidates}
@@ -253,7 +266,9 @@ class Engine:
                     vocabulary = reps.load_representations(self.store.db, (r['id'] for r in candidates), quotes=False)
                     candidates = [dict(r, observed_relations=sorted({f['relation']
                                   for f in vocabulary[r['id']]['facts']})) for r in candidates]
-                ops, metric = self.client.plan(text,candidates,raw,history,pending_tasks,items,self.store.validate,all_rows)
+                ops, metric = self.client.plan(planning_text,candidates,raw,history,pending_tasks,items,self.store.validate,all_rows)
+                if parent_context:
+                    ops=[]
                 for check in metric.get('target_checks',[]):
                     record('类别复核 · '+item_map[check['intent_id']]['goal'],[{'id':i} for i in check['ids']])
                 for op in ops:
@@ -890,6 +905,18 @@ class Engine:
                         if cost>limit:
                             raise AnswerCapacityError(f'本项 {len(ids)} 条入选证据估计需要 {cost} token，'
                                                       f'超过本轮明确指定的 {limit} token；未发送删减版。')
+                if parent_context:
+                    parent_context=self.store.await_parent_answer(session,rid,progress)
+                experience=self.store.seal_experience(session,rid,wait_seconds=1 if settings.get('ANSWER_MODEL') else 0)
+                user_details=[c['text'] for c in experience.get('clarifications',()) if not c['followup_id']]
+                if experience:
+                    provisional=dict(preliminary_reply=experience['preview'],clarifying_question=experience['clarifying_question'],
+                                     user_details=user_details)
+                    if parent_context:
+                        provisional['parent_conversation']=parent_context
+                    messages[0]['content']+='\n本轮交流中的初答是待复核的临时建议，不能作为记忆依据。按原问和用户的补充细化终答；初答与已核实证据冲突时自然更正。对已提供的信息不要再追问。父请求仅用于理解本次补充，已经执行的操作不得重复执行。'
+                    answer_text+='\n\n本轮交流：'+json.dumps(provisional,ensure_ascii=False)
+                    trace['reader_clarifications']=list(user_details)
                 messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
                 prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
                 search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in included),
@@ -930,6 +957,10 @@ class Engine:
                 elif not mutated:
                     progress('回答助手 · 生成回复')
                     result, answer_metric = self.client.reply(messages)
+                if user_details and 'skipped' in answer_metric and not mutated and not all_unsupported:
+                    progress('回答助手 · 回应用户补充')
+                    extra,answer_metric=self.client.reply(messages)
+                    result='\n\n'.join(part for part in (result,extra) if part)
                 task_messages = list(dict.fromkeys(r['message'] for r in receipts if r['action'].startswith('TASK_')))
                 if split_reply or receipt_only:
                     for r in display_receipts:
@@ -982,6 +1013,7 @@ class Engine:
                     'manager_usage':[m.get('usage',{}) for m in managers], 'answer_usage':answer_metric.get('usage',{}),
                     **{k:v for k,v in search_metrics.items() if k not in ('steps','followups')}}
                 trace.update(answer=result,answer_messages=[] if 'skipped' in answer_metric else messages)
+                metrics['progress_profile']=history_profile(settings,text,trace,metrics['total_ms'])
                 if intent:
                     metrics['retrieval_intent']=intent
                 pending_choices=choices or (confirmation or {}).get('pending_choices',())

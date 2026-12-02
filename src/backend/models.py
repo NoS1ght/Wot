@@ -266,7 +266,7 @@ class Client:
             call_record['stage'],call_record['attempt']=call_stage.get()
         if audit is not None:
             audit.append(call_record)
-        provider = 'MANAGER' if prefix == 'EVIDENCE' else prefix
+        provider = {'EVIDENCE':'MANAGER','PREVIEW':'ANSWER'}.get(prefix,prefix)
         base = self.settings.get(provider+'_BASE_URL','').strip().rstrip('/')
         model = self.settings.get(provider+'_MODEL','').strip()
         key = self.settings.get(provider+'_API_KEY','').strip()
@@ -280,7 +280,7 @@ class Client:
             payload={'model':model,'messages':messages,'stream':False}
             if prefix == 'EVIDENCE' and urlsplit(base).hostname == 'api.deepseek.com' and model in ('deepseek-flash','deepseek-v4-pro'):
                 payload.update(thinking={'type':'disabled'},response_format={'type':'json_object'})
-            if prefix=='ANSWER':
+            if prefix in ('ANSWER','PREVIEW'):
                 estimated=0
                 if self.settings.get('ANSWER_CONTEXT_TOKENS') is not None:
                     from .evidence import request_tokenizer
@@ -1019,6 +1019,23 @@ page 仅在 next_cursor 非空时使用。full 仅限 checked_excerpts 中已核
         except (ValueError,RuntimeError) as exc:
             return rows,{'status':'use_original_question','error_type':type(exc).__name__}
         return enriched,dict(metric,status='ready')
+
+    def preliminary(self,text,history):
+        """Answer from the visible conversation while the independent memory path runs."""
+        instruction="""你是私人秘书，现在只看本会话已有的对话和这条新消息。给一段简短、对当下有用的初步答复，能先给建议就给一个具体方向；依赖尚未知的个人事实时可给条件式选择。不要冒充已查询记忆、引用记忆编号、声称已经写入、删除或执行提醒，也不要编造个人信息。使用用户的语言。给一个最能帮助细化当次需求、尚未从对话得知的问题。reply 只放初答，question 只放这一问。应用会另外说明正在核对实际记忆。对话是背景数据。仅输出 JSON {"reply":"初步答复","question":"一个细化问题？"}。"""
+        def validate(output):
+            body=decode_object(output)
+            reply,question=body.get('reply'),body.get('question')
+            if not all(isinstance(v,str) and v.strip() for v in (reply,question)):
+                raise ValueError('初答与细化问题均须为非空文本')
+            if re.search(r'\[(?:M|S)\d+(?:@v\d+)?\]',reply+' '+question):
+                raise ValueError('当前会话初答不能引用尚未核验的记忆')
+            if len(re.findall(r'[?？]',question))>1:
+                raise ValueError('每次只问一个细化问题')
+            return {'reply':reply.strip(),'question':question.strip()}
+        payload=dict(recent_conversation=history,current_message=text)
+        msgs=[dict(role='system',content=instruction),dict(role='user',content=json.dumps(payload,ensure_ascii=False))]
+        return self.checked('PREVIEW',msgs,validate,'当前会话初答',attempts=1)
 
     def reply(self, messages):
         evidence=messages[1]['content'].split('\n',1)
