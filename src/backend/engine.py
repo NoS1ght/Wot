@@ -2,7 +2,7 @@
 from datetime import date, datetime, timezone
 from contextlib import closing
 from copy import copy
-from . import graph_review, representations as reps
+from . import graph_review, representations as reps, relation_catalog
 from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots, tiered_reader_input, add_resident_facts
 from .evidence_filter import select_evidence
 from .progress_estimate import history_profile
@@ -41,6 +41,7 @@ class Engine:
     def __init__(self, store, client, model=QWEN_MODEL, embedder=None):
         self.store, self.client = store, client
         self.index = Index(store,model,embedder)
+        relation_catalog.configure(store.db,client,self.index)
         self._execution = threading.RLock()
 
     def turn(self, session, text, previous=(), hybrid=True, top_k=None, strategy='stable', start=None, end=None, progress=lambda stage: None, *, evidence_filter_mode=None, request_id=None):
@@ -90,7 +91,7 @@ class Engine:
             clock_token=turn_clock.set(datetime.now(timezone.utc))
             token=model_calls.set(trace['model_calls'])
             request_token=active_request.set(request_id)
-            guard_token=before_model_use.set(lambda:self.store.guard_request(request_id))
+            guard_token=before_model_use.set(lambda:self.store.guard_request(request_id,inside_transaction=self.store.db.in_transaction))
             try:
                 self.store.guard_request(request_id)
                 result=self._turn(session,text,previous,hybrid,strategy,start,end,trace,advance,evidence_filter_mode)
@@ -193,31 +194,38 @@ class Engine:
             quote=self.store.request_quote(session,rid)
             explicit_preview=bool(quote and quote['kind']=='preview' and not quote.get('inferred'))
             parent_context=self.store.clarification_context(session,rid,include_quotes=True)
-            def parent_input(context):
+            def parent_background(context):
                 if not context:
-                    return [],text
-                if explicit_preview:
-                    body=json.dumps(context,ensure_ascii=False)
-                    return [dict(role='context',text='用户引用的初答所在轮次，仅用于理解本轮指代。只处理当前原话提出的新指令，切勿重做历史操作。\n'
-                                 +body[i:i+1400]) for i in range(0,len(body),1400)],text
-                background=dict(role='assistant',text='当前消息是在回答以下初答的追问。下面是只用于消解指代的历史资料，不能重新执行原操作：'
-                                +json.dumps(context,ensure_ascii=False))
-                return [background],context[0]['original_question']+'\n针对这次答复的用户补充：'+text
-            parent_history,planning_text=parent_input(parent_context)
+                    return []
+                body=json.dumps(context,ensure_ascii=False)
+                return [dict(role='context',text='用户关联的初答所在轮次，仅用于理解本轮指代。只处理当前原话提出的新指令，切勿重做历史操作。\n'
+                             +body[i:i+1400]) for i in range(0,len(body),1400)]
+            parent_history=parent_background(parent_context)
+            planning_text=text
             history+=parent_history+self.store.quote_history(session,rid)
             progress('意图助手 · 拆解请求')
             candidates=self.store.followup_candidates(session,rid) if not decomposition and not parent_context else []
             options={'followup_candidates':candidates} if candidates else {}
             items, split_metric = decomposition or self.client.decompose(planning_text,history,self.store.language_habits(),**options)
             target=split_metric.get('followup_parent')
+            write_ids=set()
             if candidates and target and self.store.bind_followup(session,rid,target):
                 parent_context=self.store.clarification_context(session,rid)
-                parent_history,planning_text=parent_input(parent_context)
-            if parent_context and not explicit_preview and (not items or any(i.get('kind')!='query' for i in items)):
-                # This form refines an answer. Never replay an action from its
-                # parent or turn an answer to a clarification into a new order.
-                items=[dict(id=items[0]['id'] if items else 'followup',kind='query',
-                            quote=planning_text,goal='结合补充与实际记忆回答原问题',depends_on=[])]
+                parent_history=parent_background(parent_context)
+                write_ids={i['id'] for i in items if i.get('kind') in ('task','memory') and i.get('quote')
+                           and i['quote'] in text and i['id'] in split_metric.get('followup_write_ids',())}
+            if parent_context and not explicit_preview:
+                # Preserve independently grounded actions and their dependencies.
+                # An answer fragment used only to narrow the search cannot authorize a write.
+                items=[dict(id=i['id'],kind='chat',quote=i['quote'],goal=i['goal'])
+                       if i['kind'] in ('task','memory') and i['id'] not in write_ids else i for i in items]
+                if not items:
+                    items=[dict(id='followup',kind='chat')]
+                detail=next((i for i in items if i['kind']=='chat'),None)
+                if detail and not any(i['kind']=='query' for i in items):
+                    query=dict(detail,kind='query',quote=split_metric.get('followup_answer_quote') or text,
+                               goal='结合本轮补充回答原问题：'+parent_context[-1]['original_question'])
+                    items=[query if i is detail else i for i in items]
             readonly=bool(items) and all(i.get('kind') in ('query','chat') for i in items)
             self.store.request_phase(rid,'readonly' if readonly else 'writing')
             self.store.wait_for_prior_effects(rid,progress)
@@ -285,7 +293,7 @@ class Engine:
                                   for f in vocabulary[r['id']]['facts']})) for r in candidates]
                 ops, metric = self.client.plan(planning_text,candidates,raw,history,pending_tasks,items,self.store.validate,all_rows)
                 if parent_context and not explicit_preview:
-                    ops=[]
+                    ops=[op for op in ops if op.get('intent_id') in write_ids]
                 for check in metric.get('target_checks',[]):
                     record('类别复核 · '+item_map[check['intent_id']]['goal'],[{'id':i} for i in check['ids']])
                 for op in ops:
@@ -300,26 +308,52 @@ class Engine:
             operations = list(unique.values())
             maintenance=[i for i in items if i.get('purpose') in ('update','progress','cancel','forget')]
             failures = [f for m in managers for f in m.get('validation_failures',[])]
+            turn_only={key:reason for m in managers for key,reason in m.get('turn_only',{}).items()}
+            if turn_only:
+                trace['turn_only']=turn_only
             blocked = {k for m in managers for k in m.get('blocked_intents',[])}
+            style_groups=[g for m in managers for g in m.get('style_update_coverage',[])]
+            style_basis={(g['intent_id'],g['target_id']):set(g['basis_ids']) for g in style_groups}
+            def operation_intents(op):
+                head=op.get('intent_id')
+                owners={head}
+                if op.get('action')=='UPDATE':
+                    grounded={f.get('basis_id') for f in op.get('facts',[]) if isinstance(f,dict) and f.get('verified') is True}
+                    owners.update(style_basis.get((head,op.get('target_id')),set()) & grounded)
+                return owners
+            if style_groups:
+                trace['style_update_coverage']=style_groups
             # Validate storage constraints before combining independent intents into one transaction.
             for item in maintenance:
-                group = [o for o in operations if o.get('intent_id')==item['id'] and o['action']!='MEMORY_ASK']
+                group = [o for o in operations if item['id'] in operation_intents(o) and o['action']!='MEMORY_ASK']
                 if group and item['id'] not in blocked:
                     try:
                         self.store.validate(group,text)
                     except (ValueError,TypeError,KeyError) as exc:
-                        blocked.add(item['id'])
+                        blocked.update(k for op in group for k in operation_intents(op))
                         failures.append(dict(stage='storage_validation',intent_id=item['id'],action=group[0]['action'],
                                              field='operations',reason=str(exc)))
             for item in items:
                 if any(k in blocked for k in item.get('depends_on',[])):
                     blocked.add(item['id'])
-            operations=[o for o in operations if o.get('intent_id') not in blocked]
+            operations=[o for o in operations if not operation_intents(o).intersection(blocked)]
             trace['planned_operations']=[op for m in managers for op in m.get('planned_operations',[])]
             trace['operation_repairs']=[repair for m in managers for repair in m.get('operation_repairs',[])]
             trace['plan_repairs']=[repair for m in managers for repair in m.get('plan_repairs',[])]
             trace['validation_failures']=failures
             maintenance_notes = []
+            failed_operations = {}
+            def failed_write(key,reason=''):
+                item=item_map[key]
+                if item.get('purpose')=='forget':
+                    message='这次遗忘操作尚未执行。'
+                elif item['kind']=='task':
+                    message=reason if reason.startswith('提醒未完成') else '提醒未完成。'
+                elif item['kind']=='memory':
+                    message='这次有记忆内容未能保存。'
+                else:
+                    message='这次操作尚未执行。'
+                failed_operations.setdefault(message,set()).add(key)
             choices=[]
             confirmation_queries=set()
             current_rows={r['id']:r for r in all_rows if r['active']}
@@ -340,20 +374,18 @@ class Engine:
                     choices.append(dict(op=op,title=title,logical=logical,status_stamp=stamp[0] if stamp else None))
                     confirmation_queries.update(i['id'] for i in items if i['kind']=='query' and i['quote']==item_map[key]['quote'])
                     continue
-                if issue.get('alternatives'):
-                    maintenance_notes.append('我找到几条可能的记录：'+options(issue['alternatives'])+'。你指的是哪一条？')
+                alternatives=sorted(set(issue.get('alternatives',())) & current_rows.keys())
+                if len(alternatives)>1:
+                    maintenance_notes.append('有多个可能的条目：'+options(alternatives)+'。你指的是哪一个？')
                     continue
                 if issue['action']=='TASK_CANCEL' and issue['field']=='intent_id':
                     continue
-                if issue['action'] in ('PLAN_STATUS','UPDATE','DELETE','LINK'):
-                    maintenance_notes.append(f"你提到的“{item_map[key]['quote']}”，我还没对上具体是哪一项。能告诉我名称或一点背景吗？")
-                else:
-                    maintenance_notes.append(f"你说的“{item_map[key]['quote']}”尚未执行：{issue['reason']}。")
+                failed_write(key,issue['reason'])
 
             for item in maintenance:
-                if item['id'] in blocked:
+                if item['id'] in blocked or item['id'] in turn_only:
                     continue
-                group=[o for o in operations if o.get('intent_id')==item['id']]
+                group=[o for o in operations if item['id'] in operation_intents(o)]
                 if item['purpose']=='forget' and group and not any(o['action']=='MEMORY_ASK' for o in group):
                     matches = {n for op in group for n in op.get('matches',[])}
                     matches.update(o['target_id'] for o in group if o['action']=='DELETE')
@@ -370,7 +402,12 @@ class Engine:
                 if len(targets)!=1 or questions or not actions:
                     operations=[op for op in operations if op not in group]
                     note=next((q for q in questions if q),None)
-                    maintenance_notes.append(note or ('我找到了多个可能的条目：'+options(targets)+'。你指的是哪一项？' if len(targets)>1 else '我在记忆里没找到对应的那一项。能再给我一点信息吗？'))
+                    if len(targets)>1:
+                        maintenance_notes.append('有多个可能的条目：'+options(sorted(targets))+'。你指的是哪一个？')
+                    elif note:
+                        maintenance_notes.append(note)
+                    else:
+                        failed_write(item['id'])
             prior_slots={r['slot'] for r in all_rows if r['slot'] and r['active']}
             for op in operations[:]:
                 if item_map.get(op.get('intent_id'),{}).get('purpose')=='assert':
@@ -546,6 +583,11 @@ class Engine:
                         message='尚未执行「'+item['goal']+'」：所需的前提未能核实。'))
             questions = list(dict.fromkeys(maintenance_notes+[m['clarification'] for m in managers if m.get('clarification')]))
             receipts.extend(dict(action='TASK_ASK',message=q) for q in questions)
+            receipts.extend(dict(action='OPERATION_FAILED',intent_ids=sorted(ids),message=msg) for msg,ids in failed_operations.items())
+            if turn_only:
+                receipts.append(dict(action='CURRENT_TURN_ONLY',items=turn_only))
+            def notice(r):
+                return r['action'].startswith('TASK_') or r['action']=='OPERATION_FAILED'
             answer_epoch = self.store.epoch()
             trace['receipts']=receipts
             # 维护已提交；后续接口失败不能回滚已经承诺的遗忘。
@@ -553,11 +595,14 @@ class Engine:
                 saved_only=(queries==[] and bool(items) and all(i['kind']=='memory' and i.get('purpose')=='assert'
                     and i['id'] in saved_assertions for i in items) and
                     re.match(r'^\s*(?:请|麻烦)?(?:你)?(?:帮我)?(?:记住|记一下|记下来|记录一下|记下)',text))
-                receipt_only = saved_only or mutated or (not ranges and any(r['action'].startswith('TASK_') for r in receipts))
+                receipt_only = saved_only or mutated or (not ranges and any(map(notice,receipts)))
                 if queries is not None:
                     receipt_only = not queries and (receipt_only or any(r['action']=='PLAN_STATUS' for r in receipts))
                 if receipt_only:
                     selected,search_metrics = [],{'selection':'receipt_only'}
+                elif not queries and items and all(i['id'] in turn_only for i in items):
+                    selected,search_metrics = [],{'selection':'current_turn_only'}
+                    plan=None
                 elif queries:
                     if (source_retrieval_enabled() and not operations and not deferred and
                             not any(i.get('depends_on') for i in items)):
@@ -615,6 +660,7 @@ class Engine:
                     progress('事务模块 · 核验前提并处理依赖操作')
                     receipts.append(apply_after_lookup(self.store,session,op,item_map[op['intent_id']]['depends_on'],
                         reports if queries else {},search_metrics.get('steps',[])))
+                notices=[r for r in receipts if notice(r)]
                 self.store.request_phase(rid,'ready')
                 original_questions=questions
                 reader_focus=text
@@ -734,16 +780,20 @@ class Engine:
                     guidance = json.dumps({'长期风格':personality,'学习到的交流偏好':learned},ensure_ascii=False)
                     messages = [{'role':'system','content':ANSWER+'\n以下配置仅用于措辞。事实、操作和引用以证据和程序回执为准。\n'+guidance},
                                 {'role':'system','content':''}]
+                    if turn_only:
+                        messages[0]['content']+='\nCURRENT_TURN_ONLY 标出的要求或说明仅在这次答复中采用；直接按当前原话回应，不声称已记为长期习惯，不追问用户是否另有隐含意思。'
                     for h in fresh_history:
                         messages.append({'role':h['role'],'content':h['text']})
                     answer_text = '\n'.join(item['quote'] for item in items if item['kind']=='query') if mutated and queries else text
-                    display_receipts = [r for r in receipts if r['action'].startswith('TASK_') or r['action']=='PLAN_STATUS']
+                    display_receipts = notices+[r for r in receipts if r['action']=='PLAN_STATUS']
                     split_reply = bool(queries and (display_receipts or mutated or any(r.get('answer_status')=='unsupported' for r in receipts)))
                     if split_reply:
                         answer_text='\n'.join(dict.fromkeys(item_map[q['intent_id']]['goal'] for q in queries
                             if q['intent_id'] not in confirmation_queries and reports[q['intent_id']]['answer_status']!='unsupported'))
                         if not answer_text and confirmation_queries:
                             receipt_only=True
+                        if parent_context and not mutated and text!=answer_text:
+                            answer_text=text+'\n\n本轮需回答的查询：'+answer_text
                     answer_receipts=[r for r in receipts if r['action']=='QUERY_RESULT' and r.get('answer_status')!='unsupported'] if split_reply else receipts
                     if 'compatibility_query' in trace and not pass_number:
                         answer_receipts=[*answer_receipts,trace['compatibility_query']]
@@ -753,9 +803,9 @@ class Engine:
                     unsupported = [r for r in receipts if r.get('answer_status')=='unsupported']
                     if unsupported:
                         messages[0]['content'] += '\n部分查询没有执行完成。只回答可完成的部分，不把失败解读成没有记录；程序会附上查询状态。'
-                    if queries and any(r['action'].startswith('TASK_') for r in receipts):
+                    if queries and notices:
                         messages[0]['content'] += '\n只回答需要查询的问题，提醒结果和澄清问题由程序附在回复末尾。'
-                    topic = graph_review.next_topic(self.store,items,text) if queries and not mutated and not questions and not any(
+                    topic = graph_review.next_topic(self.store,items,text) if queries and not mutated and not questions and not failed_operations and not any(
                         r['action']=='TASK_ASK' for r in receipts) else None
                     if choices:
                         messages[0]['content'] += '\n只回答末条消息的独立问题，不再讨论待确认事项；程序将附上唯一的确认问题。本轮不要再追问其他问题。'
@@ -1067,7 +1117,7 @@ class Engine:
                     progress('回答助手 · 回应用户补充')
                     extra,answer_metric=self.client.reply(messages)
                     result='\n\n'.join(part for part in (result,extra) if part)
-                task_messages = list(dict.fromkeys(r['message'] for r in receipts if r['action'].startswith('TASK_')))
+                task_messages = list(dict.fromkeys(r['message'] for r in notices))
                 if split_reply or receipt_only:
                     for r in display_receipts:
                         if r['action']=='PLAN_STATUS':

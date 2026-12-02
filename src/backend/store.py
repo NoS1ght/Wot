@@ -19,12 +19,13 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-from . import graph_review, provenance, representations as reps, resident
+from . import graph_review, provenance, representations as reps, resident, relation_catalog
 from .calendar_query import KINDS, CERTAINTIES, legacy_time
 from .secretary import SCHEMA, apply_task
+from .communication_scope import turn_only_reason, confirmed_interpretation
 
 PREVIEW_FALLBACK='我先按你目前提供的信息来处理。'
-QUESTION_FALLBACK='这次你最希望我优先考虑哪个条件？'
+QUESTION_FALLBACK=''
 
 class Store:
     def __init__(self, path, log_path=None):
@@ -109,6 +110,7 @@ class Store:
                     if 'snapshot_ready' not in {r['name'] for r in self.db.execute('PRAGMA table_info(turn_requests)')}:
                         self.db.execute('ALTER TABLE turn_requests ADD COLUMN snapshot_ready INTEGER NOT NULL DEFAULT 0')
             provenance.migrate(self.db)
+            relation_catalog.install(self.db)
             resident.install(self.db)
             from . import derive_queue
             derive_queue.install(self.db)
@@ -118,7 +120,7 @@ class Store:
 
     def _connect(self):
         self.lock = threading.RLock()
-        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=15)
+        self.db = sqlite3.connect(self.path, check_same_thread=False, timeout=15, factory=relation_catalog.Connection)
         self.db.row_factory = sqlite3.Row
         self.db.execute('PRAGMA foreign_keys=ON')
         self.db.execute('ATTACH DATABASE ? AS logs',(self.log_path,))
@@ -128,6 +130,10 @@ class Store:
         child = object.__new__(Store)
         child.path,child.log_path,child._updates = self.path,self.log_path,self._updates
         child._connect()
+        child.db.relation_model = self.db.relation_model
+        child.db.relation_min_similarity = self.db.relation_min_similarity
+        child.db.relation_encoder = self.db.relation_encoder
+        child.db.relation_judge = self.db.relation_judge
         return child
 
     def _notify(self):
@@ -611,11 +617,14 @@ class Store:
             return resident.context(self.db,settings or {},exclude_ids)
 
     def language_habits(self):
-        return [r[0] for r in self.db.execute("""SELECT DISTINCT f.object FROM memory_facts f
+        rows=self.db.execute("""SELECT f.object,f.quote,f.qualifiers,x.text FROM memory_facts f
+            JOIN messages x ON x.id=f.message_id AND x.usable AND x.role='user'
             JOIN memories m ON m.id=f.revision_id JOIN readable_revisions a ON a.id=m.id
             WHERE m.active AND f.relation='interpretation' AND f.subject='用户'
               AND NOT coalesce(json_extract(f.qualifiers,'$.negated'),0)
-              AND coalesce(json_extract(f.qualifiers,'$.certainty'),'confirmed')='confirmed'""")]
+              AND coalesce(json_extract(f.qualifiers,'$.certainty'),'confirmed')='confirmed'""")
+        return list(dict.fromkeys(value for value,quote,qualifiers,raw in rows
+            if confirmed_interpretation(dict(relation='interpretation',object=value,quote=quote,**json.loads(qualifiers)),raw)))
 
     def shown_dates(self):
         shown = {}
@@ -877,7 +886,12 @@ class Store:
         return self.db.execute("""SELECT 1 FROM sources s JOIN messages m ON m.id=s.message_id
             WHERE s.memory_id=? AND s.quote=? AND m.text=? LIMIT 1""", (mid, quote, text)).fetchone() is not None
 
-    def validate(self, operations, user_text):
+    def verified_style_scope(self,candidate_ids):
+        from .style_maintenance import scope
+        with self.lock:
+            return scope(self.db,candidate_ids)
+
+    def validate(self, operations, user_text, *, bind_relations=False):
         if not isinstance(operations, list) or len(operations) > 1000:
             raise ValueError("operations 必须是数组，且不能超过 1000 项。")
         active = {r['id']: r for r in self.memories()}
@@ -936,6 +950,9 @@ class Store:
                 clean.append(item)
                 continue
             text, quote = op.get('text'), op.get('quote')
+            if turn_only_reason(op,user_text) or any(isinstance(f,dict) and not confirmed_interpretation(f,user_text)
+                                                    for f in op.get('facts') or []):
+                raise ValueError('当前原话不足以作为长期交流偏好或用语约定的依据。')
             if not isinstance(text,str) or not text.strip() or len(text)>1200:
                 raise ValueError("每条记忆需包含 1～1200 字符。")
             if not isinstance(quote,str) or not quote.strip() or quote not in user_text:
@@ -981,10 +998,37 @@ class Store:
                     raise ValueError("过期时间已经过去。")
             item['expires_at'] = expiry or None
             item.update(facts=op.get('facts'),search_terms=op.get('search_terms',[]))
+            if 'style_sources' in op:
+                spans=op['style_sources']
+                if (action!='UPDATE' or not style or not slot.startswith('style.') or not isinstance(spans,list)
+                        or not spans or not all(isinstance(q,str) and q.strip() and q in quote for q in spans)
+                        or not isinstance(item['facts'],list) or not item['facts']
+                        or not all(isinstance(f,dict) and isinstance(f.get('quote'),str) and f['quote']
+                                   and any(f['quote'] in q for q in spans) for f in item['facts'])):
+                    raise ValueError('合并修正须保留每项事实对应的原句。')
+                source_ranges=[(q,provenance.occurrences(user_text,q)) for q in spans]
+                for fact in item['facts']:
+                    offset=fact.get('offset')
+                    if offset is not None and (type(offset) is not int or
+                            offset not in provenance.bound_starts(fact['quote'],source_ranges)):
+                        raise ValueError('合并修正的事实位置须落在已核对的来源中。')
+                item['style_sources']=list(dict.fromkeys(spans))
             if 'resident' in op:
                 marker=resident.nomination(op['resident'])
                 if marker and marker['quote'] in quote:
                     item['resident']=marker
+            if bind_relations and isinstance(item['facts'],list):
+                previous = {r[0] for r in self.db.execute(
+                    'SELECT DISTINCT relation FROM fact_entries WHERE revision_id=?',(item.get('target_id'),))}
+                canonical = []
+                for fact in item['facts']:
+                    if (isinstance(fact,dict) and all(isinstance(fact.get(k),str) and fact[k].strip()
+                            for k in ('subject','relation','object','quote')) and fact['quote'] in user_text
+                            and confirmed_interpretation(fact,user_text)):
+                        _,name = relation_catalog.resolve(self.db,fact['relation'],fact,write=True,previous=previous)
+                        fact=dict(fact,relation=name)
+                    canonical.append(fact)
+                item['facts']=canonical
             if action == 'ADD' and slot:
                 _, conflict = self._match_add(item, self._fingerprint(item), user_text)
                 if conflict is not None:
@@ -1025,7 +1069,7 @@ class Store:
                 self.guard_request(request_id,inside_transaction=True)
                 if expected_revision is not None and self.revision()!=expected_revision:
                     raise ValueError('条件核验后记忆已更新')
-                operations = self.validate(memory_ops, confirmation['text'] if confirmation else text)
+                operations = self.validate(memory_ops, confirmation['text'] if confirmation else text,bind_relations=True)
                 mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
                 if (planning_revision is not None and planning_revision!=self.revision()
                         and (mutating or any(o['action'] in ('PLAN_STATUS','LINK') for o in operations))):
@@ -1111,9 +1155,14 @@ class Store:
                             VALUES(?,?,?,?,?,?,?,?,?,?)""", (op['kind'],op['text'],op['slot'],op['state'],op['event_start'],op['event_end'],op['expires_at'],now(),op.get('target_id'),fingerprint)).lastrowid
                         writes = True
                         action = 'ADD' if op['action']=='ADD' else 'REPLACEMENT'
-                    _, added = provenance.link(self.db, mid, source, op['quote'])
-                    writes |= added
-                    if reps.persist(self.db,mid,source,text,op['quote'],op):
+                    spans=op.get('style_sources')
+                    for source_quote in spans or [op['quote']]:
+                        _,added=provenance.link(self.db,mid,source,source_quote)
+                        writes |= added
+                    installed=reps.persist(self.db,mid,source,text,op['quote'],op,source_quotes=spans)
+                    if spans and not installed:
+                        raise ValueError('合并修正未能完整保存其事实来源。')
+                    if installed:
                         writes=True
                     resident.register(self.db,mid,source,op['quote'],proposed=op.get('resident'),raw=text,submitted=op.get('facts'))
                     if op['kind']=='episode':
@@ -1136,6 +1185,8 @@ class Store:
                                         and isinstance(f.get('quote'),str) and f['quote'] and f['quote'] in op['quote']):
                                     basis.setdefault(f['basis_id'],set()).add(reps.fact_key(f))
                             receipt['covered_intents']=[k for k,values in basis.items() if values<=stored]
+                            if spans and set(receipt['covered_intents'])!=set(basis):
+                                raise ValueError('合并修正未能完整保存其事实。')
                     receipts.append(receipt)
                 if writes or mutating:
                     self.bump(privacy=mutating)

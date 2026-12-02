@@ -131,7 +131,9 @@ class SourcePlanEnvelopeTests(unittest.TestCase):
                     if 'spans' in candidates[0]:
                         return json.dumps(dict(evidence=[dict(id=1,question=1,role='direct',ref=1,point='play')],other=[])),{}
                     return json.dumps(dict(keep=[1],uncertain=[],drop=[])),{}
-                with (patch.object(client,'decompose',return_value=([query_item()],{})),
+                # This fixture replays the planner envelope; predicate equivalence has its own replay.
+                with (patch('v3.src.backend.relation_catalog.configure'),
+                      patch.object(client,'decompose',return_value=([query_item()],{})),
                       patch.object(client,'call',side_effect=respond) as calls,
                       patch.object(client,'review',return_value={'action':'finish'}),
                       patch.object(client,'reply',return_value=('They play in the snow [M1].',{})) as reader):

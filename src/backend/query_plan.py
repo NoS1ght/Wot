@@ -142,7 +142,8 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         return [],outcome
     if op not in OPS:
         return unsupported('unsupported_operation')
-    filters=plan['filters']
+    from . import relation_catalog
+    filters=dict(plan['filters'])
     if set(filters)-{'kind','state','time_kind','status','relation','direction','depth','function','subject','object'}:
         return unsupported('unsupported_filter')
     conditions=[]
@@ -195,7 +196,23 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
     collect_context = bool(source_entities)
     terms=entity_terms(plan)
     ids={i for e in plan['entities'] if isinstance(e,dict) for i in [e.get('id'),*e.get('candidate_ids',[])] if type(i)==int}
-    fields=plan['requested_fields']
+    raw_relation=filters.get('relation')
+    labels=dict.fromkeys([*plan['requested_fields'], *([raw_relation] if raw_relation else [])])
+    normalized={label:relation_catalog.resolve(store.db,label,query) for label in labels}
+    fields=[normalized[label][1] if normalized[label] else label for label in plan['requested_fields']]
+    field_ids={normalized[label][0] for label in plan['requested_fields'] if normalized[label]}
+    relation_id=normalized[raw_relation][0] if normalized.get(raw_relation) else None
+    def matches_relation(fact):
+        if relation_id and fact.get('relation_id'):
+            return fact['relation_id']==relation_id
+        return fact['relation'].casefold()==filters.get('relation','').casefold()
+    unresolved_relation=False
+    if raw_relation:
+        if normalized[raw_relation]:
+            filters['relation']=normalized[raw_relation][1]
+        elif store.db.relation_judge is not None:
+            unresolved_relation=True
+            filters.pop('relation')
     candidates=[]
     unchecked=[]
     unresolved_commitments=0
@@ -297,7 +314,8 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                         if verdict is None and len(unchecked)<12:
                             unchecked.append(r['id'])
                     continue
-        elif bound and not any(all(f[k].casefold()==v for k,v in bound.items()) for f in rep['facts']):
+        elif bound and not any(all(matches_relation(f) if k=='relation' else f[k].casefold()==v
+                                   for k,v in bound.items()) for f in rep['facts']):
             uncertain |= incomplete
             continue
         row=dict(r,as_of=instant,matched=matched,direct=direct,named=named,rep=rep)
@@ -334,7 +352,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         localized=limits(located or candidates) if terms or ids else {}
         exact={}
         for row in localized.values():
-            matches=[f for f in row['rep']['facts'] if f['relation'] in fields and
+            matches=[f for f in row['rep']['facts'] if (f.get('relation_id') in field_ids or f['relation'] in fields) and
                      (not terms or f['subject'].casefold() in terms or row['memory_id'] in ids
                       or f['subject'].casefold() in alias_subjects)]
             if matches:
@@ -380,16 +398,16 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
     elif op=='relation':
         rel=filters.get('relation')
         direction=filters.get('direction','out')
-        if not rel or direction not in ('in','out') or not terms:
+        if (not rel and not unresolved_relation) or direction not in ('in','out') or not terms:
             return unsupported('relation_requires_entity_predicate_direction')
         frontier=set(terms)
         selected={}
-        for _ in range(min(2,max(1,int(filters.get('depth',1))))):
+        for _ in range(1 if unresolved_relation else min(2,max(1,int(filters.get('depth',1))))):
             following=set()
             for r in scoped:
                 for f in r['rep']['facts']:
                     a,b=(f['subject'],f['object']) if direction=='out' else (f['object'],f['subject'])
-                    if f['relation']==rel and a.casefold() in frontier and not f.get('negated'):
+                    if (unresolved_relation or matches_relation(f)) and a.casefold() in frontier and not f.get('negated'):
                         selected[r['id']]=r
                         following.add(b.casefold())
             frontier=following
@@ -500,6 +518,11 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
     outcome.update(coverage='partial' if reasons else 'complete',hits=[r['id'] for r in page],
                    matched_count=len(all_ids),matched_facts=matched_fact_ids,exact_ids=[r['id'] for r in structured],
                    selection=semantic.get('selection','structured'),scoring=semantic)
+    if unresolved_relation:
+        outcome.update(answer_status='unknown',coverage='partial',exact_ids=[],matched_facts={})
+        outcome.pop('aggregate',None)
+        outcome['missing_facts'].append(raw_relation)
+        outcome['coverage_reasons'].append('关系含义未确认，候选需按来源核验')
     if collect_context:
         outcome['source_scope_entities'] = source_entities
         outcome['source_scope_ids'] = context_ids

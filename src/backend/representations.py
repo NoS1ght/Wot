@@ -3,7 +3,8 @@ import json
 import re
 from datetime import datetime, time, timezone, timedelta
 
-from . import provenance
+from . import provenance, relation_catalog
+from .communication_scope import confirmed_interpretation
 
 FACT_FIELDS = ('subject', 'relation', 'object', 'time', 'condition', 'scope', 'certainty', 'negated')
 
@@ -143,14 +144,21 @@ CREATE TABLE IF NOT EXISTS bubble_details(message_id INTEGER PRIMARY KEY REFEREN
  written TEXT NOT NULL,cited TEXT NOT NULL);
 """
 
-def persist(db, revision, message, raw, quote, data, *, supplement=False):
+def persist(db, revision, message, raw, quote, data, *, supplement=False, source_quotes=None):
     """Bind extracted facts to the exact source; keep supplemental facts outside write identity."""
-    linked = db.execute("""SELECT m.text,s.starts FROM source_ranges s JOIN messages m ON m.id=s.message_id
-        JOIN memories k ON k.id=s.memory_id WHERE k.active AND s.memory_id=? AND s.message_id=? AND s.quote=?
-        AND (k.expires_at IS NULL OR julianday(k.expires_at)>julianday('now'))""",(revision,message,quote)).fetchone()
-    if not linked:
+    sql="""SELECT m.text,s.quote,s.starts FROM source_ranges s JOIN messages m ON m.id=s.message_id
+        JOIN memories k ON k.id=s.memory_id WHERE k.active AND s.memory_id=? AND s.message_id=?
+        AND (k.expires_at IS NULL OR julianday(k.expires_at)>julianday('now'))"""
+    params=(revision,message)
+    if source_quotes is None:
+        sql+=' AND s.quote=?'
+        params+= (quote,)
+    links=db.execute(sql,params).fetchall()
+    allowed={quote} if source_quotes is None else set(source_quotes)
+    source_spans=[(q,json.loads(starts)) for _,q,starts in links if q in allowed]
+    if not source_spans or {q for q,_ in source_spans}!=allowed:
         return False
-    raw, source_starts = linked[0], json.loads(linked[1])
+    raw=links[0][0]
     prior = db.execute('SELECT status,terms FROM representations WHERE revision_id=?',(revision,)).fetchone()
     ready = prior is not None and prior['status']=='ready'
     if ready and not supplement:
@@ -169,15 +177,19 @@ def persist(db, revision, message, raw, quote, data, *, supplement=False):
             fields = [f[k] for k in ('subject','relation','object','quote')]
             if not all(isinstance(v,str) and v.strip() for v in fields):
                 raise ValueError
-            starts = provenance.bound_starts(fields[3], [(quote,source_starts)])
+            starts = provenance.bound_starts(fields[3], source_spans)
             if not starts:
                 raise ValueError
+            if not confirmed_interpretation(f,raw):
+                continue
             if f.get('offset') is not None:
                 offset = f['offset']
                 if type(offset) is not int or offset not in starts:
                     raise ValueError
                 starts = [offset]
             facts.append((f, starts))
+        if not facts and not ready:
+            raise ValueError
     except (KeyError, TypeError, ValueError):
         if not ready:
             db.execute("INSERT OR REPLACE INTO representations VALUES(?, '[]','failed')",(revision,))
@@ -188,6 +200,13 @@ def persist(db, revision, message, raw, quote, data, *, supplement=False):
     if changed:
         db.execute("INSERT OR REPLACE INTO representations VALUES(?,?,'ready')",
                    (revision,json.dumps(merged_terms,ensure_ascii=False)))
+    old_names = {r[0] for r in db.execute("""SELECT relation FROM fact_entries
+        WHERE revision_id=(SELECT supersedes FROM memories WHERE id=?)""",(revision,))}
+    resolved = []
+    for f, starts in facts:
+        rid, name = relation_catalog.resolve(db, f['relation'], f, write=True, previous=old_names)
+        resolved.append((dict(f, relation=name, relation_id=rid), starts))
+    facts = resolved
     if ready:
         facts = _new_supplements(representation(db,revision,quotes=True)['facts'], facts, quote)
     for f, starts in facts:
@@ -195,9 +214,15 @@ def persist(db, revision, message, raw, quote, data, *, supplement=False):
         q = f['quote']
         ref = provenance.reference(db,message,raw,q,starts)
         qualifiers = {k:f[k] for k in FACT_FIELDS[3:] if f.get(k) is not None}
-        added = db.execute('INSERT OR IGNORE INTO fact_entries VALUES(?,?,?,?,?,?,?)',
+        if f['relation']=='interpretation':
+            anchors=[f.get(k) for k in ('expression_quote','meaning_quote')]
+            if all(isinstance(a,str) and a and a in q for a in anchors):
+                qualifiers['usage_spans']=[[q.index(a),q.index(a)+len(a)] for a in anchors]
+            elif 'usage_spans' in f and f['object'] not in q:
+                qualifiers['usage_spans']=f['usage_spans']
+        added = db.execute('INSERT OR IGNORE INTO fact_entries VALUES(?,?,?,?,?,?,?,?)',
             (revision,*key,f['object'],ref,json.dumps(qualifiers,ensure_ascii=False,sort_keys=True),
-             'derived' if ready else 'core'))
+             'derived' if ready else 'core', f['relation_id']))
         changed |= added.rowcount>0
     return changed
 
@@ -206,7 +231,7 @@ def load_representations(db, revision_ids, *, quotes=True, at=None, core_only=Fa
     """Read facts for the caller's eligible revisions at one recorded instant."""
     revisions = list(dict.fromkeys(revision_ids))
     result = {mid: dict(status='pending', search_terms=[], facts=[]) for mid in revisions}
-    fields = ('subject', 'relation', 'object', 'message_id', 'offset') + (('quote',) if quotes else ())
+    fields = ('subject', 'relation', 'relation_id', 'object', 'message_id', 'offset') + (('quote',) if quotes else ())
     ref_table = 'quoted_ranges' if quotes else 'quote_refs'
     core_filter = "AND f.origin='core'" if core_only else ''
     offset_sql = "CASE WHEN json_array_length(q.starts)=1 THEN json_extract(q.starts,'$[0]') END"
@@ -224,7 +249,7 @@ def load_representations(db, revision_ids, *, quotes=True, at=None, core_only=Fa
         for row in db.execute(f'SELECT revision_id, status, terms FROM representations WHERE revision_id IN ({markers})', ids):
             rep = result[row['revision_id']]
             rep.update(status=row['status'], search_terms=json.loads(row['terms']))
-        for row in db.execute(f"""SELECT f.revision_id,f.subject,f.relation,f.object,q.message_id,
+        for row in db.execute(f"""SELECT f.revision_id,f.subject,f.relation,f.relation_id,f.object,q.message_id,
             {offset_sql} AS offset{quote_sql},f.qualifiers FROM fact_entries f JOIN {ref_table} q ON q.id=f.ref_id
             WHERE f.revision_id IN ({markers}) {source_filter} {core_filter}
             ORDER BY f.revision_id,f.subject,f.relation,f.object,q.message_id,offset,f.qualifiers""", params):

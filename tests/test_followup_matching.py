@@ -20,6 +20,9 @@ class FollowupTests(unittest.TestCase):
         self.intents=[]
         self.answers=[]
         self.match=None
+        self.items=None
+        self.operations=None
+        self.plans=[]
         offline=OfflineModel()
         offline.release()
         def transport(client,channel,messages):
@@ -37,6 +40,13 @@ class FollowupTests(unittest.TestCase):
                     raise AssertionError('intent gate timed out')
                 result=json.loads(output)
                 result['followup_match']=self.match
+                if self.items is not None:
+                    result['items']=self.items
+                output=json.dumps(result,ensure_ascii=False)
+            elif self.operations is not None:
+                self.plans.append(data)
+                result=json.loads(output)
+                result['operations']=self.operations
                 output=json.dumps(result,ensure_ascii=False)
             return output,metric
         for ctx in (patch.object(models,'config',return_value={'ANSWER_MODEL':'fixture'}),
@@ -149,6 +159,73 @@ class FollowupTests(unittest.TestCase):
             self.svc.submit_turn('s',text,request_id=rid,hybrid=False)
             self.wait(rid)
             self.assertIsNone(self.store.request_info(rid)['quote_ref'])
+
+    def mixed_reply(self,flag,legacy=False):
+        self.parent('p','请记住旧口令是红色。','要看哪一天？')
+        self.release.set()
+        detail='只看周五'
+        memory='请记住新项目的颜色是蓝色'
+        reminder='请在2099年1月2日上午九点提醒我交稿'
+        text=f'{detail}。另外，{memory}，{reminder}。'
+        self.match=dict(id='p',question='要看哪一天？',answer_quote=text if legacy else detail,
+                        unique=True,has_new_request=flag)
+        self.items=[
+            dict(id='i',kind='query',quote=detail,goal='核对周五的项目'),
+            dict(id='save',kind='memory',purpose='assert',quote=memory,goal=memory),
+            dict(id='task',kind='task',quote=reminder,goal=reminder)]
+        self.operations=[
+            dict(action='ADD',intent_id='save',kind='semantic',text='新项目的颜色是蓝色',quote=memory,
+                 facts=[dict(subject='新项目',relation='颜色',object='蓝色',basis_id='save',quote=memory,verified=True)]),
+            dict(action='TASK_CREATE',intent_id='task',title='交稿',due='2099-01-02T09:00:00+08:00')]
+        with patch('v3.src.backend.service.start_worker'):
+            self.svc.submit_turn('s',text,request_id='mixed',hybrid=False)
+            self.wait('mixed')
+            self.svc.submit_turn('s',text,request_id='mixed',hybrid=False)
+        self.assertEqual(self.store.request_info('mixed')['quote_ref'],'p:p')
+        self.assertEqual(self.plans[0]['current_user_message'],text)
+        self.assertEqual([r['text'] for r in self.store.memories()],['新项目的颜色是蓝色'])
+        self.assertEqual([r[0] for r in self.store.db.execute('SELECT title FROM tasks')],['交稿'])
+        self.assertEqual(len(self.intents),1)
+        self.assertIn(text,self.answers[-1][-1]['content'])
+
+    def test_answer_and_new_write_request(self):
+        self.mixed_reply(True)
+
+    def test_grounded_new_writes_survive_incorrect_summary_flag(self):
+        self.mixed_reply(False,legacy=True)
+
+    def test_clarification_alone_does_not_authorize_writing_answer_as_memory(self):
+        self.parent('p','项目查询','要看哪一天？')
+        self.release.set()
+        text='只看周五'
+        self.match=dict(id='p',question='要看哪一天？',answer_quote=text,unique=True,has_new_request=False)
+        self.items=[dict(id='i',kind='memory',purpose='assert',quote=text,goal='记下选定日期')]
+        self.operations=[]
+        self.svc.submit_turn('s',text,request_id='info',hybrid=False)
+        self.wait('info')
+        self.assertEqual(self.store.request_info('info')['quote_ref'],'p:p')
+        self.assertEqual([i['kind'] for i in self.plans[0]['items']],['query'])
+        self.assertFalse(self.store.memories())
+
+    def test_legacy_linked_assertions_need_a_current_request_to_store_them(self):
+        candidate=dict(id='p',original_question='筛选设备',question='看哪个楼层和时间？')
+        first='三楼'
+        for second,expected in [('只看周五',[]),('我希望把这个筛选条件记录下来',['a','b']),
+                                ('我不希望把这个筛选条件记录下来',[])]:
+            text=first+'，'+second
+            frame=dict(items=[
+                dict(id='a',kind='memory',purpose='assert',quote=first,goal='设备楼层',triple=['设备','楼层','三楼']),
+                dict(id='b',kind='memory',purpose='assert',quote=second,goal='筛选条件',
+                     triple=['用户','选择',second],context_refs=['a'])],
+                followup_match=dict(id='p',question=candidate['question'],answer_quote=text,
+                                    unique=True,has_new_request=False))
+            client=models.Client({})
+            try:
+                with patch.object(client,'call',return_value=(json.dumps(frame,ensure_ascii=False),{})):
+                    _,metric=client.decompose(text,[],followup_candidates=[candidate])
+                self.assertEqual(metric['followup_write_ids'],expected)
+            finally:
+                client.session.close()
 
     def test_visibility_follows_dialogue_order_without_wall_clock_or_candidate_limit(self):
         uid=self.parent('done','原问','要看哪天？')

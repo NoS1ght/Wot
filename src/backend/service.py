@@ -9,9 +9,9 @@ from contextlib import closing
 from pathlib import Path
 from uuid import uuid4
 
-from . import derive_queue, models, representations, store as storage
+from . import derive_queue, models, representations, relation_catalog, store as storage
 from .engine import Engine
-from .retrieval import ORIGINAL_BGE, QWEN_MODEL
+from .retrieval import Index, ORIGINAL_BGE, QWEN_MODEL
 from .scheduler import start_worker
 from .progress_estimate import TurnProgress
 from .secretary import describe, profile, tasks
@@ -47,7 +47,9 @@ class SecretaryService:
         self._worker = None
         self._derivations = None
         if settings.get('MANAGER_MODEL') and settings.get('MANAGER_BASE_URL'):
-            self._derivations = derive_queue.DerivationWorker(self._store, models.Client(settings))
+            derivation_client = models.Client(settings)
+            relation_catalog.configure(self._store.db,derivation_client,Index(self._store))
+            self._derivations = derive_queue.DerivationWorker(self._store, derivation_client)
             self._store._derivation_worker = self._derivations
             self._derivations.wake()
         self._store.schedule_review()
