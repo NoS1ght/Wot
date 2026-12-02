@@ -36,6 +36,7 @@ def switch_session():
     st.session_state['session'] = st.session_state['picker']
     st.session_state['page'] = '聊天'
     st.session_state.pop('source_revision', None)
+    st.session_state.pop('reply_target', None)
     reset_context()
 
 
@@ -67,6 +68,7 @@ def refresh_epoch(service):
     reset_context()
     st.session_state.pop('submission_failures', None)
     st.session_state.pop('source_revision', None)
+    st.session_state.pop('reply_target', None)
     for key in list(st.session_state):
         if key.startswith('clarification_'):
             st.session_state.pop(key, None)
@@ -95,7 +97,12 @@ def submit_input(service, session, key, hybrid, strategy, start, end, original_r
     text = st.session_state.get(key)
     if not text or not text.strip():
         return
-    refresh_epoch(service)
+    target = st.session_state.get('reply_target')
+    changed = refresh_epoch(service)
+    if target:
+        if not changed:
+            send_reply(service, session, target, text)
+        return
     _, jobs = service.chat_view(session)
     sync_result(service, session, jobs)
     request_id = uuid.uuid4().hex
@@ -203,13 +210,57 @@ def chat_groups(history, jobs):
     return sorted(groups.values(), key=stamp)
 
 
-def render_message(message, show_details=True, reply_to=None):
+def reply_button(job, part, excerpt):
+    if not job.get('experience_enabled', 'stage_total' in job) or job.get('status') == 'error':
+        return
+    if st.button('回复', key=f"reply_{job['request_id']}_{part}", icon=':material/reply:'):
+        st.session_state['reply_target'] = {
+            'session': st.session_state['session'], 'epoch': st.session_state['epoch'],
+            'rid': job['request_id'], 'excerpt': excerpt, 'id': uuid.uuid4().hex,
+        }
+        st.rerun()
+
+
+def send_reply(service, session, target, text):
+    if target['session'] != session or target['epoch'] != service.epoch():
+        st.session_state.pop('reply_target', None)
+        return
+    if target.get('retry') and text != target['retry']:
+        target['id'] = uuid.uuid4().hex
+    try:
+        service.submit_clarification(session, target['rid'], text.strip(), submission_id=target['id'])
+    except ValueError as exc:
+        target.update(error=str(exc), retry=text)
+    except Exception:
+        target.update(error='未能确认是否送达，可重试。', retry=text)
+    else:
+        st.session_state.pop('reply_target', None)
+
+
+def render_quote_bar(service, session):
+    target = st.session_state.get('reply_target')
+    if not target:
+        return
+    # Keep the quote and any retry above the native bottom composer as it grows.
+    with st._bottom.container(key='wot_quote'):
+        label, cancel = st.columns([4, 1])
+        label.text('引用 · ' + ' '.join(target['excerpt'].split())[:80])
+        cancel.button('取消引用', on_click=st.session_state.pop, args=('reply_target', None))
+        if 'error' in target:
+            st.error(target['error'])
+            st.text(target['retry'])
+            st.button('重试补充', on_click=send_reply, args=(service, session, target, target['retry']))
+
+
+def render_message(message, show_details=True, reply_to=None, job=None):
     with st.chat_message(message['role']):
         if reply_to:
             st.write(reply_to)
         st.write(message['text'])
         if show_details:
             bubble_details(message)
+        if job:
+            reply_button(job, message.get('id', 'pending'), message['text'])
 
 
 def render_progress(job):
@@ -231,39 +282,22 @@ def render_progress(job):
     total = job.get('stage_total') or 0
     index = job.get('stage_index') or 0
     stage_label = f'执行节点 {index}/{total} · {stage}' if total else f'执行节点 · {stage}'
-    with st.container(key=f"turn_progress_{job['request_id']}"):
-        st.progress(fraction, text=time_label)
-        st.progress(index / total if total else 0.0, text=stage_label)
+    clock = min(1, max(0, fraction))
+    node = min(1, max(0, index / total)) if total else 0
+    # One stable disclosure per request. The native details element remains open while the clock ticks.
+    rid = job['request_id']
+    with st.container(key=f"turn_progress_{rid}"):
+        st.html(f'<div class="ring-values" style="--clock:{clock:.4f}turn;--node:{node:.4f}turn" '
+                f'data-time="{clock:.4f}" data-node="{node:.4f}"></div>')
+        with st.expander(stage or '执行进度'):
+            st.write(time_label)
+            st.write(stage_label)
 
 
-def submit_clarification(service, session, request_id, epoch, input_key, error_key):
-    if session != st.session_state.get('session') or service.epoch() != epoch:
-        refresh_epoch(service)
-        return
-    text = st.session_state.get(input_key, '').strip()
-    if not text:
-        st.session_state[error_key] = '请先填写补充内容。'
-        return
-    # Retrying the same reply after a lost acknowledgement carries the original ID.
-    identity = json.dumps([session, request_id, epoch, text], ensure_ascii=False)
-    try:
-        service.submit_clarification(session, request_id, text,
-                                     submission_id=uuid.uuid5(uuid.NAMESPACE_URL, identity).hex)
-    except ValueError as exc:
-        st.session_state[error_key] = str(exc)
-    except Exception:
-        st.session_state[error_key] = '未能确认补充是否送达，可以重试。'
-    else:
-        st.session_state.pop(error_key, None)
-        st.session_state[input_key] = ''
-
-
-def render_preview(service, session, job, visible_requests):
+def render_preview(job, visible_requests, *, progress=False):
     preview = job.get('preview')
     question = job.get('clarifying_question')
     clarifications = job.get('clarifications') or []
-    if not (preview or question or clarifications):
-        return
     if preview or question:
         with st.chat_message('assistant'):
             if preview:
@@ -275,6 +309,9 @@ def render_preview(service, session, job, visible_requests):
                 st.write('记忆核查已完成。')
             if question:
                 st.write(question)
+            reply_button(job, 'preview', question or preview)
+    if progress:
+        render_progress(job)
     for item in clarifications:
         if item.get('followup_id') in visible_requests:
             st.write('已收到补充，后续答复会显示在补充消息下方。')
@@ -282,18 +319,6 @@ def render_preview(service, session, job, visible_requests):
         with st.chat_message('user'):
             st.write('对本轮问题的补充')
             st.write(item['text'])
-    if question and not clarifications and job['status'] in ('queued', 'running', 'done'):
-        rid = job['request_id']
-        epoch = st.session_state['epoch']
-        suffix = f'{epoch}_{session}_{rid}'
-        input_key = f'clarification_input_{suffix}'
-        error_key = f'clarification_error_{suffix}'
-        with st.form(f'clarification_form_{suffix}'):
-            st.text_input('回复这个问题', key=input_key, max_chars=6000)
-            st.form_submit_button('提交本轮补充', on_click=submit_clarification,
-                                  args=(service, session, rid, epoch, input_key, error_key))
-            if st.session_state.get(error_key):
-                st.error(st.session_state[error_key])
 
 
 @st.fragment(run_every='1s')
@@ -322,18 +347,20 @@ def chat_history(service, current):
         users = [m for m in group['messages'] if m['role'] == 'user']
         replies = [m for m in group['messages'] if m['role'] != 'user']
         for message in users:
-            render_message(message, show_details=state in (None, 'done'), reply_to=reply_to)
+            render_message(message, show_details=state in (None, 'done'), reply_to=reply_to, job=job)
         if not users and state in ('queued', 'running', 'error') and job.get('text'):
-            render_message({'role':'user','text':job['text']}, show_details=False, reply_to=reply_to)
+            render_message({'role':'user','text':job['text']}, show_details=False, reply_to=reply_to, job=job)
+        if state in ('queued', 'running', 'done') and st.session_state.get('show_receipts', True):
+            st.html('<div class="wot-receipt">✓ 已接收</div>')
         experience = job.get('experience_enabled', 'stage_total' in job)
         if experience:
             if state == 'done':
                 with st.expander('查看初答与补充'):
-                    render_progress(job)
-                    render_preview(service, current, job, questions)
+                    render_preview(job, questions)
+                    st.write('执行节点 · 已完成')
             else:
-                render_progress(job)
-                render_preview(service, current, job, questions)
+                with st.container(key=f"wot_followup_{job['request_id']}"):
+                    render_preview(job, questions, progress=True)
         if state == 'error':
             error = escape(job.get('error') or '这条消息处理失败。')
             st.markdown(f'<div class="request-state request-error" role="alert">{error}</div>',
@@ -344,7 +371,7 @@ def chat_history(service, current):
                         f'<span class="thinking-wheel" aria-hidden="true"></span>{escape(stage)}</div>',
                         unsafe_allow_html=True)
         for message in replies:
-            render_message(message)
+            render_message(message, job=job)
     revision = st.session_state.get('source_revision')
     if revision is not None:
         with st.container(key='wot_source_panel'):
@@ -518,7 +545,8 @@ def main():
         if missing:
             st.warning('请在 .env 或环境变量中配置 '+ '、'.join(missing)+' 后发送消息。')
         chat_history(service, current)
-        input_key = 'chat_input_' + current
+        render_quote_bar(service, current)
+        input_key = f'chat_input_{current}_{st.session_state["epoch"]}'
         st.chat_input('说件想记住的事，或安排一个提醒…', max_chars=6000, key=input_key,
                       disabled=bool(missing), on_submit=submit_input,
                       args=(service, current, input_key, hybrid, strategy, start, end,

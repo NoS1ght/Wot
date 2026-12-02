@@ -51,7 +51,33 @@ button[kind="primary"] { background: var(--wot-accent); border-color: var(--wot-
     margin-left: auto; font-size: 1rem; color: var(--wot-ink);
 }
 .request-error { color: #bc382b; }
-div[class*="st-key-turn_progress_"] { width: min(92%, 30rem); margin-left: auto; gap: .3rem; }
+div[class*="st-key-wot_followup_"] { width: min(92%, 42rem); gap: 0; }
+div[class*="st-key-wot_followup_"] [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarAssistant"]) {
+    width: 100%; max-width: 100%; margin-bottom: 0; border-radius: 1.3rem 1.3rem 0 0 !important;
+}
+div[class*="st-key-turn_progress_"] { position: relative; width: 100%; gap: 0; }
+div[class*="st-key-turn_progress_"] details {
+    background: var(--wot-surface); border: 1px solid var(--wot-line); border-radius: 0 0 1.2rem 1.2rem;
+}
+div[class*="st-key-turn_progress_"] summary { min-height: 2.85rem; padding-left: 3.2rem; }
+div[class*="st-key-turn_progress_"] .element-container:has(.ring-values) {
+    position: absolute; top: .6rem; left: .85rem; width: 1.65rem !important;
+    z-index: 1; pointer-events: none;
+}
+.ring-values { width: 1.65rem; height: 1.65rem; position: relative; }
+.ring-values::before, .ring-values::after {
+    content: ""; position: absolute; inset: 0; border-radius: 50%;
+    background: conic-gradient(#249fb5 var(--clock), var(--wot-line) 0);
+    mask-image: radial-gradient(circle closest-side, transparent 73%, black 76%);
+}
+.ring-values::after { inset: 21%; background: conic-gradient(var(--wot-accent) var(--node), var(--wot-line) 0); }
+.wot-receipt { color: var(--wot-ink); text-align: right; font-size: 1rem; }
+.st-key-wot_quote { border-inline-start: 3px solid var(--wot-accent); padding: .3rem .75rem;
+    background: var(--wot-surface); max-width: 52rem; margin: auto; }
+.st-key-wot_quote [data-testid="stHorizontalBlock"] { align-items: center; flex-wrap: nowrap; }
+.st-key-wot_quote [data-testid="stText"] { overflow-wrap: anywhere; white-space: pre-wrap; }
+div[class*="st-key-reply_"] button { background: transparent; border: 0; min-height: 2rem;
+    padding: .1rem .4rem; color: var(--wot-ink); }
 [data-testid="stProgress"] p, [data-testid="stWidgetLabel"] p,
 [data-testid="InputInstructions"], [data-testid="stText"],
 [data-testid="stExpander"] summary p, [data-testid="stCaptionContainer"] p {
