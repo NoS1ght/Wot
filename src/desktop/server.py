@@ -115,7 +115,9 @@ class WotHandler(BaseHTTPRequestHandler):
                 sessions = service.session_list()
                 sid = parse_qs(url.query).get('session', [''])[0] or (sessions[0]['sid'] if sessions else '')
                 history, jobs = service.chat_view(sid, details=False) if sid else ([], [])
-                payload = dict(epoch=epoch, sessions=sessions, session=sid, messages=dialogue(history,jobs))
+                payload = dict(epoch=epoch, sessions=sessions, session=sid, messages=dialogue(history,jobs),
+                               assistant_name=service.assistant_name(),
+                               busy=any(j['status'] in ('running','queued') for j in jobs))
             self.respond(200, payload)
         except (BrokenPipeError, ConnectionResetError):
             pass

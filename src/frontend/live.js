@@ -3,6 +3,60 @@ let currentEpoch = null;
 let booted = false;
 let privacyGeneration = 0;
 let animation = 0;
+let assistantName = '', connection = 'connecting', previousName = '', needsName = false;
+
+function updateHero() {
+  const name = assistantName || '助手', chat = chats[active];
+  const hour = new Date().getHours();
+  const greeting = hour < 6 ? '夜深了' : hour < 11 ? '早上好' : hour < 14 ? '中午好' : hour < 18 ? '下午好' : '晚上好';
+  const status = connection==='error' ? '服务异常' : connection==='offline' ? '离线' :
+    connection==='connecting' ? '连接中' : chat?.busy || chat?.pending.size ? '思考中' : greeting;
+  const title = el('heroName');
+  if (!title) return;
+  title.textContent = name;
+  title.removeAttribute('textLength');
+  if (title.getComputedTextLength()>320) { title.setAttribute('textLength','320'); title.setAttribute('lengthAdjust','spacingAndGlyphs'); }
+  el('heroStatus').textContent = status;
+  const left=216-(el('heroStatus').getComputedTextLength()+16)/2;
+  el('healthDot').setAttribute('cx',left+4);
+  el('heroStatus').setAttribute('x',left+16);
+  el('healthDot').setAttribute('fill',connection==='online'?'#37ab73':connection==='error'?'#e35454':'#83969d');
+  el('assistantHeading').textContent = document.title = name;
+  el('hero').setAttribute('aria-label',name+' · '+status);
+}
+
+function editName(required) {
+  if(el('nameDialog').open)return;
+  needsName=required;
+  previousName=assistantName;
+  el('nameTitle').textContent=required?'给助手起个名字':'修改助手名字';
+  el('nameInput').value=assistantName;
+  el('nameError').hidden=true;
+  el('cancelName').hidden=required;
+  el('nameDialog').showModal();
+  el('nameInput').select();
+}
+el('rename').onclick=()=>editName(false);
+el('cancelName').onclick=()=>el('nameDialog').close();
+el('nameDialog').oncancel=e=>{if(needsName)e.preventDefault()};
+el('nameDialog').onkeydown=e=>e.stopPropagation();
+el('nameForm').onsubmit=async e=>{
+  e.preventDefault();
+  const save=el('saveName');
+  if(save.disabled)return;
+  save.disabled=true;
+  try {
+    const result=await api('settings/assistant-name',{session:chats[active].sid,epoch:currentEpoch,
+      previous:previousName,value:el('nameInput').value.trim()});
+    assistantName=result.name;
+    el('nameDialog').close();
+    updateHero();
+    await syncChat(chats[active]);
+  } catch(error) {
+    el('nameError').textContent=error.message;
+    el('nameError').hidden=false;
+  } finally {save.disabled=false}
+};
 
 async function api(path, body) {
   const options = {cache: 'no-store'};
@@ -71,6 +125,12 @@ function acceptState(chat, state) {
     if (currentEpoch !== null) resetPrivateView(state.epoch);
     currentEpoch = state.epoch;
   }
+  connection='online';
+  chat.busy=state.busy;
+  assistantName=state.assistant_name || '';
+  updateHero();
+  if (!assistantName && !state.sessions.length && !state.messages.length) editName(true);
+  else if (assistantName && needsName && el('nameDialog').open) el('nameDialog').close();
   for (const row of state.sessions) {
     const found = chats.find(item => item.sid === row.sid);
     if (found) found.name = row.name;
@@ -152,6 +212,9 @@ async function syncChat(chat) {
     const result = await api('state?session='+encodeURIComponent(chat.sid));
     if (generation === privacyGeneration && seq === chat.sequence) acceptState(chat, result);
   } catch (error) {
+    if(seq!==chat.sequence || generation!==privacyGeneration || chat!==chats[active])return;
+    connection=error.status>=500?'error':'offline';
+    updateHero();
     if (chat === chats[active] && !chat.offline) toast(error.message);
     chat.offline = true;
     return;
@@ -226,6 +289,8 @@ async function start() {
     setTimeout(poll, 650);
   } catch (error) {
     toast(error.message);
+    connection=error.status>=500?'error':'offline';
+    updateHero();
     setTimeout(start, 1500);
   }
 }

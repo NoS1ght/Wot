@@ -25,6 +25,9 @@
   padding:.6em;background:var(--ghost);border:1px solid var(--rail);border-radius:8px}
 .wot-markdown pre code {padding:0;background:transparent}
 .wot-markdown a {color:var(--accent);text-decoration:underline;text-underline-offset:.15em}
+.wot-markdown .memory-citation {font-size:.76em;line-height:0;vertical-align:super;
+  margin-inline-start:.12em;white-space:nowrap;color:#61686c}
+.night .wot-markdown .memory-citation {color:#b5bdc1}
 .wot-markdown table {width:100%;table-layout:fixed;border-collapse:collapse}
 .wot-markdown :is(th,td) {padding:.25em;border:1px solid var(--rail);text-align:start}
 .wot-markdown hr {border:0;border-top:1px solid var(--rail)}

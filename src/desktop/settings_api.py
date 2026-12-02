@@ -17,6 +17,8 @@ def _id(data):
 
 def settings_action(service, name, data):
     session = data['session']
+    if name == 'assistant-name':
+        return {'name':service.set_assistant_name(session,_text(data,'value',32),data.get('previous'))}
     if name == 'personality':
         persona, learned = service.personality()
         return {'persona': persona, 'learned': learned}

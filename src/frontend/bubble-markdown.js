@@ -1,6 +1,16 @@
 /* Local markdown-it 15.0.3, shared by live replies and restored history. */
 const bubbleMarkdown = (() => {
   const parser = markdownit({html:false, breaks:true, linkify:false});
+  parser.inline.ruler.after('link', 'memory_citation', (state, silent) => {
+    if (state.linkLevel || state.src[state.pos] !== '[') return false;
+    const match = /^\[([MS]\d+(?:@v\d+)?)[ \t]*\]/.exec(state.src.slice(state.pos, state.posMax));
+    if (!match) return false;
+    if (!silent) state.push('memory_citation', 'sup', 0).content = match[1];
+    state.pos += match[0].length;
+    return true;
+  });
+  parser.renderer.rules.memory_citation = (tokens, index) =>
+    '<sup class="memory-citation">' + parser.utils.escapeHtml(tokens[index].content) + '</sup>';
   const normalLink = parser.validateLink;
   parser.validateLink = href => /^https?:\/\//i.test(href) && normalLink(href);
   parser.renderer.rules.link_open = (tokens, index, options, env, renderer) => {

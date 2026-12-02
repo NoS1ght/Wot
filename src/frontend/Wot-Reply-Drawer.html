@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Wot · 私人秘书</title>
+<title>聊天助手</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#dce9ec;font:15px/1.5 "Microsoft YaHei",system-ui,sans-serif}body.night{background:#071014}
 #stage{position:absolute;inset:50% auto auto 50%;width:432px;height:768px;transform:translate(-50%,-50%) scale(var(--scale,1));background:var(--bg);color:var(--ink);overflow:hidden;box-shadow:0 18px 80px #092f421a;display:flex;flex-direction:column}
@@ -11,11 +11,28 @@ svg{display:block}button,input,textarea,select{font:inherit;color:inherit}button
 button.small{border-radius:20px;background:var(--chip);color:var(--sub);padding:5px 12px}#drawer .block{background:var(--surface);border:1px solid var(--line);border-radius:16px;padding:1px 13px}.row{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:12px 0;min-height:47px;font-size:14px}.row+.row{border-top:1px solid var(--line)}.row select{max-width:150px;border:0;border-radius:7px;padding:3px 4px;background:var(--ghost)}input[type=checkbox]{accent-color:#08778c;width:18px;height:18px}#chatList button{width:100%;text-align:left;background:transparent;padding:11px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}#chatList button[aria-current=true]{color:var(--accent);font-weight:bold}#chatList button+button{border-top:1px solid var(--line)}#drawer .note{font-size:12px;line-height:1.7;margin:18px 1px}.empty{color:var(--sub);text-align:center;padding:85px 35px}.empty strong{display:block;color:var(--ink);font-size:18px;margin-bottom:8px}#toast{position:absolute;z-index:5;bottom:90px;left:50%;transform:translateX(-50%);border-radius:20px;background:var(--ink);color:var(--bg);padding:7px 15px;font-size:12px}
 @keyframes enter{from{transform:translateX(-100%)}to{transform:translateX(0)}}@media(prefers-reduced-motion:reduce){*{animation:none!important}}
 #hero{flex:none;position:relative;z-index:1}
+body.night{color-scheme:dark}
+#drawer,#drawer *,#draft{scrollbar-width:thin;scrollbar-color:var(--ring2) var(--surface)}
+@supports selector(::-webkit-scrollbar){
+ :is(#drawer,#drawer *,#draft){scrollbar-width:auto;scrollbar-color:auto}
+ :is(#drawer,#drawer *,#draft)::-webkit-scrollbar{width:8px;height:8px;background:var(--surface)}
+ :is(#drawer,#drawer *,#draft)::-webkit-scrollbar-thumb{background:var(--ring2);border:2px solid var(--surface);border-radius:8px}
+ :is(#drawer,#drawer *,#draft)::-webkit-scrollbar-thumb:hover{background:var(--accent)}
+ :is(#drawer,#drawer *,#draft)::-webkit-scrollbar-corner{background:var(--surface)}
+}
+#nameDialog{width:min(340px,90vw);border:1px solid var(--line);border-radius:20px;background:var(--surface);color:var(--ink);padding:24px}
+#nameDialog::backdrop{background:#04182388}
+#nameDialog h2{margin:0 0 16px;font-size:21px}
+#nameDialog input{width:100%;background:var(--bg);border:1px solid var(--rail);border-radius:10px;padding:10px}
+#nameDialog footer{display:flex;justify-content:flex-end;gap:8px;margin-top:16px}
+#nameDialog button[type=submit]{background:var(--send);color:var(--onSend)}
+#nameError{color:var(--ink);margin:8px 0}
+#drawer h1{overflow-wrap:anywhere}
 #hero::after{content:"";position:absolute;top:100%;inset-inline:0;height:26px;pointer-events:none;background:linear-gradient(to bottom,var(--bg) 0%,color-mix(in srgb,var(--bg) 68%,transparent) 32%,transparent 100%)}
 </style><link rel="stylesheet" href="/avatar.css"><link rel="stylesheet" href="/bubble-markdown.css">
 <body>
 <main id="stage">
- <header id="hero" aria-label="Wot 私人秘书"><div id="heroArt"></div><canvas id="planetFace" width="96" height="96" aria-hidden="true"></canvas><img id="photoFace" alt="" hidden></header>
+ <header id="hero" aria-label="聊天助手"><div id="heroArt"></div><canvas id="planetFace" width="96" height="96" aria-hidden="true"></canvas><img id="photoFace" alt="" hidden></header>
  <section id="avatarMenu" role="dialog" aria-labelledby="avatarTitle" hidden>
   <div class="avatar-heading"><h2 id="avatarTitle">助手头像</h2><button type="button" class="small" id="closeAvatar" aria-label="关闭头像设置">关闭</button></div>
   <div class="avatar-modes" role="group" aria-label="头像类型">
@@ -34,11 +51,16 @@ button.small{border-radius:20px;background:var(--chip);color:var(--sub);padding:
  <div id="quoteBar" hidden><span id="quoteText"></span><button class="small" id="cancelQuote" aria-label="取消引用">×</button></div>
  <div id="footer"><div id="footArt"></div><textarea id="draft" aria-label="消息" rows="1"></textarea></div>
  <div id="backdrop" hidden><aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="settingsName">
-  <header><div><h1>Wot</h1><p id="settingsName">设置与详情</p></div><button id="close" class="small" aria-label="关闭设置">关闭</button></header>
+  <header><div><h1 id="assistantHeading">助手</h1><p id="settingsName">设置与详情</p></div><button id="close" class="small" aria-label="关闭设置">关闭</button></header>
+  <div class="row">助手名字<button id="rename" class="small">修改名字</button></div>
   <h2>外观</h2><div class="block"><label class="row">主题<select id="themeSelect"><option value="light">白天</option><option value="dark">暗夜</option></select></label><div class="row">助手头像<button id="pick" class="small">头像设置</button></div><label class="row">显示已读回执<input id="receipt" type="checkbox" checked></label></div>
   <h2>会话</h2><div class="block" id="chatList"></div>
   <div id="businessSettings"></div>
  </aside></div>
+ <dialog id="nameDialog" aria-labelledby="nameTitle"><form id="nameForm">
+  <h2 id="nameTitle">给助手起个名字</h2><input id="nameInput" aria-label="助手名字" maxlength="32" required autocomplete="off">
+  <p id="nameError" role="alert" hidden></p><footer><button type="button" id="cancelName" class="small">取消</button><button id="saveName" class="small" type="submit">保存</button></footer>
+ </form></dialog>
  <input id="upload" type="file" accept="image/png,image/jpeg,image/webp,image/bmp,image/gif" hidden><div role="status" id="toast" hidden></div>
 </main>
 <script>
@@ -71,18 +93,21 @@ function head(p,dark){
   out+=action('menu','打开设置',hit(9,9,46,46)+icon('menu',22,24,20,p.ink))+action('new','新建对话',hit(9,55,46,46)+icon('newchat',22,66,20,p.ink));
   out+=action('theme',dark?'切换白天模式':'切换暗夜模式',circle(400,34,16,p.ghost)+hit(377,10,46,46)+icon(dark?'sun':'moon',392,26,16,p.sub));
   out+=action('avatar','头像设置',hit(165,11,102,102));
-  out+=`<text x="216" y="139" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="42" fill="${p.ink}">Wot</text>`;
-  out+=circle(186,158,2.6,p.accent)+txt(197,162,'私人秘书',11.6,p.sub,'letter-spacing="2"');
+  out+=`<text id="heroName" x="216" y="139" text-anchor="middle" font-family="Georgia, serif" font-style="italic" font-size="42" fill="${p.ink}"></text>`;
+  out+=`<circle id="healthDot" cx="174" cy="158" r="3.5"/>`+txt(185,163,'',14,p.ink,'id="heroStatus"');
   out+=line(27,193,151,193,p.line)+line(281,193,405,193,p.line)+txt(216,197,'今天  ·  '+new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'}),11.3,p.sub,'text-anchor="middle"');
   return out;
 }
 function units(ch){return /[\u0000-\u00ff]/.test(ch)?0.58:1}
 function wrap(s,max){const out=[];for(const para of s.split('\n')){let row='',w=0;for(const ch of para){if(w+units(ch)>max&&row){out.push(row);row='';w=0}row+=ch;w+=units(ch)}out.push(row)}return out}
 function rings(p,x,y,a,b){
-  let s='';for(const [r,k,c] of [[9.1,a,cyan8],[5.55,b,p.ring2]]){
-    s+=`<circle cx="${x}" cy="${y}" r="${r}" stroke="${p.rail}" fill="none" stroke-width="2.05"/>`;
-    if(k>0)s+=`<circle cx="${x}" cy="${y}" r="${r}" stroke="${c}" fill="none" stroke-linecap="round" stroke-width="2.05" stroke-dasharray="${2*Math.PI*r*k/100} ${2*Math.PI*r}" transform="rotate(-90 ${x} ${y})"/>`;
-  }return s;
+  const r=11, perimeter=2*Math.PI*r;
+  let s=`<circle cx="${x}" cy="${y}" r="${r}" stroke="${p.rail}" fill="none" stroke-width="2"/>`;
+  if(a>0)s+=`<circle cx="${x}" cy="${y}" r="${r}" stroke="${cyan8}" fill="none" stroke-width="2" stroke-dasharray="${perimeter*a/100} ${perimeter}" transform="rotate(-90 ${x} ${y})"/>`;
+  const points=Array.from({length:8},(_,i)=>{const angle=(i-2.5)*Math.PI/4;return [x+7*Math.cos(angle),y+7*Math.sin(angle)]});
+  const stage=Math.min(8,Math.max(0,Math.round(b*8/100)));
+  points.forEach((point,i)=>{s+=line(...point,...points[(i+1)%8],i===stage-1?p.accent:i<stage?p.ring2:p.rail,i===stage-1?2.4:1.6)});
+  return s;
 }
 function thread(p,msgs,expanded=null,receipts=true){
   let y=15,out='';for(const m of msgs){
@@ -143,6 +168,7 @@ function refresh(){
  const p=palettes[mode];Object.entries(p).forEach(([k,v])=>el('stage').style.setProperty('--'+k,v));
  document.body.classList.toggle('night',mode==='dark');
  el('heroArt').innerHTML=svg(head(p,mode==='dark'),204);
+ updateHero();
  const portrait=el('heroArt').querySelector('[data-do="avatar"]');
  portrait.setAttribute('aria-haspopup','dialog');portrait.setAttribute('aria-controls','avatarMenu');
  portrait.setAttribute('aria-expanded',String(!el('avatarMenu').hidden));
@@ -161,10 +187,11 @@ function dispatch(a){
  const [kind,...parts]=a.split(':');const id=parts.join(':');
  if(kind==='menu')openDrawer();if(kind==='theme')theme(mode==='light'?'dark':'light');if(kind==='avatar')avatarMenu.toggle();if(kind==='send')send();
  if(kind==='new'){if(msgs().length){chats.push(emptyChat());switchTo(chats.length-1)}el('draft').focus()}
- if(kind==='reply'){let m=msgs().find(v=>v.id===id);if(m){quoted={id,who:m.me?'我':'Wot',s:bubbleMarkdown.excerpt(m).replace(/\n/g,' ')};refresh();el('draft').focus()}}
+ if(kind==='reply'){let m=msgs().find(v=>v.id===id);if(m){quoted={id,who:m.me?'我':assistantName||'助手',s:bubbleMarkdown.excerpt(m).replace(/\n/g,' ')};refresh();el('draft').focus()}}
  if(kind==='progress'){expanded=expanded===id?null:id;refresh();if(expanded)el('history').querySelector('[data-do="'+CSS.escape('progress:'+id)+'"]').scrollIntoView({block:'nearest'})}
 }
 document.addEventListener('click',e=>{
+ if(!el('backdrop').hidden && !el('nameDialog').open && !e.target.closest('#drawer') && e.clientX>=el('drawer').getBoundingClientRect().right){closeDrawer();return}
  if(e.target.closest('.wot-markdown a') || (e.target.closest('.wot-markdown') && !window.getSelection().isCollapsed))return;
  const a=e.target.closest('[data-do]');if(a)dispatch(a.dataset.do);
 });

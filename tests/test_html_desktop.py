@@ -3,10 +3,14 @@ from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
 from threading import RLock, Thread
+from tempfile import TemporaryDirectory
+from pathlib import Path
 import unittest
 from unittest.mock import Mock
 
 from v3.src.desktop.server import dialogue, make_server
+from v3.src.backend.service import SecretaryService
+from v3.src.backend.store import Store
 
 
 @contextmanager
@@ -25,6 +29,23 @@ def local_api(service):
 
 
 class DesktopHTMLTests(unittest.TestCase):
+    def test_settings_and_chat_share_current_assistant_identity(self):
+        with TemporaryDirectory() as temp:
+            service=SecretaryService.__new__(SecretaryService)
+            store=service._store=Store(Path(temp)/'test.sqlite')
+            try:
+                self.assertEqual(service.assistant_name(),'')
+                self.assertEqual(service.set_assistant_name('s','青禾',''),'青禾')
+                self.assertEqual(service.set_assistant_name('s','小禾','青禾'),'小禾')
+                quote='你的名字是星野'
+                store.commit('other',quote,[dict(action='ADD',kind='semantic',text=quote,quote=quote,
+                    facts=[dict(subject='助手',relation='name',object='星野',quote=quote)])])
+                self.assertEqual(service.assistant_name(),'星野')
+                with self.assertRaises(ValueError):
+                    service.set_assistant_name('s','旧名','小禾')
+            finally:
+                store.close()
+
     def test_out_of_order_final_stays_with_its_preview(self):
         stamp = '2026-12-02T01:41:00+00:00'
         a = dict(request_id='a', user_id=1, text='甲', status='running', preview='初甲',
@@ -44,6 +65,7 @@ class DesktopHTMLTests(unittest.TestCase):
         service = Mock()
         service._store.lock = RLock()
         service.epoch.return_value = 3
+        service.assistant_name.return_value = '青禾'
         service.session_list.return_value = []
         service.chat_view.return_value = ([], [])
         with local_api(service) as http:

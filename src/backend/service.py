@@ -63,6 +63,24 @@ class SecretaryService:
         with self._store.lock:
             return self._store.sessions()
 
+    def assistant_name(self):
+        from .resident import assistant_name
+        with self._store.lock:
+            return assistant_name(self._store.db)
+
+    def set_assistant_name(self, session, name, previous):
+        from .resident import _assignments
+        quote=f'你的名字是{name}'
+        if not any(f['object']==name for f in _assignments(quote,quote)):
+            raise ValueError('请输入一个简短的名字，可使用中文、字母、数字和空格。')
+        with self._store.lock:
+            if self.assistant_name()!=previous:
+                raise ValueError('名字已更新，请重新打开后再修改。')
+            if name!=previous:
+                self._store.commit(session,quote,[dict(action='ADD',kind='semantic',slot='assistant.name',
+                    text=quote,quote=quote,facts=[dict(subject='助手',relation='name',object=name,quote=quote)])])
+            return self.assistant_name()
+
     def session_list(self):
         with self._store.lock:
             self._store.expire()

@@ -231,6 +231,15 @@ def install(db):
         db.execute("INSERT INTO meta VALUES('resident_backfill_v1',1)")
 
 
+def assistant_name(db):
+    row=db.execute("""SELECT s.quote,h.value_start,h.value_end FROM resident_identities h
+        JOIN memories m ON m.id=h.revision_id AND m.active
+        JOIN source_ranges s ON s.source_id=h.source_id AND s.message_id=h.message_id AND s.memory_id=m.id
+        WHERE h.subject='assistant' AND h.relation='name'
+        AND (m.expires_at IS NULL OR julianday(m.expires_at)>julianday('now'))""").fetchone()
+    return row[0][row[1]:row[2]] if row else ''
+
+
 def context(db, settings, exclude_ids):
     from .evidence import request_tokenizer
     try:
