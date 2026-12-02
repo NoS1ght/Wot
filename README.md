@@ -1,4 +1,8 @@
-# 简序 v3
+# Wot
+
+Windows 本机桌面版在 v3 目录执行 `./tools/build_desktop.ps1 -DesktopShortcut` 构建。双击桌面上的 **Wot**，或者打开 `runtime/desktop/Wot.exe`。窗口通过 Microsoft Edge 的应用模式运行，使用本机 Python 环境和原项目目录。更换 Python 路径后可用 `-Python` 指向新的解释器重新构建。
+
+桌面入口优先连接本项目在 127.0.0.1:8514 的服务，端口空闲时启动服务。关闭窗口后服务继续处理已提交的请求和提醒。首次由桌面启动时，证据筛选沿用试用版的 fast 设置；根目录 .env 或环境变量中指定的设置优先。服务启动日志在 `runtime/logs/desktop-service.log`。
 
 在项目根目录 `知识表示` 下执行下面的命令，沿用根目录 `.env` 中的模型配置。前端和后端共享一个应用进程，提醒由后端启动独立进程投递。
 
