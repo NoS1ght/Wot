@@ -342,7 +342,12 @@ class InterfaceTests(unittest.TestCase):
                     origin.click().run()
                     self.assertFalse(app.exception,str(app.exception))
                     self.assertTrue(any(t.value=='我住在北京' for t in app.text))
-                    app.run()
+                    self.assertEqual(app.session_state['source_revision'], 1)
+                    self.assertFalse(app.chat_input[0].disabled)
+                    app.button(key='close_source').click().run()
+                    self.assertNotIn('source_revision', app.session_state.filtered_state)
+                    self.assertFalse(any(t.value=='我住在北京' for t in app.text))
+                    next(b for b in app.button if b.label=='M1').click().run()
                     send('今天我和小李去了咖啡店，我点了拿铁觉得太甜。我平时更喜欢不加糖的美式。小李喜欢拿铁。',
                          dict(action='ADD',kind='episode',text='在咖啡店点了拿铁',quote='我点了拿铁觉得太甜'),
                          dict(action='ADD',kind='semantic',text='偏好不加糖的美式',quote='我平时更喜欢不加糖的美式'))
@@ -351,6 +356,7 @@ class InterfaceTests(unittest.TestCase):
                         self.assertFalse(app.exception,str(app.exception))
                     self.assertFalse(any('语义' in e.label for e in app.expander))
                     navigate('记忆与来源')
+                    self.assertNotIn('source_revision', app.session_state.filtered_state)
                     self.assertTrue(any('语义' in e.label for e in app.expander))
                     self.assertTrue(any('事件' in e.label for e in app.expander))
                     navigate('性格配置')

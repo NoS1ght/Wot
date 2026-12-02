@@ -53,9 +53,11 @@ button[kind="primary"] { background: var(--wot-accent); border-color: var(--wot-
 .request-error { color: #bc382b; }
 div[class*="st-key-turn_progress_"] { width: min(92%, 30rem); margin-left: auto; gap: .3rem; }
 [data-testid="stProgress"] p, [data-testid="stWidgetLabel"] p,
+[data-testid="InputInstructions"], [data-testid="stText"],
 [data-testid="stExpander"] summary p, [data-testid="stCaptionContainer"] p {
     font-size: 1rem !important; color: var(--wot-ink); opacity: 1;
 }
+[data-testid="stAppDeployButton"] { display: none; }
 .thinking-wheel {
     width: 1rem; height: 1rem; border: 2px solid var(--wot-line);
     border-top-color: #368879; border-radius: 50%; animation: thinking .8s linear infinite;
@@ -63,3 +65,43 @@ div[class*="st-key-turn_progress_"] { width: min(92%, 30rem); margin-left: auto;
 @keyframes thinking { to { transform: rotate(360deg); } }
 @media (prefers-reduced-motion: reduce) { .thinking-wheel { animation: none; } }
 [data-stale="true"] { opacity: 1 !important; transition: none !important; }
+
+.st-key-wot_source_panel {
+    --panel-width: clamp(19rem, 28vw, 30rem);
+    position: fixed; z-index: 20; right: 0; top: 3.75rem; bottom: 0;
+    width: var(--panel-width) !important;
+    overflow-y: auto; overscroll-behavior: contain;
+    padding: 1.25rem 1.5rem 3rem;
+    border-left: 1px solid var(--wot-line);
+    background: var(--wot-paper); color: var(--wot-ink);
+    box-shadow: -4px 0 18px #152f2d0c;
+}
+.st-key-wot_source_panel [data-testid="stText"] {
+    white-space: pre-wrap; overflow-wrap: anywhere; font: inherit;
+    line-height: 1.65; border-left: 3px solid #368879; padding-left: .8rem;
+}
+.st-key-wot_source_panel [data-testid="stElementContainer"],
+.st-key-wot_source_panel .element-container {
+    width: 100% !important; min-width: 0; max-width: 100%;
+}
+.st-key-wot_source_panel [data-testid="stElementContainer"] > *,
+.st-key-wot_source_panel .element-container > * {
+    max-width: 100% !important; min-width: 0; box-sizing: border-box;
+    overflow-wrap: anywhere;
+}
+@media (min-width: 1050px) {
+    .block-container:has(.st-key-wot_source_panel) {
+        width: calc(100% - clamp(19rem, 28vw, 30rem)) !important;
+        margin-left: auto; margin-right: clamp(19rem, 28vw, 30rem);
+    }
+    .stApp:has(.st-key-wot_source_panel) [data-testid="stBottom"] {
+        padding-right: clamp(19rem, 28vw, 30rem);
+    }
+}
+@media (max-width: 1049px) {
+    .st-key-wot_source_panel {
+        top: 3.5rem; bottom: auto; width: 100% !important; max-height: 48dvh;
+        border: 1px solid var(--wot-line); border-radius: 0 0 1.1rem 1.1rem;
+        padding-bottom: 1.25rem;
+    }
+}

@@ -33,6 +33,7 @@ def reset_context():
 def switch_session():
     st.session_state['session'] = st.session_state['picker']
     st.session_state['page'] = '聊天'
+    st.session_state.pop('source_revision', None)
     reset_context()
 
 
@@ -47,6 +48,7 @@ def refresh_epoch(service):
         return False
     reset_context()
     st.session_state.pop('submission_failures', None)
+    st.session_state.pop('source_revision', None)
     for key in list(st.session_state):
         if key.startswith('clarification_'):
             st.session_state.pop(key, None)
@@ -89,8 +91,10 @@ def submit_input(service, session, key, hybrid, strategy, start, end, original_r
                                                       error=str(exc), submitted_at=datetime.now(timezone.utc).isoformat()))
 
 
-@st.dialog('记忆原文')
 def show_source(service,revision):
+    st.subheader('记忆原文')
+    st.button('关闭原文', key='close_source', on_click=st.session_state.pop,
+              args=('source_revision', None))
     sources, version = service.source(revision)
     if not sources:
         st.info('这条来源已失效。')
@@ -107,9 +111,20 @@ def show_source(service,revision):
             st.text(item['text'])
 
 
-def bubble_details(service,message):
+def source_link(label, revision, key):
+    st.button(label, key=key, on_click=st.session_state.update,
+              args=({'source_revision': revision},))
+
+
+def bubble_details(message):
     row=message.get('details')
     with st.expander('本轮记忆',expanded=False):
+        if row:
+            for field,label in [('written','本轮记住'),('cited','回复引用')]:
+                st.write(f"{label} · {len(row[field])} 条")
+                for revision, ref, summary in row[field]:
+                    source_link(ref, revision, f"source_{message['id']}_{field}_{revision}")
+                    st.write(summary)
         if message.get('intents'):
             st.write('本轮理解')
             for goal in message['intents']:
@@ -136,24 +151,12 @@ def bubble_details(service,message):
                 if title:
                     st.write(f'{title} · {len(entries)} 条')
                 for revision,label,summary in entries:
-                    if st.button(label,key=f"sent_{message['id']}_{revision}"):
-                        show_source(service,revision)
+                    source_link(label, revision, f"sent_{message['id']}_{revision}")
                     st.write(summary)
             if not grouped and not trail['evidence']:
                 st.write('无')
         if not row:
             st.write('这条消息没有可用的逐轮记录。')
-            return
-        for field,label in [('written','本轮记住'),('cited','回复引用')]:
-            st.write(label)
-            for revision, ref, summary in row[field]:
-                cols=st.columns([1,4])
-                with cols[0]:
-                    if st.button(ref,key=f"source_{message['id']}_{field}_{revision}"):
-                        show_source(service,revision)
-                cols[1].write(summary)
-            if not row[field]:
-                st.write('无可显示条目')
 
 
 def chat_groups(history, jobs):
@@ -182,13 +185,13 @@ def chat_groups(history, jobs):
     return sorted(groups.values(), key=stamp)
 
 
-def render_message(service, message, show_details=True, reply_to=None):
+def render_message(message, show_details=True, reply_to=None):
     with st.chat_message(message['role']):
         if reply_to:
             st.write(reply_to)
         st.write(message['text'])
         if show_details:
-            bubble_details(service, message)
+            bubble_details(message)
 
 
 def render_progress(job):
@@ -280,7 +283,7 @@ def chat_history(service, current):
     if current != st.session_state.get('session') or st.session_state.get('page') != '聊天':
         return
     if refresh_epoch(service):
-        # Full rerun clears any open source dialog and results belonging to a revoked epoch.
+        # Remove all content belonging to a revoked epoch, including the source panel.
         st.rerun()
     history, jobs = service.chat_view(current)
     sync_result(service, current, jobs)
@@ -301,9 +304,9 @@ def chat_history(service, current):
         users = [m for m in group['messages'] if m['role'] == 'user']
         replies = [m for m in group['messages'] if m['role'] != 'user']
         for message in users:
-            render_message(service, message, show_details=state in (None, 'done'), reply_to=reply_to)
+            render_message(message, show_details=state in (None, 'done'), reply_to=reply_to)
         if not users and state in ('queued', 'running', 'error') and job.get('text'):
-            render_message(service, {'role':'user','text':job['text']}, show_details=False, reply_to=reply_to)
+            render_message({'role':'user','text':job['text']}, show_details=False, reply_to=reply_to)
         experience = job.get('experience_enabled', 'stage_total' in job)
         if experience:
             if state == 'done':
@@ -323,7 +326,11 @@ def chat_history(service, current):
                         f'<span class="thinking-wheel" aria-hidden="true"></span>{escape(stage)}</div>',
                         unsafe_allow_html=True)
         for message in replies:
-            render_message(service, message)
+            render_message(message)
+    revision = st.session_state.get('source_revision')
+    if revision is not None:
+        with st.container(key='wot_source_panel'):
+            show_source(service, revision)
 
 
 @st.fragment(run_every='2s')
@@ -374,6 +381,7 @@ def main():
                 st.stop()
         st.write('日期筛选检查事件范围，长期事实仍可入选。计划的月份范围不表示整月都在目的地。')
     if page != '聊天':
+        st.session_state.pop('source_revision', None)
         watch_privacy(service)
     pending = service.pending_tasks()
     if page=='已安排事务':
