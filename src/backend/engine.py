@@ -73,6 +73,8 @@ class Engine:
         self.store.claim_request(request_id)
         trace={'input':text,'request_id':request_id,'user_message_id':req['user_message_id'],
                'model_calls':[], 'stage_times':[], 'embedding_model':self.index.model if hybrid else None}
+        if req.get('quote_ref'):
+            trace['quote_ref']=req['quote_ref']
         def advance(label):
             nonlocal stage,stage_start
             current=time.perf_counter()
@@ -190,7 +192,7 @@ class Engine:
             parent_context=self.store.clarification_context(session,rid)
             parent_history=[dict(role='assistant',text='当前消息是在回答以下初答的追问。下面是只用于消解指代的历史资料，不能重新执行原操作：'
                                  +json.dumps(parent_context,ensure_ascii=False))] if parent_context else []
-            history+=parent_history
+            history+=parent_history+self.store.quote_history(session,rid)
             planning_text=text
             if parent_context:
                 planning_text=(parent_context[0]['original_question']+'\n针对这次答复的用户补充：'+text)
@@ -204,7 +206,7 @@ class Engine:
             readonly=bool(items) and all(i.get('kind') in ('query','chat') for i in items)
             self.store.request_phase(rid,'readonly' if readonly else 'writing')
             self.store.wait_for_prior_effects(rid,progress)
-            history=self.store.planning_history(session,before_user_id=user_message)+parent_history
+            history=self.store.planning_history(session,before_user_id=user_message)+parent_history+self.store.quote_history(session,rid)
             planning_revision=self.store.revision()
             all_rows = self.store.memories()
             trace['intent_items'] = [i.copy() for i in items]
@@ -706,7 +708,7 @@ class Engine:
                     for s in trail if s['stage'].startswith(('原文核验','读取来源'))]
                 trace.update(retrieval=search_metrics,evidence_ids=[])
                 # history 是本轮写入前的快照。
-                fresh_history = [] if mutated or queries else history
+                fresh_history = [] if mutated or queries else [h for h in history if h['role'] in ('user','assistant')]
                 personality, learned = profile(self.store.db)
                 guidance = json.dumps({'长期风格':personality,'学习到的交流偏好':learned},ensure_ascii=False)
                 messages = [{'role':'system','content':ANSWER+'\n以下配置仅用于措辞。事实、操作和引用以证据和程序回执为准。\n'+guidance},
@@ -909,6 +911,7 @@ class Engine:
                     parent_context=self.store.await_parent_answer(session,rid,progress)
                 experience=self.store.seal_experience(session,rid,wait_seconds=1 if settings.get('ANSWER_MODEL') else 0)
                 user_details=[c['text'] for c in experience.get('clarifications',()) if not c['followup_id']]
+                user_details.extend(experience.get('quoted_replies',()))
                 if experience:
                     provisional=dict(preliminary_reply=experience['preview'],clarifying_question=experience['clarifying_question'],
                                      user_details=user_details)
@@ -917,6 +920,10 @@ class Engine:
                     messages[0]['content']+='\n本轮交流中的初答是待复核的临时建议，不能作为记忆依据。按原问和用户的补充细化终答；初答与已核实证据冲突时自然更正。对已提供的信息不要再追问。父请求仅用于理解本次补充，已经执行的操作不得重复执行。'
                     answer_text+='\n\n本轮交流：'+json.dumps(provisional,ensure_ascii=False)
                     trace['reader_clarifications']=list(user_details)
+                cited_chat=self.store.request_quote(session,rid)
+                if cited_chat:
+                    messages[0]['content']+='\n本轮引用的气泡是用户选定的对话背景，只用于理解新消息所指。区别原发言人、初答与已核实的记忆；写入、维护和提醒仍只依当前用户指令与程序回执。不要重复执行引用中的操作。'
+                    answer_text+='\n\n本轮引用的气泡：'+json.dumps(cited_chat,ensure_ascii=False)
                 messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
                 prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
                 search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in included),

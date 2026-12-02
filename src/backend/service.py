@@ -61,6 +61,11 @@ class SecretaryService:
         with self._store.lock:
             return self._store.sessions()
 
+    def session_list(self):
+        with self._store.lock:
+            self._store.expire()
+            return self._store.session_list()
+
     def _execute_turn(self,args,options,original):
         model=(self._settings.get('BGE_MODEL') or ORIGINAL_BGE) if original else QWEN_MODEL
         with closing(self._store.fork()) as store:
@@ -70,12 +75,12 @@ class SecretaryService:
             finally:
                 client.session.close()
 
-    def turn(self,*args,original_retrieval=False,**kwargs):
+    def turn(self,*args,original_retrieval=False,quote_ref=None,expected_epoch=None,**kwargs):
         kwargs.setdefault('request_id',uuid4().hex)
         session=args[0] if args else kwargs['session']
         text=args[1] if len(args)>1 else kwargs['text']
         with self._store.lock:
-            req=self._store.reserve_request(session,kwargs['request_id'],text)
+            req=self._store.reserve_request(session,kwargs['request_id'],text,quote_ref=quote_ref,expected_epoch=expected_epoch)
             if req['created']:
                 options={k:kwargs[k] for k in ('start','end','strategy','evidence_filter_mode') if k in kwargs}
                 self._enable_preview(session,req,text,args[3] if len(args)>3 else kwargs.get('hybrid',True),original_retrieval,options)
@@ -90,7 +95,8 @@ class SecretaryService:
             self._derivations.wake()
         self.pending_tasks()
 
-    def submit_turn(self,session,text,previous=(),hybrid=True,*,request_id,original_retrieval=False,**options):
+    def submit_turn(self,session,text,previous=(),hybrid=True,*,request_id,original_retrieval=False,
+                    quote_ref=None,expected_epoch=None,**options):
         """Persist the input in submission order, then release the UI thread."""
         if not isinstance(text,str) or not text.strip() or len(text)>6000:
             raise ValueError('请输入 1～6000 字符。')
@@ -98,7 +104,7 @@ class SecretaryService:
             raise ValueError('消息缺少请求编号。')
         with self._store.lock:
             self._store.recover_abandoned(session)
-            req=self._store.reserve_request(session,request_id,text)
+            req=self._store.reserve_request(session,request_id,text,quote_ref=quote_ref,expected_epoch=expected_epoch)
             if req['created']:
                 self._launch(session,req,text,previous,hybrid,original_retrieval,options)
         return request_id
@@ -145,6 +151,8 @@ class SecretaryService:
                 if (not row or row['status'] not in ('queued','running') or not row['publish_user']
                         or row['epoch']!=epoch or store.epoch()!=epoch):
                     raise RuntimeError('该请求已结束或上下文已失效')
+                if row['quote_ref'] and not store.request_quote(session,rid):
+                    raise RuntimeError('引用消息已失效。')
             try:
                 guard()
                 # Only conversation messages visible when this request was submitted.
@@ -158,6 +166,7 @@ class SecretaryService:
                 parent=store.clarification_context(session,rid)
                 if parent:
                     recent.append(dict(role='context',text=json.dumps(parent,ensure_ascii=False)))
+                recent.extend(store.quote_history(session,rid))
                 if not self._settings.get('ANSWER_BASE_URL') or not self._settings.get('ANSWER_MODEL'):
                     store.save_preview(session,rid,storage.PREVIEW_FALLBACK,storage.QUESTION_FALLBACK,epoch)
                     return
@@ -346,7 +355,7 @@ class SecretaryService:
                 message['details']={key:self._summaries(ids) for key,ids in record.items()}
         return history
 
-    def chat_view(self,session):
+    def chat_view(self,session,*,details=True):
         """Read user/answer pairs and stage information using explicit message IDs."""
         with self._store.lock:
             self._store.expire()
@@ -354,14 +363,14 @@ class SecretaryService:
             with self._store.db:
                 self._store.db.execute('BEGIN')
                 epoch=self._store.epoch()
-                messages={msg['id']:msg for msg in self._store.history(session,40)}
+                messages={msg['id']:msg for msg in self._store.history(session,40 if details else -1)}
                 floor=min(messages,default=0)
-                rows=self._store.db.execute("""SELECT r.request_id,r.status,r.epoch,r.publish_user,
+                rows=self._store.db.execute("""SELECT r.request_id,r.status,r.epoch,r.publish_user,q.target_ref,q.epoch AS quote_epoch,
                     u.id AS user_id,u.usable AS visible,u.created_at AS submitted_at,
                     CASE WHEN u.usable OR (r.status!='completed' AND r.publish_user AND r.epoch=?)
                          THEN u.text END AS user_text,
                     a.id AS answer_id FROM turn_requests r JOIN messages u ON u.id=r.user_message_id
-                    LEFT JOIN messages a ON a.id=r.answer_message_id AND a.usable=1
+                    LEFT JOIN messages a ON a.id=r.answer_message_id AND a.usable=1 LEFT JOIN turn_quotes q ON q.request_id=r.request_id
                     WHERE r.session=? AND (u.id>=? OR a.id>=? OR r.status IN ('queued','running'))
                     ORDER BY u.id""",(epoch,session,floor,floor)).fetchall()
                 jobs=[]
@@ -389,13 +398,18 @@ class SecretaryService:
                     status={'completed':'done','failed':'error'}.get(row['status'],row['status'])
                     _,error,last_stage,stopped_progress=errors.get(rid,(None,'','',{}))
                     experience=self._store.request_experience(session,rid)
+                    quote=(self._store.resolve_quote(session,row['target_ref']) if
+                           row['target_ref'] and row['quote_epoch']==epoch and row['epoch']==epoch else None)
                     timing=progress.get(rid,stopped_progress)
                     if experience and not timing:
                         timing=TurnProgress().snapshot(status)
                     jobs.append(dict(request_id=rid,user_id=row['user_id'],answer_id=row['answer_id'],
                                      text=row['user_text'],submitted_at=row['submitted_at'],
+                                     quote_ref=quote['id'] if quote else None,quote=quote,
                                      status=status,stage=active.get(rid,last_stage),error=error,**experience,**timing))
-                history=self._decorate_history(session,[messages[i] for i in sorted(messages)])
+                history=[messages[i] for i in sorted(messages)]
+                if details:
+                    history=self._decorate_history(session,history)
         return history,jobs
 
     def _legacy_trail(self,message):
