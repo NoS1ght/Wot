@@ -13,7 +13,7 @@ from dotenv import dotenv_values
 
 
 PROJECT = Path(__file__).resolve().parents[2]
-APP = PROJECT / 'src/frontend/app.py'
+SERVER = 'v3.src.desktop.server'
 PORT = 8514
 URL = f'http://127.0.0.1:{PORT}'
 
@@ -30,9 +30,8 @@ def owns_app(conn):
     try:
         proc = psutil.Process(conn.pid)
         args = proc.cmdline()
-        index = args.index('run')
-        return (args[index-2:index] == ['-m', 'streamlit']
-                and (Path(proc.cwd()) / args[index+1]).resolve() == APP)
+        index = args.index('-m')
+        return args[index+1] == SERVER and Path(proc.cwd()).resolve() == PROJECT.parent
     except (ValueError, IndexError, psutil.Error, OSError):
         return False
 
@@ -52,9 +51,7 @@ def ensure_service(port=PORT):
             env.setdefault('MEMORY_EVIDENCE_FILTER', 'fast')
         with (logs / 'desktop-service.log').open('ab') as output:
             child = subprocess.Popen(
-                [sys.executable, '-m', 'streamlit', 'run', str(APP), '--server.address',
-                 '127.0.0.1', '--server.port', str(port), '--server.headless', 'true',
-                 '--server.runOnSave', 'true'],
+                [sys.executable, '-m', SERVER, '--port', str(port)],
                 cwd=PROJECT.parent, env=env, stdin=subprocess.DEVNULL, stdout=output,
                 stderr=subprocess.STDOUT, creationflags=subprocess.CREATE_NO_WINDOW)
     http = build_opener(ProxyHandler({}))
@@ -63,8 +60,8 @@ def ensure_service(port=PORT):
         if child and child.poll() is not None:
             raise RuntimeError(f'服务未能启动，请查看 {logs / "desktop-service.log"}')
         try:
-            with http.open(f'http://127.0.0.1:{port}/_stcore/health', timeout=1) as reply:
-                if reply.read(16).strip() == b'ok':
+            with http.open(f'http://127.0.0.1:{port}/health', timeout=1) as reply:
+                if reply.read(16).strip() == b'wot-html':
                     bound = listener(port)
                     if bound and owns_app(bound):
                         return
