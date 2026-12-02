@@ -1,5 +1,6 @@
 """Streamlit 界面回归，隔离数据，注入固定模型回包。"""
 import os
+import re
 import tempfile
 import time
 import unittest
@@ -12,6 +13,15 @@ from streamlit.testing.v1 import AppTest
 
 from v3.src.backend.service import SecretaryService
 from v3.src.backend.store import Store
+
+
+def progress_rings(app):
+    values = []
+    for item in app.get('html'):
+        match = re.search(r'data-time="([\d.]+)" data-node="([\d.]+)"', item.proto.body)
+        if match:
+            values.append(tuple(map(float, match.groups())))
+    return values
 
 
 class ConcurrentInterfaceTests(unittest.TestCase):
@@ -38,12 +48,11 @@ class ConcurrentInterfaceTests(unittest.TestCase):
                 'v3.src.backend.service.configuration', return_value=('progress-ui-test', '', [])):
             app = AppTest.from_file(script, default_timeout=15).run()
             self.assertFalse(app.exception, str(app.exception))
-            bars = [element.proto for element in app.get('progress')]
-            self.assertEqual([bar.value for bar in bars], [25, 25, 0, 50])
-            self.assertIn('约 6 秒', bars[0].text)
-            self.assertIn('同模型样本不足', bars[2].text)
-            self.assertIn('暂无估算', bars[2].text)
-            self.assertIn('2/4', bars[3].text)
+            self.assertEqual(progress_rings(app), [(.25, .25), (0, .5)])
+            labels = [m.value for m in app.markdown]
+            self.assertIn('预计剩余约 6 秒', labels)
+            self.assertTrue(any('暂无估算' in line and '同模型样本不足' in line for line in labels))
+            self.assertIn('执行节点 2/4 · 正在检索', labels)
             self.assertEqual([m.value for m in app.markdown if m.value.startswith(('原始请求', '初答', '具体日期'))],
                              ['原始请求a', '初答a', '具体日期a？', '原始请求b', '初答b', '具体日期b？'])
             self.assertEqual(sum(c.value == '我正在查询实际记忆，看看有没有更新' for c in app.markdown), 2)
@@ -55,13 +64,19 @@ class ConcurrentInterfaceTests(unittest.TestCase):
             self.assertIn('记忆核查已完成。',
                           [c.value for c in app.markdown])
             self.assertFalse(app.chat_input[0].disabled)
-            def submit_b():
-                app.text_input(key='clarification_input_2_s_b').set_value('仅指周五')
-                [b for b in app.button if b.label == '提交本轮补充'][1].click().run()
-                self.assertFalse(app.exception, str(app.exception))
+            app.button(key='reply_a_preview').click().run()
+            self.assertTrue(any('具体日期a？' in label.value for label in app.text))
+            next(b for b in app.button if b.label == '取消引用').click().run()
+            self.assertNotIn('reply_target', app.session_state.filtered_state)
+            app.chat_input[0].set_value('另一件事').run()
+            self.assertEqual(service.submit_turn.call_args.args[:2], ('s', '另一件事'))
+            service.submit_clarification.assert_not_called()
 
+            app.button(key='reply_b_preview').click().run()
+            self.assertTrue(any('具体日期b？' in label.value for label in app.text))
             service.submit_clarification.side_effect = OSError('连接中断')
-            submit_b()
+            app.chat_input[0].set_value('仅指周五').run()
+            self.assertFalse(app.exception, str(app.exception))
             self.assertTrue(app.error)
             self.assertEqual(service.submit_clarification.call_args.args, ('s', 'b', '仅指周五'))
             first_id = service.submit_clarification.call_args.kwargs['submission_id']
@@ -71,26 +86,28 @@ class ConcurrentInterfaceTests(unittest.TestCase):
                                  submitted_at=stamp, experience_enabled=True, stage_total=4, stage_index=0))
                 return {'mode':'followup', 'followup_id':'new'}
             service.submit_clarification.side_effect = accept
-            submit_b()
+            next(b for b in app.button if b.label == '重试补充').click().run()
+            self.assertFalse(app.exception, str(app.exception))
             self.assertEqual(service.submit_clarification.call_args.kwargs['submission_id'], first_id)
             self.assertEqual([m.value for m in app.markdown].count('仅指周五'), 1)
             self.assertIn('补充回复 · 具体日期b？', [c.value for c in app.markdown])
-            self.assertEqual(len(app.text_input), 1)
+            self.assertNotIn('reply_target', app.session_state.filtered_state)
             app.run()
             self.assertEqual(service.submit_clarification.call_count, 2)
-            service.submit_turn.assert_not_called()
+            self.assertEqual(service.submit_turn.call_count, 1)
             self.assertFalse(app.chat_input[0].disabled)
 
-            app.text_input[0].set_value('私密草稿')
+            app.button(key='reply_a_preview').click().run()
             service.epoch.return_value = 3
             jobs.clear()
             history.clear()
-            app.run()
+            app.chat_input[0].set_value('私密草稿').run()
             self.assertFalse(app.exception, str(app.exception))
-            self.assertFalse(app.text_input)
-            self.assertFalse(app.get('progress'))
+            self.assertNotIn('reply_target', app.session_state.filtered_state)
+            self.assertEqual(service.submit_turn.call_count, 1)
+            self.assertEqual(service.submit_clarification.call_count, 2)
+            self.assertFalse(progress_rings(app))
             self.assertFalse(any('仅指周五' in m.value or '初答' in m.value for m in app.markdown))
-            self.assertFalse(any(key.startswith('clarification_') for key in app.session_state.filtered_state))
 
     def test_identical_text_same_timestamp_and_legacy_message(self):
         from v3.src.frontend.app import chat_groups
@@ -252,7 +269,7 @@ class InterfaceTests(unittest.TestCase):
                     app.chat_input[0].set_value('慢问题').run()
                     self.assertTrue(entered.wait(4))
                     app.run()
-                    self.assertEqual(len(app.get('progress')), 2)
+                    self.assertEqual(len(progress_rings(app)), 1)
                     self.assertIn('我正在查询实际记忆，看看有没有更新', [c.value for c in app.markdown])
                     self.assertFalse(app.chat_input[0].disabled)
                     app.chat_input[0].set_value('快问题').run()
@@ -272,8 +289,8 @@ class InterfaceTests(unittest.TestCase):
                     self.assertEqual([m.value for m in app.markdown if m.value in expected],expected)
                     self.assertEqual(app.session_state['last']['answer'],'快问题的回答')
                     slow = next(j for j in opened[-1].chat_view('legacy')[1] if j['text']=='慢问题')
-                    app.text_input[0].set_value('只看周五')
-                    next(b for b in app.button if b.label=='提交本轮补充').click().run()
+                    app.button(key=f"reply_{slow['request_id']}_{slow['answer_id']}").click().run()
+                    app.chat_input[0].set_value('只看周五').run()
                     wait_done(opened[-1],'只看周五')
                     app.run()
                     self.assertFalse(app.exception, str(app.exception))
