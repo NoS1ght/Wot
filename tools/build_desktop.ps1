@@ -6,11 +6,12 @@ $ErrorActionPreference = 'Stop'
 $project = Split-Path -Parent $PSScriptRoot
 $out = Join-Path $project 'runtime/desktop'
 $source = Join-Path $project 'src/desktop/Wot.cs'
+$icon = Join-Path $project 'src/frontend/wot.ico'
 $exe = Join-Path $out 'Wot.exe'
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET/Framework64/v4.0.30319/csc.exe'
 $pythonPath = (Resolve-Path -LiteralPath $Python).Path
 New-Item -ItemType Directory -Force -Path $out | Out-Null
-& $compiler /nologo /target:winexe /codepage:65001 "/out:$exe" /reference:System.Windows.Forms.dll $source
+& $compiler /nologo /target:winexe /codepage:65001 "/out:$exe" "/win32icon:$icon" /reference:System.Windows.Forms.dll $source
 if ($LASTEXITCODE -ne 0) { throw 'Wot.exe 编译失败' }
 Set-Content -LiteralPath (Join-Path $out 'python.path') -Value $pythonPath -Encoding utf8
 if ($DesktopShortcut) {

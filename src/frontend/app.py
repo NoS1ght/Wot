@@ -16,7 +16,8 @@ from v3.src.backend.service import SecretaryService, configuration
 
 MEMORY_CHECK_NOTICE = '我正在查询实际记忆，看看有没有更新'
 
-st.set_page_config(page_title='Wot · 私人秘书',page_icon='💬',layout='wide')
+st.set_page_config(page_title='Wot · 私人秘书',
+                   page_icon=str(Path(__file__).with_name('wot.ico')), layout='wide')
 
 
 @st.cache_resource(max_entries=1)
