@@ -1,0 +1,31 @@
+#planetFace, #photoFace {
+  position:absolute; left:168px; top:14px; width:96px; height:96px;
+  pointer-events:none; border-radius:50%;
+}
+#planetFace {
+  mask-image:radial-gradient(circle closest-side, #000 calc(97.8% - 4px), transparent 97.8%);
+}
+#photoFace {
+  left:163px; top:9px; width:106px; height:106px; object-fit:cover;
+  mask-image:radial-gradient(circle closest-side,black 58%,transparent 93%);
+}
+#avatarMenu {
+  position:absolute; z-index:2; top:116px; left:50%; transform:translateX(-50%);
+  width:300px; padding:16px; background:var(--surface); color:var(--ink);
+  border:1px solid var(--line); border-radius:20px;
+  box-shadow:0 12px 34px color-mix(in srgb,var(--shadow) 32%,transparent);
+}
+#avatarMenu .avatar-heading, .avatar-color {display:flex; align-items:center; gap:8px}
+#avatarMenu h2 {margin:0 auto 0 0; font-size:17px; font-weight:600}
+.avatar-modes {display:flex; gap:3px; background:var(--ghost); border-radius:14px; padding:3px; margin:12px 0}
+.avatar-modes button {flex:1; padding:6px; border-radius:11px; color:var(--ink); background:transparent}
+.avatar-modes button[aria-pressed="true"] {color:var(--onSend); background:var(--send)}
+.avatar-color label {flex:1}
+#cloudColor {width:34px; height:28px; cursor:pointer; border:0; background:transparent; padding:0}
+#cloudHex {width:82px; padding:4px 6px; font:14px ui-monospace,monospace; color:var(--ink);
+  background:var(--ghost); border:1px solid var(--line); border-radius:7px}
+.avatar-slider {display:grid; grid-template-columns:1fr auto; align-items:center; margin:10px 0; gap:2px 8px}
+.avatar-slider output {font-variant-numeric:tabular-nums; color:var(--ink)}
+.avatar-slider input {grid-column:1/-1; width:100%; margin:3px 0; accent-color:var(--accent); cursor:pointer}
+#avatarMenu .small {color:var(--ink); background:var(--chip)}
+#importPhoto {margin-top:10px}

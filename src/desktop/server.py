@@ -14,6 +14,10 @@ from .settings_api import settings_action
 
 FRONTEND = Path(__file__).resolve().parents[1] / 'frontend'
 ASSETS = {'/': ('Wot-Reply-Drawer.html', 'text/html; charset=utf-8'),
+          '/avatar.js': ('avatar.js', 'text/javascript; charset=utf-8'),
+          '/avatar.css': ('avatar.css', 'text/css; charset=utf-8'),
+          '/jovian-renderer.js': ('jovian-renderer.js', 'text/javascript; charset=utf-8'),
+          '/jovian-map.jpg': ('jovian-map.jpg', 'image/jpeg'),
           '/live.js': ('live.js', 'text/javascript; charset=utf-8'),
           '/drawer-settings.js': ('drawer-settings.js', 'text/javascript; charset=utf-8'),
           '/favicon.ico': ('wot.ico', 'image/x-icon')}
