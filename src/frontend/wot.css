@@ -7,16 +7,11 @@
 }
 .block-container {
     max-width: 52rem;
-    padding: 3.25rem clamp(1rem, 4vw, 3rem) 6rem;
+    padding: 0 clamp(1rem, 4vw, 3rem) 6rem;
 }
 [data-testid="stBottomBlockContainer"] { max-width: 52rem; margin-inline: auto; }
 h1, h2, h3 { color: var(--wot-ink); letter-spacing: -.025em; }
 [data-testid="stHeading"] h1 { font-weight: 700; }
-[data-testid="stSidebar"] {
-    background: var(--wot-surface);
-    border-right: 1px solid var(--wot-line);
-}
-[data-testid="stSidebar"] button { text-align: left; }
 button[kind="primary"] { background: var(--wot-accent); border-color: var(--wot-accent); color: white; }
 [data-testid="stChatInput"] {
     border: 1px solid var(--wot-line);
@@ -46,6 +41,10 @@ button[kind="primary"] { background: var(--wot-accent); border-color: var(--wot-
     border-color: var(--wot-line); border-radius: .8rem;
 }
 [data-testid="stChatMessage"] details p { color: var(--wot-ink); }
+.stApp [data-testid="stChatMessage"] [data-testid="stMarkdownContainer"] { color: var(--wot-ink); }
+.stApp [data-testid="stChatMessage"]:has([data-testid="stChatMessageAvatarUser"]) [data-testid="stMarkdownContainer"] {
+    color: var(--wot-on-send);
+}
 .request-state {
     display: flex; justify-content: flex-end; align-items: center; gap: .55rem;
     margin-left: auto; font-size: 1rem; color: var(--wot-ink);
@@ -76,10 +75,18 @@ div[class*="st-key-turn_progress_"] .element-container:has(.ring-values) {
 .wot-day::before, .wot-day::after {
     content: ""; height: 1px; width: min(21%, 9rem); background: var(--wot-line);
 }
-.st-key-wot_quote { border-inline-start: 3px solid var(--wot-accent); padding: .3rem .75rem;
-    background: var(--wot-surface); max-width: 52rem; margin: auto; }
-.st-key-wot_quote [data-testid="stHorizontalBlock"] { align-items: center; flex-wrap: nowrap; }
-.st-key-wot_quote [data-testid="stText"] { overflow-wrap: anywhere; white-space: pre-wrap; }
+.st-key-wot_quote { position: relative; border-inline-start: 3px solid var(--wot-accent);
+    padding: .65rem 6.5rem .65rem .75rem; min-height: 3.2rem;
+    background: var(--wot-surface); width: 100% !important; max-width: 52rem; margin: auto; }
+.st-key-wot_quote :is(.element-container, [data-testid="stText"]) {
+    max-width: 100% !important; min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap;
+}
+.st-key-wot_quote .st-key-cancel_reply { position: absolute; right: .35rem; top: .3rem;
+    width: 5.85rem !important; min-width: 0 !important; }
+.st-key-cancel_reply > div, .st-key-cancel_reply button {
+    width: 100% !important; min-width: 0 !important; max-width: 100% !important;
+}
+.st-key-cancel_reply button { padding-inline: .35rem; }
 div[class*="st-key-reply_"] button { background: transparent; border: 0; min-height: 2rem;
     padding: .1rem .4rem; color: var(--wot-ink); }
 [data-testid="stProgress"] p, [data-testid="stWidgetLabel"] p,
@@ -154,14 +161,15 @@ div[class*="st-key-reply_"] button { background: transparent; border: 0; min-hei
 
 /* Keep navigation within reach while the history scrolls beneath the portrait. */
 [data-testid="stHeader"] { display: none; }
-.block-container { padding-top: 0; }
 .st-key-wot_masthead { position: relative; background: var(--wot-paper); gap: 0; }
 [data-testid="stVerticalBlockBorderWrapper"]:has(> div > .st-key-wot_masthead) {
     position: sticky; top: 0; z-index: 3;
 }
 .st-key-open_settings, .st-key-new_chat, .st-key-switch_theme {
-    position: absolute; width: auto !important; top: .7rem; left: .5rem;
+    position: absolute; width: 2.65rem !important; min-width: 0 !important;
+    max-width: 2.65rem !important; top: .7rem; left: .5rem;
 }
+.st-key-open_settings > *, .st-key-new_chat > *, .st-key-switch_theme > * { max-width: 100%; }
 .st-key-new_chat { top: 3.6rem; }
 .st-key-switch_theme { left: auto; right: .5rem; }
 .st-key-wot_masthead button { height: 2.65rem; width: 2.65rem; border: 0; border-radius: 50%;
@@ -174,7 +182,8 @@ div[class*="st-key-reply_"] button { background: transparent; border: 0; min-hei
 .st-key-wot_settings_closed { display: none !important; }
 .st-key-wot_settings_open {
     position: fixed; z-index: 1001; inset: 0 auto 0 0;
-    width: min(28rem, calc(100vw - 1rem)) !important; padding: 1.35rem 1.3rem 2.5rem;
+    width: min(28rem, calc(100vw - 1rem)) !important; min-width: 0; max-width: 100%;
+    padding: 1.35rem 1.3rem 2.5rem;
     background: var(--wot-paper); border-right: 1px solid var(--wot-line);
     color: var(--wot-ink); overflow: auto; overscroll-behavior: contain;
     box-shadow: 8px 0 40px #06192028;
@@ -183,11 +192,22 @@ div[class*="st-key-reply_"] button { background: transparent; border: 0; min-hei
     [data-testid="stJson"], [data-testid="stTextArea"], [data-testid="stSelectbox"]) {
     max-width: 100% !important; min-width: 0; overflow-wrap: anywhere;
 }
+.st-key-wot_settings_open :is([data-testid="stVerticalBlockBorderWrapper"],
+    [data-testid="stVerticalBlockBorderWrapper"] > div, [data-testid="stVerticalBlock"],
+    [data-testid="stElementContainer"] > *, [data-testid="stWidgetLabel"],
+    .stSelectbox, .stButton, details, [data-baseweb="select"], [role="radiogroup"]) {
+    max-width: 100% !important; min-width: 0 !important; box-sizing: border-box;
+}
+.st-key-wot_settings_open :is([data-testid="stHeading"], [data-testid="stMarkdownContainer"],
+    [data-testid="stHeadingWithActionElements"], h1, h2, h3) {
+    max-width: 100% !important; min-width: 0 !important;
+}
 .st-key-wot_settings_open [data-testid="stHeading"] h1 { font-size: 1.5rem; }
 .st-key-close_settings { align-self: flex-end; width: auto !important; }
 .st-key-settings_backdrop {
     position: fixed !important; inset: 0; width: 100vw !important; height: 100dvh; z-index: 1000;
 }
+.st-key-settings_backdrop > div { height: 100%; width: 100%; }
 .st-key-settings_backdrop button {
     width: 100%; height: 100%; border: none; border-radius: 0;
     background: #04182366 !important;
@@ -201,6 +221,8 @@ html:has(.wot-night) {
     --wot-accent: #a0dce6; --wot-send: #365861; --wot-on-send: #eef9fb; --wot-halo: #223b45;
 }
 .stApp :is(label, [data-testid="stMarkdownContainer"], [data-testid="stText"]) { color: inherit; }
+.st-key-wot_settings_open :is(p, label, [data-testid="stText"], h1, h2, h3),
+.stApp .wot-hero h1, .stApp .wot-hero p { color: var(--wot-ink); }
 .stApp :is([data-testid="stChatInput"], [data-testid="stChatInput"] textarea) {
     background-color: var(--wot-paper); color: var(--wot-ink);
 }

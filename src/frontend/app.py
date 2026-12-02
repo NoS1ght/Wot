@@ -248,9 +248,8 @@ def render_quote_bar(service, session):
         return
     # Keep the quote and any retry above the native bottom composer as it grows.
     with st._bottom.container(key='wot_quote'):
-        label, cancel = st.columns([4, 1])
-        label.text('引用 · ' + ' '.join(target['excerpt'].split())[:80])
-        cancel.button('取消引用', on_click=st.session_state.pop, args=('reply_target', None))
+        st.text('引用 · ' + ' '.join(target['excerpt'].split())[:80])
+        st.button('取消引用', key='cancel_reply', on_click=st.session_state.pop, args=('reply_target', None))
         if 'error' in target:
             st.error(target['error'])
             st.text(target['retry'])
