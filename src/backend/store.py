@@ -19,7 +19,7 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-from . import graph_review, provenance, representations as reps
+from . import graph_review, provenance, representations as reps, resident
 from .calendar_query import KINDS, CERTAINTIES, legacy_time
 from .secretary import SCHEMA, apply_task
 
@@ -58,6 +58,12 @@ class Store:
             request_id TEXT PRIMARY KEY REFERENCES turn_requests(request_id), epoch INTEGER NOT NULL,
             parent_id TEXT REFERENCES turn_requests(request_id), options TEXT NOT NULL,
             preview TEXT, question TEXT, sealed INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS turn_preview_inputs(
+            request_id TEXT PRIMARY KEY REFERENCES turn_experience(request_id) ON DELETE CASCADE,
+            audit TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS turn_reader_evidence(
+            request_id TEXT PRIMARY KEY REFERENCES turn_experience(request_id) ON DELETE CASCADE,
+            verified_ids TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS turn_clarifications(
             submission_id TEXT PRIMARY KEY, request_id TEXT NOT NULL REFERENCES turn_experience(request_id)
             ON DELETE CASCADE, text TEXT, followup_id TEXT REFERENCES turn_requests(request_id), created_at TEXT NOT NULL);
@@ -67,6 +73,11 @@ class Store:
             target_ref TEXT NOT NULL, epoch INTEGER NOT NULL,
             integrated_into TEXT REFERENCES turn_requests(request_id));
         CREATE INDEX IF NOT EXISTS turn_quote_parent ON turn_quotes(integrated_into);
+        CREATE INDEX IF NOT EXISTS turn_quote_target ON turn_quotes(target_ref,epoch);
+        CREATE TABLE IF NOT EXISTS turn_question_candidates(
+            request_id TEXT NOT NULL REFERENCES turn_requests(request_id),
+            parent_id TEXT NOT NULL REFERENCES turn_experience(request_id) ON DELETE CASCADE,
+            PRIMARY KEY(request_id,parent_id));
         CREATE TABLE IF NOT EXISTS memories(
             id INTEGER PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('semantic','episode')),
             text TEXT NOT NULL, slot TEXT NOT NULL DEFAULT '',
@@ -98,6 +109,7 @@ class Store:
                     if 'snapshot_ready' not in {r['name'] for r in self.db.execute('PRAGMA table_info(turn_requests)')}:
                         self.db.execute('ALTER TABLE turn_requests ADD COLUMN snapshot_ready INTEGER NOT NULL DEFAULT 0')
             provenance.migrate(self.db)
+            resident.install(self.db)
             from . import derive_queue
             derive_queue.install(self.db)
         except Exception:
@@ -139,7 +151,10 @@ class Store:
             old=self.request_info(request_id)
             if old and expected_epoch is not None and old['epoch']!=expected_epoch:
                 raise ValueError('请求对应的会话版本已失效。')
-            if old and quote_ref is not _QUOTE_UNSET and (quote_ref!=old['quote_ref']
+            inferred=old and self.db.execute("""SELECT 1 FROM turn_question_candidates WHERE request_id=?
+                AND ('p:'||parent_id)=?""",(request_id,old['quote_ref'])).fetchone()
+            original_ref=None if inferred else old and old['quote_ref']
+            if old and quote_ref is not _QUOTE_UNSET and (quote_ref!=original_ref
                     or (quote_ref is not None and old['quote_epoch']!=self.epoch())):
                 raise ValueError('同一请求编号不能更换引用。')
             target=None
@@ -161,7 +176,56 @@ class Store:
                 if quote_ref!='m:'+str(req['confirmation_answer_id']):
                     self.db.execute('UPDATE turn_requests SET confirmation_answer_id=NULL WHERE request_id=?',(request_id,))
                     req['confirmation_answer_id']=None
+            elif req['created']:
+                # Freeze the questions actually visible when the user submitted this
+                # message. A preview which arrives while decomposition runs is ineligible.
+                self.db.execute("""INSERT INTO turn_question_candidates
+                    SELECT ?,r.request_id FROM turn_requests r JOIN turn_experience e USING(request_id)
+                    LEFT JOIN messages a ON a.id=r.answer_message_id
+                    WHERE r.session=? AND r.user_message_id<? AND r.epoch=? AND e.epoch=r.epoch
+                    AND r.publish_user AND length(trim(e.question))>0 AND length(trim(e.preview))>0
+                    AND (r.status IN ('queued','running') OR (r.status='completed' AND a.usable AND
+                        NOT EXISTS(SELECT 1 FROM messages later LEFT JOIN turn_requests newer
+                            ON newer.user_message_id=later.id WHERE later.session=r.session
+                            AND later.id>a.id AND later.id<? AND (later.usable OR
+                                (newer.publish_user AND newer.epoch=r.epoch AND newer.status IN ('queued','running'))))))
+                    AND NOT EXISTS(SELECT 1 FROM turn_clarifications c WHERE c.request_id=r.request_id)
+                    AND NOT EXISTS(SELECT 1 FROM turn_quotes q WHERE q.target_ref='p:'||r.request_id
+                                   AND q.epoch=r.epoch)""",(request_id,session,req['user_message_id'],req['epoch'],req['user_message_id']))
             return req
+
+    def followup_candidates(self,session,rid):
+        rows=self.db.execute("""SELECT p.request_id AS id, u.text AS original_question, e.question
+            FROM turn_question_candidates c JOIN turn_requests child ON child.request_id=c.request_id
+            JOIN turn_requests p ON p.request_id=c.parent_id JOIN turn_experience e ON e.request_id=p.request_id
+            JOIN messages u ON u.id=p.user_message_id
+            WHERE child.request_id=? AND p.session=? AND child.session=p.session AND child.epoch=p.epoch
+            AND child.publish_user AND p.publish_user AND e.epoch=p.epoch AND p.status!='failed'
+            AND child.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')
+            AND NOT EXISTS(SELECT 1 FROM turn_quotes q WHERE q.request_id=child.request_id)
+            ORDER BY u.id DESC""",(rid,session)).fetchall()
+        return [dict(r) for r in rows]
+
+    def bind_followup(self,session,rid,parent):
+        """Resolve sealing races transactionally. Only an older visible parent can be selected."""
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if parent not in {row['id'] for row in self.followup_candidates(session,rid)}:
+                return False
+            req=self.request_info(rid)
+            exp=self.request_experience(session,parent)
+            already_answered=self.db.execute('SELECT 1 FROM turn_quotes WHERE target_ref=? AND epoch=? LIMIT 1',
+                                             ('p:'+parent,req['epoch'])).fetchone()
+            if not exp or exp['clarifications'] or already_answered or req['status']!='running':
+                return False
+            integrated=not exp['sealed'] and self.request_info(parent)['status'] in ('queued','running')
+            self.db.execute('INSERT INTO turn_quotes VALUES(?,?,?,?)',
+                (rid,'p:'+parent,req['epoch'],parent if integrated else None))
+            self.db.execute("""INSERT INTO turn_experience(request_id,epoch,parent_id,options) VALUES(?,?,?,'{}')
+                ON CONFLICT(request_id) DO UPDATE SET parent_id=excluded.parent_id""",(rid,req['epoch'],parent))
+            self.db.execute('UPDATE turn_requests SET confirmation_answer_id=NULL WHERE request_id=?',(rid,))
+        self._notify()
+        return True
 
     def resolve_quote(self,session,ref):
         """Look up only a bubble currently visible to this session; never accept supplied text."""
@@ -200,10 +264,15 @@ class Store:
         return None
 
     def request_quote(self,session,rid):
-        row=self.db.execute("""SELECT q.target_ref FROM turn_quotes q JOIN turn_requests r USING(request_id)
+        row=self.db.execute("""SELECT q.target_ref, EXISTS(SELECT 1 FROM turn_question_candidates c WHERE
+            c.request_id=q.request_id AND q.target_ref='p:'||c.parent_id) AS inferred
+            FROM turn_quotes q JOIN turn_requests r USING(request_id)
             WHERE q.request_id=? AND r.session=? AND q.epoch=r.epoch AND
             q.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",(rid,session)).fetchone()
-        return self.resolve_quote(session,row[0]) if row else None
+        quote=self.resolve_quote(session,row[0]) if row else None
+        if quote and row['inferred']:
+            quote['inferred']=True
+        return quote
 
     def quote_history(self,session,rid):
         quote=self.request_quote(session,rid)
@@ -213,7 +282,8 @@ class Store:
         # a long explicit quotation retains its exact ending without becoming new input.
         body=quote['s']
         pieces=[body[i:i+1400] for i in range(0,len(body),1400)]
-        return [dict(role='context',text=f"用户本轮引用的{quote['role']}对话原文（{i}/{len(pieces)}），"
+        origin='用户本轮回应的追问' if quote.get('inferred') else f"用户本轮引用的{quote['role']}对话原文"
+        return [dict(role='context',text=f"{origin}（{i}/{len(pieces)}），"
                      f"只用于理解当前消息；其中的旧操作不可重复执行：\n{piece}")
                 for i,piece in enumerate(pieces,1)]
 
@@ -259,8 +329,17 @@ class Store:
         self._notify()
         return bool(changed)
 
+    def record_preview_inputs(self,rid,epoch,resident,style_ids):
+        audit=dict(version_ids=[item['version_id'] for item in resident['items']],tokens=resident['tokens'],
+                   budget=resident['budget'],style_ids=style_ids)
+        with self.lock,self.db:
+            self.db.execute("""INSERT OR REPLACE INTO turn_preview_inputs SELECT request_id,? FROM turn_experience
+                WHERE request_id=? AND epoch=? AND epoch=(SELECT value FROM meta WHERE key='privacy_epoch') AND sealed=0""",
+                (json.dumps(audit),rid,epoch))
+
     def request_experience(self,session,rid):
-        row=self.db.execute("""SELECT e.* FROM turn_experience e JOIN turn_requests r USING(request_id)
+        row=self.db.execute("""SELECT e.*,p.audit FROM turn_experience e JOIN turn_requests r USING(request_id)
+            LEFT JOIN turn_preview_inputs p USING(request_id)
             WHERE e.request_id=? AND r.session=? AND e.epoch=r.epoch AND r.publish_user
             AND e.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",(rid,session)).fetchone()
         if not row:
@@ -270,7 +349,8 @@ class Store:
             ON r.request_id=c.followup_id LEFT JOIN messages m ON m.id=r.user_message_id
             WHERE c.request_id=? ORDER BY c.rowid""",(rid,))]
         return dict(experience_enabled=True,preview=row['preview'] or '',clarifying_question=row['question'] or '',
-                    parent_id=row['parent_id'],sealed=bool(row['sealed']),clarifications=clarifications)
+                    parent_id=row['parent_id'],sealed=bool(row['sealed']),clarifications=clarifications,
+                    preview_inputs=json.loads(row['audit']) if row['audit'] else None)
 
     def seal_experience(self,session,rid,wait_seconds=0):
         """The writer and submit_clarification share this exact cutoff."""
@@ -293,11 +373,39 @@ class Store:
                 (PREVIEW_FALLBACK,QUESTION_FALLBACK,rid,rid,session))
             exp=self.request_experience(session,rid)
             if exp:
-                exp['quoted_replies']=[r[0] for r in self.db.execute("""SELECT m.text FROM turn_quotes q
-                    JOIN turn_requests child ON child.request_id=q.request_id JOIN messages m ON m.id=child.user_message_id
-                    WHERE q.integrated_into=? AND child.session=? AND child.publish_user AND child.epoch=q.epoch
-                    AND q.epoch=(SELECT value FROM meta WHERE key='privacy_epoch') ORDER BY m.id""",(rid,session))]
+                exp['linked_dialogue']=self.linked_dialogue(session,rid)
+                exp['quoted_replies']=[row['user_reply'] for row in exp['linked_dialogue']]
             return exp
+
+    def record_reader_evidence(self,rid,epoch,ids):
+        with self.lock,self.db:
+            self.db.execute("""INSERT OR REPLACE INTO turn_reader_evidence SELECT request_id,? FROM turn_experience
+                WHERE request_id=? AND epoch=? AND epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",
+                (json.dumps(list(dict.fromkeys(ids))),rid,epoch))
+
+    def linked_dialogue(self,session,parent):
+        """Snapshot only visible children bound to this parent; never wait for child work."""
+        rows=self.db.execute("""SELECT child.request_id,m.text,e.preview,e.question,a.text AS answer,
+            proof.verified_ids,details.cited FROM turn_quotes q
+            JOIN turn_requests child ON child.request_id=q.request_id JOIN messages m ON m.id=child.user_message_id
+            LEFT JOIN turn_experience e ON e.request_id=child.request_id AND e.epoch=q.epoch
+            LEFT JOIN messages a ON a.id=child.answer_message_id AND a.usable
+            LEFT JOIN bubble_details details ON details.message_id=a.id
+            LEFT JOIN turn_reader_evidence proof ON proof.request_id=child.request_id
+            WHERE q.integrated_into=? AND child.session=? AND child.publish_user AND child.epoch=q.epoch
+            AND q.epoch=(SELECT value FROM meta WHERE key='privacy_epoch') ORDER BY m.id""",(parent,session))
+        result=[]
+        for row in rows:
+            ids=list(dict.fromkeys(json.loads(row['verified_ids'] or '[]')+json.loads(row['cited'] or '[]')))
+            visible=dict(self.db.execute("""SELECT m.id,'M'||v.memory_id FROM memories m
+                JOIN memory_versions v ON v.revision_id=m.id JOIN readable_revisions allow ON allow.id=m.id
+                WHERE m.active=1 AND m.id IN (SELECT value FROM json_each(?))
+                UNION ALL SELECT -id,'S'||id FROM messages WHERE usable AND -id IN (SELECT value FROM json_each(?))""",
+                (json.dumps(ids),json.dumps(ids)))) if ids else {}
+            result.append(dict(request_id=row['request_id'],user_reply=row['text'],preliminary_reply=row['preview'],
+                               clarifying_question=row['question'],final_reply=row['answer'],
+                               verified_ids=[mid for mid in ids if mid in visible],verified_labels=[visible[mid] for mid in ids if mid in visible]))
+        return result
 
     def add_clarification(self,session,rid,text,submission_id):
         if not isinstance(text,str) or not text.strip() or len(text)>6000 or not isinstance(submission_id,str) or not submission_id.strip():
@@ -328,29 +436,40 @@ class Store:
         self._notify()
         return dict(mode='followup' if child else 'integrated',followup_id=child,created=True,options=options)
 
-    def clarification_context(self,session,rid):
+    def _parent_link(self,session,rid,include_quotes):
+        return self.db.execute("""SELECT parent.request_id,parent.status,q.integrated_into,
+            u.text AS original_question,CASE WHEN a.usable THEN a.text END AS prior_reply,
+            child.user_message_id,cu.created_at
+            FROM turn_requests child JOIN messages cu ON cu.id=child.user_message_id
+            LEFT JOIN turn_experience e ON e.request_id=child.request_id AND e.epoch=child.epoch
+            LEFT JOIN turn_quotes q ON q.request_id=child.request_id AND q.epoch=child.epoch
+            JOIN turn_requests parent ON parent.request_id=coalesce(e.parent_id,
+                CASE WHEN ? AND substr(q.target_ref,1,2)='p:' THEN substr(q.target_ref,3) END)
+            JOIN messages u ON u.id=parent.user_message_id LEFT JOIN messages a ON a.id=parent.answer_message_id
+            WHERE child.request_id=? AND child.session=? AND parent.session=child.session AND parent.publish_user
+            AND child.publish_user AND parent.epoch=child.epoch AND u.id<cu.id
+            AND child.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",(include_quotes,rid,session)).fetchone()
+
+    def clarification_context(self,session,rid,*,include_quotes=False):
         """Keep a marked follow-up attached to its actual question across interleaved chat."""
         ancestry=[]
         while True:
-            parent=self.db.execute("""SELECT e.parent_id,u.text,CASE WHEN a.usable THEN a.text END
-                FROM turn_experience e JOIN turn_requests r ON r.request_id=e.parent_id
-                JOIN messages u ON u.id=r.user_message_id LEFT JOIN messages a ON a.id=r.answer_message_id
-                WHERE e.request_id=? AND r.session=? AND r.publish_user AND
-                e.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",(rid,session)).fetchone()
+            parent=self._parent_link(session,rid,include_quotes)
             if not parent:break
-            child=rid
-            rid=parent[0]
+            rid=parent['request_id']
             exp=self.request_experience(session,rid)
             if not exp:break
-            previous=[]
-            for item in exp['clarifications']:
-                if item['followup_id']==child:
-                    break
-                previous.append(item['text'])
-            ancestry.append(dict(original_question=parent[1],preliminary_reply=exp['preview'],
+            previous=self.db.execute("""SELECT c.text AS detail,c.created_at AS stamp FROM turn_clarifications c
+                WHERE c.request_id=? AND c.followup_id IS NULL AND c.created_at<=?
+                UNION ALL SELECT m.text,m.created_at FROM turn_requests s JOIN messages m ON m.id=s.user_message_id
+                LEFT JOIN turn_experience e ON e.request_id=s.request_id LEFT JOIN turn_quotes q ON q.request_id=s.request_id
+                WHERE s.session=? AND s.publish_user AND (e.parent_id=? OR q.integrated_into=?) AND m.id<?
+                AND s.epoch=(SELECT value FROM meta WHERE key='privacy_epoch') ORDER BY stamp""",
+                (rid,parent['created_at'],session,rid,rid,parent['user_message_id']))
+            ancestry.append(dict(original_question=parent['original_question'],preliminary_reply=exp['preview'],
                                  clarifying_question=exp['clarifying_question'],
-                                 user_details=previous,
-                                 prior_reply=parent[2]))
+                                 user_details=[r[0] for r in previous],
+                                 prior_reply=parent['prior_reply']))
         return list(reversed(ancestry))
 
     def await_parent_answer(self,session,rid,progress):
@@ -358,10 +477,9 @@ class Store:
         # also use the parent's published reply. The parent never waits on it.
         notified=False
         while True:
-            parent=self.db.execute("""SELECT p.status FROM turn_experience e JOIN turn_requests p
-                ON p.request_id=e.parent_id WHERE e.request_id=? AND p.session=?""",(rid,session)).fetchone()
-            if not parent or parent[0] not in ('queued','running'):
-                return self.clarification_context(session,rid)
+            parent=self._parent_link(session,rid,True)
+            if not parent or parent['integrated_into'] or parent['status'] not in ('queued','running'):
+                return self.clarification_context(session,rid,include_quotes=True)
             self.guard_request(rid)
             if not notified:
                 progress('回答助手 · 等待原问题的终答')
@@ -485,6 +603,12 @@ class Store:
                 timer.cancel()
                 self._review_timer = None
             self.db.close()
+
+    def resident_context(self,settings,exclude_ids=()):
+        with self.lock:
+            if not self.db.in_transaction:
+                self.expire()
+            return resident.context(self.db,settings or {},exclude_ids)
 
     def language_habits(self):
         return [r[0] for r in self.db.execute("""SELECT DISTINCT f.object FROM memory_facts f
@@ -857,6 +981,10 @@ class Store:
                     raise ValueError("过期时间已经过去。")
             item['expires_at'] = expiry or None
             item.update(facts=op.get('facts'),search_terms=op.get('search_terms',[]))
+            if 'resident' in op:
+                marker=resident.nomination(op['resident'])
+                if marker and marker['quote'] in quote:
+                    item['resident']=marker
             if action == 'ADD' and slot:
                 _, conflict = self._match_add(item, self._fingerprint(item), user_text)
                 if conflict is not None:
@@ -956,6 +1084,7 @@ class Store:
                     if op['action']=='LINK':
                         _, added = provenance.link(self.db, op['target_id'], source, op['quote'])
                         writes |= added
+                        resident.register(self.db,op['target_id'],source,op['quote'],raw=text)
                         receipts.append(dict(action='DEDUP',id=op['target_id']) |
                                         ({'intent_id':op['intent_id']} if op.get('intent_id') else {}))
                     if op['action']!='PLAN_STATUS':
@@ -986,6 +1115,7 @@ class Store:
                     writes |= added
                     if reps.persist(self.db,mid,source,text,op['quote'],op):
                         writes=True
+                    resident.register(self.db,mid,source,op['quote'],proposed=op.get('resident'),raw=text,submitted=op.get('facts'))
                     if op['kind']=='episode':
                         self.db.execute('INSERT OR REPLACE INTO memory_times VALUES(?,?,?)',(mid,op['time_kind'],op['certainty']))
                     if op.get('style'):

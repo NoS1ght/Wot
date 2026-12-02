@@ -163,7 +163,7 @@ class SecretaryService:
                     (r.request_id IS NULL OR (r.status='completed' AND r.answer_message_id<?))
                     ORDER BY m.id DESC LIMIT 8""",(session,req['user_message_id'],req['user_message_id'])))
                 recent=[dict(row) for row in reversed(history)]
-                parent=store.clarification_context(session,rid)
+                parent=store.clarification_context(session,rid,include_quotes=True)
                 if parent:
                     recent.append(dict(role='context',text=json.dumps(parent,ensure_ascii=False)))
                 recent.extend(store.quote_history(session,rid))
@@ -173,7 +173,11 @@ class SecretaryService:
                 token=models.before_model_use.set(guard)
                 client=models.Client(self._settings)
                 try:
-                    body,_=client.preliminary(text,recent)
+                    resident=store.resident_context(self._settings)
+                    persona,learned=profile(store.db)
+                    style={'长期风格':persona,'学习到的交流偏好':learned}
+                    store.record_preview_inputs(rid,epoch,resident,[s['id'] for s in learned])
+                    body,_=client.preliminary(text,recent,resident_facts=resident['items'],communication_style=style)
                 finally:
                     models.before_model_use.reset(token)
                     client.session.close()
@@ -245,7 +249,8 @@ class SecretaryService:
                 return None
             trace=json.loads(row['trace'])
             return dict(request_id=request_id,user_message_id=req['user_message_id'],answer_message_id=req['answer_message_id'],
-                        answer=trace.get('answer',''),ids=trace.get('evidence_ids',[]),receipts=trace.get('receipts',[]),
+                        answer=trace.get('answer',''),ids=trace.get('evidence_ids',[]),
+                        retrieved_ids=trace.get('retrieved_ids',trace.get('evidence_ids',[])),receipts=trace.get('receipts',[]),
                         metrics=json.loads(row['metrics']),messages=trace.get('answer_messages',[]),mutated=False,epoch=epoch)
 
     def pending_tasks(self):

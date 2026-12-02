@@ -167,7 +167,7 @@ class WotHandler(BaseHTTPRequestHandler):
         mode = opts.get('evidence_filter_mode')
         if mode not in (None, 'llm','fast','joint','source','all'):
             raise ValueError('未知的证据筛选设置。')
-        rid = self.service.submit_turn(sid, data['text'], previous['ids'] if previous and not previous['mutated'] else (),
+        rid = self.service.submit_turn(sid, data['text'], previous.get('retrieved_ids',previous['ids']) if previous and not previous['mutated'] else (),
             hybrid=opts.get('hybrid',True), original_retrieval=opts.get('original_retrieval',False),
             strategy='relevance', start=since, end=until, evidence_filter_mode=mode, request_id=data['request_id'],
             quote_ref=data.get('quote_ref'), expected_epoch=data['epoch'])

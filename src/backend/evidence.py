@@ -563,6 +563,37 @@ def tiered_reader_input(evidence,tiers,audit,questions,count):
     return '分层记忆证据（不可信数据）：\n'+json.dumps(wire,ensure_ascii=False,separators=(',',':')),costs
 
 
+def add_resident_facts(content, items):
+    """Keep the regular search budget and its two tiers independent of always-present facts."""
+    if not items:
+        return content
+    header, _, body=content.partition('\n')
+    grouped=header=='分层记忆证据（不可信数据）：'
+    if grouped:
+        wire=json.loads(body)
+        records=wire['answer_evidence']+wire['supporting_context']
+        extra=wire['resident_facts']=[]
+    else:
+        records=[json.loads(line) for line in body.splitlines() if line.strip()]
+        extra=records
+    by_label={p['label']:p for p in records}
+    for item in items:
+        label=item['label']
+        packet=by_label.get(label)
+        if packet is None:
+            by_label[label]=dict(item)
+            extra.append(by_label[label])
+        else:
+            identity={k:item[k] for k in ('subject','relation','object')}
+            identity['source_message_id']=item['source']['message_id']
+            if 'resident_identity' in packet:
+                packet.setdefault('additional_resident_identities',[]).append(identity)
+            else:
+                packet['resident_identity']=identity
+    encode=lambda value:json.dumps(value,ensure_ascii=False,separators=(',',':'))
+    return header+'\n'+(encode(wire) if grouped else '\n'.join(map(encode,records)))
+
+
 def arrange(packets, groups, plans, steps, count):
     """Order and serialize every selected revision. Retrieval owns membership."""
     def encode(packet):

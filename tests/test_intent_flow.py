@@ -66,10 +66,15 @@ class IntentFlowTests(unittest.TestCase):
         self.assertEqual(trace['evidence_tiers'],tiers)
         saved=json.loads(self.store.db.execute('select detail from logs.bubble_retrieval order by message_id desc limit 1').fetchone()[0])
         self.assertEqual(saved['answer_evidence']+saved['supporting_context'],[1,2])
-        with patch.object(self.client,'call',side_effect=[('截止时间见 [M2]。',{}),('截止时间见 [M1]。',{})]) as replies:
+        background_answer='用户喜欢在午休时整理文档 [M2]。'
+        with patch.object(self.client,'call',return_value=(background_answer,{})) as replies:
+            self.assertEqual(self.client.reply(result['messages'])[0],background_answer)
+            self.assertEqual(replies.call_count,1)
+        with patch.object(self.client,'call',side_effect=[('截止时间见 [M99]。',{}),('截止时间见 [M1]。',{})]) as replies:
             answer,_=self.client.reply(result['messages'])
         self.assertEqual(replies.call_count,2)
         self.assertIn('[M1]',answer)
+        self.assertIn('M99',replies.call_args.args[1][-1]['content'])
 
     def test_conditional_write_precedes_dependent_read(self):
         from v3.src.backend.query_plan import parse_plan

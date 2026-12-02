@@ -49,6 +49,8 @@ class ExperienceFlowTests(unittest.TestCase):
 
         def call(client, channel, messages):
             if channel == 'MANAGER':
+                if (models.call_stage.get() or ('',))[0]=='补充条件核对':
+                    return json.dumps({'action':'use_existing'}), {}
                 return manager.call(client, channel, messages)
             if channel == 'PREVIEW':
                 payload = json.loads(messages[-1]['content'])

@@ -70,7 +70,7 @@ def sync_result(service, session, jobs):
             return
         if result['epoch'] == marker[2] and not result['mutated']:
             st.session_state['last'] = result
-            st.session_state['previous'] = result['ids']
+            st.session_state['previous'] = result.get('retrieved_ids',result['ids'])
     st.session_state['result_of'] = marker
 
 

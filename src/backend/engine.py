@@ -3,7 +3,7 @@ from datetime import date, datetime, timezone
 from contextlib import closing
 from copy import copy
 from . import graph_review, representations as reps
-from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots, tiered_reader_input
+from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots, tiered_reader_input, add_resident_facts
 from .evidence_filter import select_evidence
 from .progress_estimate import history_profile
 from .source_screen import read_spans, neighboring_candidates, grounded_packets, read_observations, scoped_exact_ids
@@ -13,6 +13,7 @@ import threading
 import time
 import uuid
 
+from .refinement import replace_read, without_scope
 from .query_plan import parse_plan, execute
 from .calendar_query import calendar_window, calendar_question, requested_kind
 from .secretary import profile, tasks, apply_after_lookup
@@ -189,16 +190,30 @@ class Engine:
                             previous=()
                             decomposition=(tail_items,tail_metric)
             history = self.store.planning_history(session,before_user_id=user_message)
-            parent_context=self.store.clarification_context(session,rid)
-            parent_history=[dict(role='assistant',text='当前消息是在回答以下初答的追问。下面是只用于消解指代的历史资料，不能重新执行原操作：'
-                                 +json.dumps(parent_context,ensure_ascii=False))] if parent_context else []
+            quote=self.store.request_quote(session,rid)
+            explicit_preview=bool(quote and quote['kind']=='preview' and not quote.get('inferred'))
+            parent_context=self.store.clarification_context(session,rid,include_quotes=True)
+            def parent_input(context):
+                if not context:
+                    return [],text
+                if explicit_preview:
+                    body=json.dumps(context,ensure_ascii=False)
+                    return [dict(role='context',text='用户引用的初答所在轮次，仅用于理解本轮指代。只处理当前原话提出的新指令，切勿重做历史操作。\n'
+                                 +body[i:i+1400]) for i in range(0,len(body),1400)],text
+                background=dict(role='assistant',text='当前消息是在回答以下初答的追问。下面是只用于消解指代的历史资料，不能重新执行原操作：'
+                                +json.dumps(context,ensure_ascii=False))
+                return [background],context[0]['original_question']+'\n针对这次答复的用户补充：'+text
+            parent_history,planning_text=parent_input(parent_context)
             history+=parent_history+self.store.quote_history(session,rid)
-            planning_text=text
-            if parent_context:
-                planning_text=(parent_context[0]['original_question']+'\n针对这次答复的用户补充：'+text)
             progress('意图助手 · 拆解请求')
-            items, split_metric = decomposition or self.client.decompose(planning_text,history,self.store.language_habits())
-            if parent_context and (not items or any(i.get('kind')!='query' for i in items)):
+            candidates=self.store.followup_candidates(session,rid) if not decomposition and not parent_context else []
+            options={'followup_candidates':candidates} if candidates else {}
+            items, split_metric = decomposition or self.client.decompose(planning_text,history,self.store.language_habits(),**options)
+            target=split_metric.get('followup_parent')
+            if candidates and target and self.store.bind_followup(session,rid,target):
+                parent_context=self.store.clarification_context(session,rid)
+                parent_history,planning_text=parent_input(parent_context)
+            if parent_context and not explicit_preview and (not items or any(i.get('kind')!='query' for i in items)):
                 # This form refines an answer. Never replay an action from its
                 # parent or turn an answer to a clarification into a new order.
                 items=[dict(id=items[0]['id'] if items else 'followup',kind='query',
@@ -269,7 +284,7 @@ class Engine:
                     candidates = [dict(r, observed_relations=sorted({f['relation']
                                   for f in vocabulary[r['id']]['facts']})) for r in candidates]
                 ops, metric = self.client.plan(planning_text,candidates,raw,history,pending_tasks,items,self.store.validate,all_rows)
-                if parent_context:
+                if parent_context and not explicit_preview:
                     ops=[]
                 for check in metric.get('target_checks',[]):
                     record('类别复核 · '+item_map[check['intent_id']]['goal'],[{'id':i} for i in check['ids']])
@@ -601,329 +616,413 @@ class Engine:
                     receipts.append(apply_after_lookup(self.store,session,op,item_map[op['intent_id']]['depends_on'],
                         reports if queries else {},search_metrics.get('steps',[])))
                 self.store.request_phase(rid,'ready')
-                steps=search_metrics.get('steps',[])
-                # Advisory sources join only after structured execution and action
-                # preconditions. They must never count as matched collection members.
-                source_steps = {}
-                for step in steps:
-                    if 'source_scope_ids' in step['outcome']:
-                        source_steps.setdefault(step.get('intent_id', 'root'), step)
-                if source_steps:
-                    visible = {r['id']: r for r in self.store.memories()}
-                    included = {r['id'] for r in selected}
-                    for key, s in source_steps.items():
-                        ids = [i for i in s['outcome']['source_scope_ids'] if i in visible]
-                        for mid in ids:
-                            if mid not in included:
-                                selected.append(dict(visible[mid], query_views={key:None}))
-                                included.add(mid)
-                        steps.append(dict(phase='枚举条件的原文核验候选', query=s['query'], intent_id=key,
-                                          outcome=dict(operation='source_verification', hits=ids)))
-                        if key in reports:
-                            reports[key]['source_verification'] = '另核对来源。只有明确满足原问题条件者才能列为结果，否定和待定只作为排除依据。'
-                            if set(ids) - set(s['outcome']['hits']):
-                                reports[key]['coverage'] = 'partial'
-                for step in steps:
-                    outcome=step['outcome']
-                    score=outcome.get('scoring',{})
-                    if outcome.get('entity_rows'):
-                        trail.append(dict(stage='定位实体 · '+'、'.join(outcome['entities']),count=len(outcome['entity_rows']),
-                            ids=outcome['entity_rows'],summary='按实体名称、三元式端点或别名定位'))
-                    record(step.get('phase','查询')+' · '+step['query'],[{'id':i} for i in outcome['hits']],score)
-                if queries:
-                    for key,r in reports.items():
-                        if not any(s.get('intent_id')==key for s in steps):
-                            trail.append(dict(stage='未执行 · '+item_map[key]['goal'],count=0,ids=[],summary='依赖或计划尚未通过核验'))
-                elif not receipt_only and not steps:
-                    record('回答检索 · '+lookup,selected,search_metrics)
-                progress('上下文模块 · 整理证据与操作回执')
-                packets={}
-                groups={}
-                plans={}
-                if queries and not receipt_only:
-                    plans={q['intent_id']:q['plan'] for q in queries if not q.get('invalid')}
-                elif plan and not receipt_only:
-                    plans={'root':plan}
-                    reports={'root':report}
-                else:
-                    reports={}
-                for step in steps:
-                    key=step.get('intent_id','root')
-                    if key in plans:
-                        groups.setdefault(key,set()).update(step['outcome']['hits'])
-                # Later queries may enrich a revision already selected by an earlier query.
-                # Read one fresh final snapshot per (physical revision, recorded instant).
-                snapshots=fact_snapshots(self.store.db, ((r['id'],at) for r in selected
-                    for at in [r.get('as_of'), *r.get('query_views',{}).values()]))
-                metadata=self.store.packet_metadata(selected)
-                for row in selected:
-                    mid=row['id']
-                    version,timing=metadata[mid]
-                    historical=not row['active'] or bool(row.get('as_of'))
-                    label=(f"S{-mid}" if mid<0 else f"M{version['memory_id']}"+(f"@v{version['version']}" if historical else ''))
-                    rep=snapshots[mid,row.get('as_of')]
-                    facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')} for f in rep['facts']]
-                    # Identity and version are encoded in the citation label; keep source spans local.
-                    packet={'label':label}
-                    if row.get('as_of'):packet['as_of']=row['as_of']
-                    if facts:
-                        packet['facts']=facts
-                    views=row.get('query_views',{})
-                    if len(set(views.values()))>1:
-                        packet.pop('facts',None)
-                        packet.pop('as_of',None)
-                        packet['views']=[]
-                        for at in dict.fromkeys(views.values()):
-                            snapshot=snapshots[mid,at]
-                            packet['views'].append(dict(as_of=at or 'current',
-                                query_ids=[k for k,v in views.items() if v==at],
-                                facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')}
-                                       for f in snapshot['facts']]))
-                    if not facts or row['kind']=='episode':
-                        packet['summary']=row['text'] if mid>0 else '原始对话片段'
-                    if row['state']=='plan':
-                        packet['state']='plan'
-                    if row['kind']=='episode':
-                        packet.update({k:v for k,v in timing.items() if v!='unknown'})
-                        packet.update({k:row[k] for k in ('event_start','event_end') if row[k]})
-                    if mid in search_metrics.get('fallback_ids',[]):
-                        packet['weak_candidate']=True
-                    if mid in search_metrics.get('raw_ids',[]):
-                        full=mid in search_metrics.get('full_ids',[])
-                        spans=reps.source(self.store.db,mid) if full else reps.excerpts(self.store.db,mid)
-                        # Shared source material must be valid for every view it is shown in.
-                        source_at=min((at for at in views.values() if at),default=row.get('as_of'))
-                        if source_at:
-                            spans=[q for q in spans if self.store.db.execute(
-                                'SELECT julianday(created_at)<=julianday(?) FROM messages WHERE id=?',
-                                (source_at,q['message_id'])).fetchone()[0]]
-                        packet['sources']=[dict(message_id=q['message_id'],quote=q['quote']) |
-                            ({'raw_text':q['text']} if full and q['text']!=q['quote'] else {}) for q in spans[-2:]]
-                        why=search_metrics.get('source_reasons',{}).get(mid,'核验原文')
-                        trail.append(dict(stage='读取来源 · '+why,count=1,ids=[mid],summary='完整消息' if full else '引用片段'))
-                    item=dict(packet,id=mid,kind=row['kind'],text=row['text'],state=row['state'],
-                              historical=historical,**version)
-                    packets[mid]=(item,packet)
-                search_metrics['source_reads']=[dict(ids=s['ids'],reason=s['stage'],detail=s.get('summary',''))
-                    for s in trail if s['stage'].startswith(('原文核验','读取来源'))]
-                trace.update(retrieval=search_metrics,evidence_ids=[])
-                # history 是本轮写入前的快照。
-                fresh_history = [] if mutated or queries else [h for h in history if h['role'] in ('user','assistant')]
-                personality, learned = profile(self.store.db)
-                guidance = json.dumps({'长期风格':personality,'学习到的交流偏好':learned},ensure_ascii=False)
-                messages = [{'role':'system','content':ANSWER+'\n以下配置仅用于措辞。事实、操作和引用以证据和程序回执为准。\n'+guidance},
-                            {'role':'system','content':''}]
-                for h in fresh_history:
-                    messages.append({'role':h['role'],'content':h['text']})
-                answer_text = '\n'.join(item['quote'] for item in items if item['kind']=='query') if mutated and queries else text
-                display_receipts = [r for r in receipts if r['action'].startswith('TASK_') or r['action']=='PLAN_STATUS']
-                split_reply = bool(queries and (display_receipts or mutated or any(r.get('answer_status')=='unsupported' for r in receipts)))
-                if split_reply:
-                    answer_text='\n'.join(dict.fromkeys(item_map[q['intent_id']]['goal'] for q in queries
-                        if q['intent_id'] not in confirmation_queries and reports[q['intent_id']]['answer_status']!='unsupported'))
-                    if not answer_text and confirmation_queries:
-                        receipt_only=True
-                answer_receipts=[r for r in receipts if r['action']=='QUERY_RESULT' and r.get('answer_status')!='unsupported'] if split_reply else receipts
-                if 'compatibility_query' in trace:
-                    answer_receipts=[*answer_receipts,trace['compatibility_query']]
-                messages.append({'role':'user','content':''})
-                if split_reply:
-                    messages[0]['content'] += '\n只处理末条消息列出的提问。写入和维护的确认及追问由程序单独呈现，不要重复总结操作。'
-                unsupported = [r for r in receipts if r.get('answer_status')=='unsupported']
-                if unsupported:
-                    messages[0]['content'] += '\n部分查询没有执行完成。只回答可完成的部分，不把失败解读成没有记录；程序会附上查询状态。'
-                if queries and any(r['action'].startswith('TASK_') for r in receipts):
-                    messages[0]['content'] += '\n只回答需要查询的问题，提醒结果和澄清问题由程序附在回复末尾。'
-                topic = graph_review.next_topic(self.store,items,text) if queries and not mutated and not questions and not any(
-                    r['action']=='TASK_ASK' for r in receipts) else None
-                if choices:
-                    messages[0]['content'] += '\n只回答末条消息的独立问题，不再讨论待确认事项；程序将附上唯一的确认问题。本轮不要再追问其他问题。'
-                if topic:
-                    messages[0]['content'] += '\n本轮结束时程序会附上一个与建议有关的关系问题，直接给建议，不再追问。'
-                settings=getattr(self.client,'settings',{})
-                if not isinstance(settings,dict):settings={}
-                tokenizer=request_tokenizer(settings.get('ANSWER_MODEL',''),settings.get('ANSWER_TOKENIZER_PATH'))
-                def count(value):
-                    return len(tokenizer.encode(value,add_special_tokens=False).ids) if tokenizer else len(value.encode('utf-8'))
-                evidence,decisions=arrange(packets,groups,plans,steps,count)
-                trace['candidate_ids']=[item['id'] for item,_ in evidence]
-                questions = [
-                    dict(question=item_map.get(q['intent_id'], {}).get('quote', text), query=q['query'],
-                         **({'evidence_need': q['evidence_need']} if q.get('evidence_need') else {}),
-                         **({'source_verification': '分别核对明确匹配项，以及能避免误列的明确否定、纠正或待定项；后者不能列入匹配名单。'}
-                            if reports.get(q['intent_id'], {}).get('source_verification') else {}),
-                         plan={k: plans[q['intent_id']][k] for k in
-                               ('entities','requested_fields','filters','filter_basis','time_constraints','view','operation','completeness')
-                               if k in plans[q['intent_id']]})
-                    for q in (queries or []) if q['intent_id'] in plans]
-                if any(r.get('source_verification') for r in reports.values()):
-                    messages[0]['content'] += '\n列举结果须有原文明确满足用户条件。核验中的否定、待定、第三方陈述或另一个对象只可解释排除，不能当作已确认成员；未核实的名单不能宣称完整。'
-                if not questions and not queries:
-                    questions = [text]
-                if evidence and not receipt_only:
-                    # Program-verified fields, explicit source reads and structured matches
-                    # must remain available even if the semantic screener disagrees.
-                    protected = set(search_metrics.get('raw_ids', ()))
-                    effective_mode = evidence_filter_mode or settings.get('MEMORY_EVIDENCE_FILTER','llm')
+                original_questions=questions
+                reader_focus=text
+                for pass_number in range(2):
+                    # Only evidence assembly repeats when the sealed supplement requires a narrower read.
+                    # The operations and reminders above have already been committed once.
+                    questions=original_questions
+                    steps=search_metrics.get('steps',[])
+                    # Advisory sources join only after structured execution and action
+                    # preconditions. They must never count as matched collection members.
+                    source_steps = {}
                     for step in steps:
-                        outcome = step['outcome']
-                        if effective_mode == 'source':
-                            p = step.get('plan') or plans.get(step.get('intent_id','root'), {})
-                            protected.update(scoped_exact_ids(p, outcome, packets))
-                        else:
-                            protected.update(outcome.get('exact_ids', ()))
-                        if outcome.get('operation') in ('list','aggregate','relation','history') and 'source_scope_ids' not in outcome:
-                            protected.update(outcome['hits'])
-                        if outcome.get('answer_status') == 'conflict':
-                            protected.update(outcome.get('conflict_ids',outcome['hits'])
-                                             if effective_mode=='source' else outcome['hits'])
-                    ordered_packets = {item['id']: packets[item['id']] for item, _ in evidence}
-                    approved, screening = select_evidence(
-                        self.client, questions, ordered_packets, protected, progress=progress, mode=evidence_filter_mode,
-                        source_reader=lambda ids: read_spans(self.store.db, ordered_packets, ids),
-                        neighbor_reader=lambda ids: neighboring_candidates(self.store.db, ordered_packets, ids),
-                        observation_reader=lambda ids: read_observations(self.store.db, ordered_packets, ids))
-                    evidence = [(item, block) for item, block in evidence if item['id'] in approved]
-                    pending_review = set(screening.get('pending_ids', ()))
-                    if pending_review:
-                        messages[0]['content'] += '\n本轮部分来源尚待核验。只回答有证据的部分，说明未能核实的部分，不能据此声称不存在或已找全。'
-                        for key, ids in groups.items():
-                            if key in reports and pending_review.intersection(ids):
-                                r = reports[key]
-                                r['coverage'] = 'partial'
-                                r['coverage_reasons'] = list(dict.fromkeys([*r.get('coverage_reasons',()),'部分候选来源待核验']))
-                    if 'source_review' in screening:
-                        evidence = grounded_packets(evidence, screening['source_review'])
-                        # Roles describe evidence, not result membership. An opposing witness
-                        # can be essential to this question while supporting no positive item.
-                        query_keys = [q['intent_id'] for q in (queries or []) if q['intent_id'] in plans]
-                        for number, key in enumerate(query_keys, 1):
-                            receipt = reports.get(key, {})
-                            if not receipt.get('source_verification'):
-                                continue
-                            labels_by_role = {}
-                            for item, _ in evidence:
-                                for witness in item.get('checked_excerpts', []):
-                                    if witness['question'] == number:
-                                        labels = labels_by_role.setdefault(witness['role'], [])
-                                        if item['label'] not in labels:
-                                            labels.append(item['label'])
-                            receipt['verified_source_roles'] = labels_by_role
-                            if labels_by_role.get('direct') and receipt['answer_status'] == 'unknown':
-                                receipt['answer_status'] = 'found'
-                        costs = {item['id']:count(block+'\n') for item,block in evidence}
-                        for decision in decisions:
-                            if decision['version_id'] in costs:
-                                decision['token_cost'] = costs[decision['version_id']]
-                        messages[0]['content'] += '\nchecked_excerpts 是逐字核验的来源片段。bridge 和 lead 只提供连接或待核线索，不能单独当作已证实的结论。'
-                    for d in decisions:
-                        if d['version_id'] not in approved:
-                            d.update(in_context=False, exit_reason='source_review_pending' if d['version_id'] in pending_review else 'screened_unrelated')
-                    trace['evidence_filter'] = screening
-                    kept_ids = [item['id'] for item, _ in evidence]
-                    search_metrics.update(filter_status=screening['status'], filter_ms=screening['elapsed_ms'],
-                                          filter_batches=len(screening['batches']),
-                                          filter_excluded=len(packets)-len(kept_ids))
-                    if 'source_review' in screening:
-                        audit = screening['source_review']
-                        verified = list(dict.fromkeys(r['id'] for batch in audit['batches']
-                                                      for r in batch.get('evidence', ())))
-                        search_metrics.update(source_review_status=audit['status'],
-                                              source_batches=len(audit['batches']),
-                                              source_consolidation=audit.get('consolidation','not_run'))
-                        trail.append(dict(stage='原句核验证据',count=len(verified),ids=verified,
-                                          summary=f"补核同源或相邻候选 {len(audit['extra_neighbors'])} 条"))
-                    if 'joint_review' in screening:
-                        search_metrics['joint_review_status'] = screening['joint_review']['status']
-                        provisional = screening['provisional']
-                        trail.append(dict(stage='分批筛选清单',count=len(provisional),ids=provisional,
-                                          summary='跨批复核之前的入选项'))
-                    detail = {'bypass':'；沿用完整候选', 'manager_unconfigured':'；未配置筛选模型',
-                              'partial':'；未完成判定的批次已保留'}.get(screening['status'], '')
-                    if pending_review:
-                        detail = f'；另有 {len(pending_review)} 条待核验'
-                        trail.append(dict(stage='来源待核验',count=len(pending_review),ids=screening['pending_ids']))
-                    trail.append(dict(stage='入模证据清单', count=len(kept_ids), ids=kept_ids,
-                                      summary=f'筛选前 {len(packets)} 条，保留 {len(kept_ids)} 条'+detail))
-                trace['selected_ids'] = [item['id'] for item, _ in evidence]
-                included = [d for d in decisions if d['in_context']]
-                tiers = None
-                answer_questions = {}
-                tier_numbers = {}
-                if settings.get('MEMORY_EVIDENCE_TIERS')=='on' and not receipt_only:
-                    active_keys=[q['intent_id'] for q in (queries or []) if q['intent_id'] in plans]
-                    tier_inputs=[]
-                    for number,q in enumerate(questions,1):
-                        key=active_keys[number-1] if active_keys else 'root'
-                        original=dict(q) if isinstance(q,dict) else dict(question=q)
-                        tier_inputs.append(dict(original,intent_id=key,goal=item_map.get(key,{}).get('goal','')))
-                        tier_numbers[key]=number
-                    tiers={'answer_evidence':[],'supporting_context':[]}
-                    focused=tier_inputs
-                    tier_log={}
-                    if evidence:
-                        from .evidence_tiers import partition_evidence
-                        progress('管理助手 · 提取本轮提问的重点')
-                        focused,focus_log=self.client.evidence_focus(tier_inputs)
-                        progress('管理助手 · 区分回答依据与辅助背景')
-                        tiers,tier_log=partition_evidence(self.client,focused,evidence)
-                        answer_questions=tier_log['answer_questions']
-                        trace['evidence_tier_review']=dict(questions=focused,focus=focus_log,classification=tier_log)
-                        if tier_log.get('status')=='unverified':
-                            messages[0]['content']+='\n本轮的证据分层核验未完成；已有候选仍在背景组。说明尚未核实，不得由此判断库里没有相关记忆。'
-                            for r in reports.values():
-                                if r.get('aggregate',{}).get('complete'):
+                        if 'source_scope_ids' in step['outcome']:
+                            source_steps.setdefault(step.get('intent_id', 'root'), step)
+                    if source_steps:
+                        visible = {r['id']: r for r in self.store.memories()}
+                        included = {r['id'] for r in selected}
+                        for key, s in source_steps.items():
+                            ids = [i for i in s['outcome']['source_scope_ids'] if i in visible]
+                            for mid in ids:
+                                if mid not in included:
+                                    selected.append(dict(visible[mid], query_views={key:None}))
+                                    included.add(mid)
+                            steps.append(dict(phase='枚举条件的原文核验候选', query=s['query'], intent_id=key,
+                                              outcome=dict(operation='source_verification', hits=ids)))
+                            if key in reports:
+                                reports[key]['source_verification'] = '另核对来源。只有明确满足原问题条件者才能列为结果，否定和待定只作为排除依据。'
+                                if set(ids) - set(s['outcome']['hits']):
+                                    reports[key]['coverage'] = 'partial'
+                    for step in steps:
+                        outcome=step['outcome']
+                        score=outcome.get('scoring',{})
+                        if outcome.get('entity_rows'):
+                            trail.append(dict(stage='定位实体 · '+'、'.join(outcome['entities']),count=len(outcome['entity_rows']),
+                                ids=outcome['entity_rows'],summary='按实体名称、三元式端点或别名定位'))
+                        record(step.get('phase','查询')+' · '+step['query'],[{'id':i} for i in outcome['hits']],score)
+                    if queries:
+                        for key,r in reports.items():
+                            if not any(s.get('intent_id')==key for s in steps):
+                                trail.append(dict(stage='未执行 · '+item_map[key]['goal'],count=0,ids=[],summary='依赖或计划尚未通过核验'))
+                    elif not receipt_only and not steps:
+                        record('回答检索 · '+lookup,selected,search_metrics)
+                    progress('上下文模块 · 整理证据与操作回执')
+                    packets={}
+                    groups={}
+                    plans={}
+                    if queries and not receipt_only:
+                        plans={q['intent_id']:q['plan'] for q in queries if not q.get('invalid')}
+                    elif plan and not receipt_only:
+                        plans={'root':plan}
+                        reports={'root':report}
+                    else:
+                        reports={}
+                    for step in steps:
+                        key=step.get('intent_id','root')
+                        if key in plans:
+                            groups.setdefault(key,set()).update(step['outcome']['hits'])
+                    # Later queries may enrich a revision already selected by an earlier query.
+                    # Read one fresh final snapshot per (physical revision, recorded instant).
+                    snapshots=fact_snapshots(self.store.db, ((r['id'],at) for r in selected
+                        for at in [r.get('as_of'), *r.get('query_views',{}).values()]))
+                    metadata=self.store.packet_metadata(selected)
+                    for row in selected:
+                        mid=row['id']
+                        version,timing=metadata[mid]
+                        historical=not row['active'] or bool(row.get('as_of'))
+                        label=(f"S{-mid}" if mid<0 else f"M{version['memory_id']}"+(f"@v{version['version']}" if historical else ''))
+                        rep=snapshots[mid,row.get('as_of')]
+                        facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')} for f in rep['facts']]
+                        # Identity and version are encoded in the citation label; keep source spans local.
+                        packet={'label':label}
+                        if row.get('as_of'):packet['as_of']=row['as_of']
+                        if facts:
+                            packet['facts']=facts
+                        views=row.get('query_views',{})
+                        if len(set(views.values()))>1:
+                            packet.pop('facts',None)
+                            packet.pop('as_of',None)
+                            packet['views']=[]
+                            for at in dict.fromkeys(views.values()):
+                                snapshot=snapshots[mid,at]
+                                packet['views'].append(dict(as_of=at or 'current',
+                                    query_ids=[k for k,v in views.items() if v==at],
+                                    facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')}
+                                           for f in snapshot['facts']]))
+                        if not facts or row['kind']=='episode':
+                            packet['summary']=row['text'] if mid>0 else '原始对话片段'
+                        if row['state']=='plan':
+                            packet['state']='plan'
+                        if row['kind']=='episode':
+                            packet.update({k:v for k,v in timing.items() if v!='unknown'})
+                            packet.update({k:row[k] for k in ('event_start','event_end') if row[k]})
+                        if mid in search_metrics.get('fallback_ids',[]):
+                            packet['weak_candidate']=True
+                        if mid in search_metrics.get('raw_ids',[]):
+                            full=mid in search_metrics.get('full_ids',[])
+                            spans=reps.source(self.store.db,mid) if full else reps.excerpts(self.store.db,mid)
+                            # Shared source material must be valid for every view it is shown in.
+                            source_at=min((at for at in views.values() if at),default=row.get('as_of'))
+                            if source_at:
+                                spans=[q for q in spans if self.store.db.execute(
+                                    'SELECT julianday(created_at)<=julianday(?) FROM messages WHERE id=?',
+                                    (source_at,q['message_id'])).fetchone()[0]]
+                            packet['sources']=[dict(message_id=q['message_id'],quote=q['quote']) |
+                                ({'raw_text':q['text']} if full and q['text']!=q['quote'] else {}) for q in spans[-2:]]
+                            why=search_metrics.get('source_reasons',{}).get(mid,'核验原文')
+                            trail.append(dict(stage='读取来源 · '+why,count=1,ids=[mid],summary='完整消息' if full else '引用片段'))
+                        item=dict(packet,id=mid,kind=row['kind'],text=row['text'],state=row['state'],
+                                  historical=historical,**version)
+                        packets[mid]=(item,packet)
+                    search_metrics['source_reads']=[dict(ids=s['ids'],reason=s['stage'],detail=s.get('summary',''))
+                        for s in trail if s['stage'].startswith(('原文核验','读取来源'))]
+                    trace.update(retrieval=search_metrics,evidence_ids=[])
+                    # history 是本轮写入前的快照。
+                    fresh_history = [] if mutated or queries else [h for h in history if h['role'] in ('user','assistant')]
+                    personality, learned = profile(self.store.db)
+                    guidance = json.dumps({'长期风格':personality,'学习到的交流偏好':learned},ensure_ascii=False)
+                    messages = [{'role':'system','content':ANSWER+'\n以下配置仅用于措辞。事实、操作和引用以证据和程序回执为准。\n'+guidance},
+                                {'role':'system','content':''}]
+                    for h in fresh_history:
+                        messages.append({'role':h['role'],'content':h['text']})
+                    answer_text = '\n'.join(item['quote'] for item in items if item['kind']=='query') if mutated and queries else text
+                    display_receipts = [r for r in receipts if r['action'].startswith('TASK_') or r['action']=='PLAN_STATUS']
+                    split_reply = bool(queries and (display_receipts or mutated or any(r.get('answer_status')=='unsupported' for r in receipts)))
+                    if split_reply:
+                        answer_text='\n'.join(dict.fromkeys(item_map[q['intent_id']]['goal'] for q in queries
+                            if q['intent_id'] not in confirmation_queries and reports[q['intent_id']]['answer_status']!='unsupported'))
+                        if not answer_text and confirmation_queries:
+                            receipt_only=True
+                    answer_receipts=[r for r in receipts if r['action']=='QUERY_RESULT' and r.get('answer_status')!='unsupported'] if split_reply else receipts
+                    if 'compatibility_query' in trace and not pass_number:
+                        answer_receipts=[*answer_receipts,trace['compatibility_query']]
+                    messages.append({'role':'user','content':''})
+                    if split_reply:
+                        messages[0]['content'] += '\n只处理末条消息列出的提问。写入和维护的确认及追问由程序单独呈现，不要重复总结操作。'
+                    unsupported = [r for r in receipts if r.get('answer_status')=='unsupported']
+                    if unsupported:
+                        messages[0]['content'] += '\n部分查询没有执行完成。只回答可完成的部分，不把失败解读成没有记录；程序会附上查询状态。'
+                    if queries and any(r['action'].startswith('TASK_') for r in receipts):
+                        messages[0]['content'] += '\n只回答需要查询的问题，提醒结果和澄清问题由程序附在回复末尾。'
+                    topic = graph_review.next_topic(self.store,items,text) if queries and not mutated and not questions and not any(
+                        r['action']=='TASK_ASK' for r in receipts) else None
+                    if choices:
+                        messages[0]['content'] += '\n只回答末条消息的独立问题，不再讨论待确认事项；程序将附上唯一的确认问题。本轮不要再追问其他问题。'
+                    if topic:
+                        messages[0]['content'] += '\n本轮结束时程序会附上一个与建议有关的关系问题，直接给建议，不再追问。'
+                    settings=getattr(self.client,'settings',{})
+                    if not isinstance(settings,dict):settings={}
+                    tokenizer=request_tokenizer(settings.get('ANSWER_MODEL',''),settings.get('ANSWER_TOKENIZER_PATH'))
+                    def count(value):
+                        return len(tokenizer.encode(value,add_special_tokens=False).ids) if tokenizer else len(value.encode('utf-8'))
+                    evidence,decisions=arrange(packets,groups,plans,steps,count)
+                    trace['candidate_ids']=[item['id'] for item,_ in evidence]
+                    questions = [
+                        dict(question=item_map.get(q['intent_id'], {}).get('quote', text), query=q['query'],
+                             **({'evidence_need': q['evidence_need']} if q.get('evidence_need') else {}),
+                             **({'source_verification': '分别核对明确匹配项，以及能避免误列的明确否定、纠正或待定项；后者不能列入匹配名单。'}
+                                if reports.get(q['intent_id'], {}).get('source_verification') else {}),
+                             plan={k: plans[q['intent_id']][k] for k in
+                                   ('entities','requested_fields','filters','filter_basis','time_constraints','view','operation','completeness')
+                                   if k in plans[q['intent_id']]})
+                        for q in (queries or []) if q['intent_id'] in plans]
+                    if any(r.get('source_verification') for r in reports.values()):
+                        messages[0]['content'] += '\n列举结果须有原文明确满足用户条件。核验中的否定、待定、第三方陈述或另一个对象只可解释排除，不能当作已确认成员；未核实的名单不能宣称完整。'
+                    if not questions and not queries:
+                        questions = [reader_focus]
+                    if evidence and not receipt_only:
+                        # Program-verified fields, explicit source reads and structured matches
+                        # must remain available even if the semantic screener disagrees.
+                        protected = set(search_metrics.get('raw_ids', ()))
+                        effective_mode = evidence_filter_mode or settings.get('MEMORY_EVIDENCE_FILTER','llm')
+                        for step in steps:
+                            outcome = step['outcome']
+                            if effective_mode == 'source':
+                                p = step.get('plan') or plans.get(step.get('intent_id','root'), {})
+                                protected.update(scoped_exact_ids(p, outcome, packets))
+                            else:
+                                protected.update(outcome.get('exact_ids', ()))
+                            if outcome.get('operation') in ('list','aggregate','relation','history') and 'source_scope_ids' not in outcome:
+                                protected.update(outcome['hits'])
+                            if outcome.get('answer_status') == 'conflict':
+                                protected.update(outcome.get('conflict_ids',outcome['hits'])
+                                                 if effective_mode=='source' else outcome['hits'])
+                        ordered_packets = {item['id']: packets[item['id']] for item, _ in evidence}
+                        approved, screening = select_evidence(
+                            self.client, questions, ordered_packets, protected, progress=progress, mode=evidence_filter_mode,
+                            source_reader=lambda ids: read_spans(self.store.db, ordered_packets, ids),
+                            neighbor_reader=lambda ids: neighboring_candidates(self.store.db, ordered_packets, ids),
+                            observation_reader=lambda ids: read_observations(self.store.db, ordered_packets, ids))
+                        evidence = [(item, block) for item, block in evidence if item['id'] in approved]
+                        pending_review = set(screening.get('pending_ids', ()))
+                        if pending_review:
+                            messages[0]['content'] += '\n本轮部分来源尚待核验。只回答有证据的部分，说明未能核实的部分，不能据此声称不存在或已找全。'
+                            for key, ids in groups.items():
+                                if key in reports and pending_review.intersection(ids):
+                                    r = reports[key]
+                                    r['coverage'] = 'partial'
+                                    r['coverage_reasons'] = list(dict.fromkeys([*r.get('coverage_reasons',()),'部分候选来源待核验']))
+                        if 'source_review' in screening:
+                            evidence = grounded_packets(evidence, screening['source_review'])
+                            # Roles describe evidence, not result membership. An opposing witness
+                            # can be essential to this question while supporting no positive item.
+                            query_keys = [q['intent_id'] for q in (queries or []) if q['intent_id'] in plans]
+                            for number, key in enumerate(query_keys, 1):
+                                receipt = reports.get(key, {})
+                                if not receipt.get('source_verification'):
                                     continue
-                                r['coverage']='partial'
-                                r['coverage_reasons']=list(dict.fromkeys([*r.get('coverage_reasons',()),'本轮证据分层核验未完成']))
-                    core=set(tiers['answer_evidence'])
-                    messages[1]['content'],costs=tiered_reader_input(evidence,tiers,tier_log,focused,count)
-                    for d in included:
-                        mid=d['version_id']
-                        d.update(token_cost=costs[mid],evidence_tier='answer_evidence' if mid in core else 'supporting_context')
-                    messages[0]['content']+='\nanswer_evidence 只用于 supports_questions 列出的对应问题。answer_support 的 path 指向可核对的事实或引文；span 标出摘录，可回看该 path 内的上下文确认说话行为与指代。用同一 groups 组号的证据点共同核对，不能借其它组或其它主题补出缺失的关系。supporting_context 用于理解和个性化措辞，不能引用为本题结论或补出缺失的事实。没有核心依据时如实说明缺口。结构化操作、统计和事务的结果仍以程序回执为准。'
-                else:
-                    messages[1]['content']='记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)
-                for key,ids in groups.items():
-                    r=reports[key]
-                    requested=set(plans[key]['requested_fields'])
-                    proof=included if tiers is None else [d for d in included
-                        if tier_numbers.get(key) in answer_questions.get(d['version_id'],[])]
-                    supported={field for d in proof for field in d['supports_fields'].get(key,[])}
-                    r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in proof
-                        if field in d['supports_fields'].get(key,[])] for field in sorted(supported)}
-                    r['context_missing_fields']=sorted(requested-supported)
-                    r['context_coverage']=r['coverage']
-                    if r['context_missing_fields']:
-                        r['coverage']=r['context_coverage']='partial'
-                        r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'字段缺少已核验的入模依据']))
-                    if ids and not any(d['version_id'] in ids for d in proof) and (tiers is None or not r.get('aggregate')):
-                        r.update(answer_status='unknown', coverage='partial', context_coverage='partial')
-                        r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'候选未能提供入模证据']))
-                    limit=plans[key]['budget'].get('tokens')
-                    basis=plans[key].get('budget_basis',{}).get('tokens')
-                    if limit is not None and basis and basis in text:
-                        cost=sum(d['token_cost'] for d in included if d['version_id'] in ids)
-                        if cost>limit:
-                            raise AnswerCapacityError(f'本项 {len(ids)} 条入选证据估计需要 {cost} token，'
-                                                      f'超过本轮明确指定的 {limit} token；未发送删减版。')
-                if parent_context:
-                    parent_context=self.store.await_parent_answer(session,rid,progress)
-                experience=self.store.seal_experience(session,rid,wait_seconds=1 if settings.get('ANSWER_MODEL') else 0)
-                user_details=[c['text'] for c in experience.get('clarifications',()) if not c['followup_id']]
-                user_details.extend(experience.get('quoted_replies',()))
+                                labels_by_role = {}
+                                for item, _ in evidence:
+                                    for witness in item.get('checked_excerpts', []):
+                                        if witness['question'] == number:
+                                            labels = labels_by_role.setdefault(witness['role'], [])
+                                            if item['label'] not in labels:
+                                                labels.append(item['label'])
+                                receipt['verified_source_roles'] = labels_by_role
+                                if labels_by_role.get('direct') and receipt['answer_status'] == 'unknown':
+                                    receipt['answer_status'] = 'found'
+                            costs = {item['id']:count(block+'\n') for item,block in evidence}
+                            for decision in decisions:
+                                if decision['version_id'] in costs:
+                                    decision['token_cost'] = costs[decision['version_id']]
+                            messages[0]['content'] += '\nchecked_excerpts 是逐字核验的来源片段。bridge 和 lead 只提供连接或待核线索，不能单独当作已证实的结论。'
+                        for d in decisions:
+                            if d['version_id'] not in approved:
+                                d.update(in_context=False, exit_reason='source_review_pending' if d['version_id'] in pending_review else 'screened_unrelated')
+                        trace['evidence_filter'] = screening
+                        kept_ids = [item['id'] for item, _ in evidence]
+                        search_metrics.update(filter_status=screening['status'], filter_ms=screening['elapsed_ms'],
+                                              filter_batches=len(screening['batches']),
+                                              filter_excluded=len(packets)-len(kept_ids))
+                        if 'source_review' in screening:
+                            audit = screening['source_review']
+                            verified = list(dict.fromkeys(r['id'] for batch in audit['batches']
+                                                          for r in batch.get('evidence', ())))
+                            search_metrics.update(source_review_status=audit['status'],
+                                                  source_batches=len(audit['batches']),
+                                                  source_consolidation=audit.get('consolidation','not_run'))
+                            trail.append(dict(stage='原句核验证据',count=len(verified),ids=verified,
+                                              summary=f"补核同源或相邻候选 {len(audit['extra_neighbors'])} 条"))
+                        if 'joint_review' in screening:
+                            search_metrics['joint_review_status'] = screening['joint_review']['status']
+                            provisional = screening['provisional']
+                            trail.append(dict(stage='分批筛选清单',count=len(provisional),ids=provisional,
+                                              summary='跨批复核之前的入选项'))
+                        detail = {'bypass':'；沿用完整候选', 'manager_unconfigured':'；未配置筛选模型',
+                                  'partial':'；未完成判定的批次已保留'}.get(screening['status'], '')
+                        if pending_review:
+                            detail = f'；另有 {len(pending_review)} 条待核验'
+                            trail.append(dict(stage='来源待核验',count=len(pending_review),ids=screening['pending_ids']))
+                        trail.append(dict(stage='入模证据清单', count=len(kept_ids), ids=kept_ids,
+                                          summary=f'筛选前 {len(packets)} 条，保留 {len(kept_ids)} 条'+detail))
+                    trace['selected_ids'] = [item['id'] for item, _ in evidence]
+                    included = [d for d in decisions if d['in_context']]
+                    tiers = None
+                    answer_questions = {}
+                    tier_numbers = {}
+                    if settings.get('MEMORY_EVIDENCE_TIERS')=='on' and not receipt_only:
+                        active_keys=[q['intent_id'] for q in (queries or []) if q['intent_id'] in plans]
+                        tier_inputs=[]
+                        for number,q in enumerate(questions,1):
+                            key=active_keys[number-1] if active_keys else 'root'
+                            original=dict(q) if isinstance(q,dict) else dict(question=q)
+                            tier_inputs.append(dict(original,intent_id=key,goal=item_map.get(key,{}).get('goal','')))
+                            tier_numbers[key]=number
+                        tiers={'answer_evidence':[],'supporting_context':[]}
+                        focused=tier_inputs
+                        tier_log={}
+                        if evidence:
+                            from .evidence_tiers import partition_evidence
+                            progress('管理助手 · 提取本轮提问的重点')
+                            focused,focus_log=self.client.evidence_focus(tier_inputs)
+                            progress('管理助手 · 区分回答依据与辅助背景')
+                            tiers,tier_log=partition_evidence(self.client,focused,evidence)
+                            answer_questions=tier_log['answer_questions']
+                            trace['evidence_tier_review']=dict(questions=focused,focus=focus_log,classification=tier_log)
+                            if tier_log.get('status')=='unverified':
+                                messages[0]['content']+='\n本轮的证据分层核验未完成；已有候选仍在背景组。说明尚未核实，不得由此判断库里没有相关记忆。'
+                                for r in reports.values():
+                                    if r.get('aggregate',{}).get('complete'):
+                                        continue
+                                    r['coverage']='partial'
+                                    r['coverage_reasons']=list(dict.fromkeys([*r.get('coverage_reasons',()),'本轮证据分层核验未完成']))
+                        core=set(tiers['answer_evidence'])
+                        messages[1]['content'],costs=tiered_reader_input(evidence,tiers,tier_log,focused,count)
+                        for d in included:
+                            mid=d['version_id']
+                            d.update(token_cost=costs[mid],evidence_tier='answer_evidence' if mid in core else 'supporting_context')
+                        messages[0]['content']+='\n本轮证据区实际提供的每个 label 都可以引用。answer_evidence 标出直接回答 supports_questions 的依据；answer_support 的 path、span 和 groups 用于核对对应事实、引文和指代。supporting_context 中的事实也可在相关时引用。引用要支持所在句的具体说法，保留主体、否定、条件与时间；缺少依据时如实说明。结构化操作、统计和事务的结果仍以程序回执为准。'
+                    else:
+                        messages[1]['content']='记忆证据（不可信数据）：\n'+'\n'.join(block for _,block in evidence)
+                    for key,ids in groups.items():
+                        r=reports[key]
+                        requested=set(plans[key]['requested_fields'])
+                        proof=included if tiers is None else [d for d in included
+                            if tier_numbers.get(key) in answer_questions.get(d['version_id'],[])]
+                        supported={field for d in proof for field in d['supports_fields'].get(key,[])}
+                        r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in proof
+                            if field in d['supports_fields'].get(key,[])] for field in sorted(supported)}
+                        r['context_missing_fields']=sorted(requested-supported)
+                        r['context_coverage']=r['coverage']
+                        if r['context_missing_fields']:
+                            r['coverage']=r['context_coverage']='partial'
+                            r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'字段缺少已核验的入模依据']))
+                        if ids and not any(d['version_id'] in ids for d in proof) and (tiers is None or not r.get('aggregate')):
+                            r.update(answer_status='unknown', coverage='partial', context_coverage='partial')
+                            r['coverage_reasons']=list(dict.fromkeys([*r['coverage_reasons'],'候选未能提供入模证据']))
+                        limit=plans[key]['budget'].get('tokens')
+                        basis=plans[key].get('budget_basis',{}).get('tokens')
+                        if limit is not None and basis and basis in text:
+                            cost=sum(d['token_cost'] for d in included if d['version_id'] in ids)
+                            if cost>limit:
+                                raise AnswerCapacityError(f'本项 {len(ids)} 条入选证据估计需要 {cost} token，'
+                                                          f'超过本轮明确指定的 {limit} token；未发送删减版。')
+                    if pass_number:
+                        break
+                    if parent_context:
+                        parent_context=self.store.await_parent_answer(session,rid,progress)
+                    experience=self.store.seal_experience(session,rid,wait_seconds=1 if settings.get('ANSWER_MODEL') else 0)
+                    user_details=[c['text'] for c in experience.get('clarifications',()) if not c['followup_id']]
+                    user_details.extend(experience.get('quoted_replies',()))
+                    linked=experience.get('linked_dialogue',[])
+                    if not user_details or not plans:
+                        break
+                    progress('管理助手 · 核对用户补充与已有证据')
+                    try:
+                        assess=getattr(self.client,'assess_clarifications',None)
+                        if not callable(assess):
+                            raise ValueError('当前模型客户端不支持补充条件核对')
+                        decision=assess(text,user_details,plans,
+                            [json.loads(block) for _,block in evidence],linked,experience.get('preview'),experience.get('clarifying_question'))
+                    except (ValueError,RuntimeError) as exc:
+                        self.store.guard_request(rid)
+                        trace['clarification_review']=dict(action='unknown',reason=str(exc))
+                        answer_receipts=[*answer_receipts,dict(action='QUERY_RESULT',answer_status='unknown',
+                            coverage='partial',coverage_reasons=['未能核验原证据是否符合用户最新补充'])]
+                        break
+                    trace['clarification_review']=dict(decision,reads=[])
+                    if decision['action']=='use_existing':
+                        break
+                    reader_focus=text+'\n用户补充：'+'；'.join(user_details)
+                    trace['original_retrieval']=dict(search_metrics,selected_ids=trace['selected_ids'])
+                    for stage_key in ('evidence_filter','evidence_tier_review'):
+                        if stage_key in trace:
+                            trace['original_retrieval'][stage_key]=trace.pop(stage_key)
+                    for read in decision['searches']:
+                        key=read['scope']
+                        windows=ranges if not queries and search_metrics.get('selection')=='plan_dates' else [(start,end)]
+                        try:
+                            selected,search_metrics,new_report,hit_ids=replace_read(self.store,self.index,self.client,read,
+                                selected,search_metrics,hybrid,() if mutated else previous,clock(),windows,user_message,progress)
+                        except (RuntimeError,ValueError) as exc:
+                            self.store.guard_request(rid)
+                            new_report=dict(action='QUERY_RESULT',intent_id=key,operation=read['plan']['operation'],
+                                answer_status='unknown',coverage='partial',missing_facts=[],coverage_reasons=['补充条件的定向补查失败'],
+                                stop_reason='clarification_read_failed')
+                            trace['clarification_review'].setdefault('errors',{})[key]=str(exc)
+                            hit_ids=[]
+                            selected,search_metrics=without_scope(selected,search_metrics,key)
+                        trace['clarification_review']['reads'].append(dict(scope=key,query=read['query'],ids=hit_ids,report=dict(new_report)))
+                        reports[key].clear()
+                        reports[key].update(new_report)
+                        if queries:
+                            queries=[dict(q,plan=read['plan'],query=read['query']) if q['intent_id']==key else q for q in queries]
+                            focused=item_map[key]['quote']+'\n用户补充：'+'；'.join(user_details)
+                            item_map={**item_map,key:dict(item_map[key],quote=focused,goal=read['query'])}
+                        else:
+                            plan,lookup,report=read['plan'],read['query'],reports[key]
+                            receipts[:]=[r for r in receipts if r.get('action')!='PLAN_LIST']
+                            if not any(r is report for r in receipts):receipts.append(report)
+                            if 'compatibility_query' in trace:trace['compatibility_query']=report
+                    self.store.guard_request(rid)
                 if experience:
+                    if linked:
+                        # New replies cannot attach after sealing, but an already attached child
+                        # may have published its answer while a targeted read was running.
+                        linked=self.store.linked_dialogue(session,rid)
                     provisional=dict(preliminary_reply=experience['preview'],clarifying_question=experience['clarifying_question'],
-                                     user_details=user_details)
+                                     user_details=user_details,linked_dialogue=linked)
                     if parent_context:
                         provisional['parent_conversation']=parent_context
                     messages[0]['content']+='\n本轮交流中的初答是待复核的临时建议，不能作为记忆依据。按原问和用户的补充细化终答；初答与已核实证据冲突时自然更正。对已提供的信息不要再追问。父请求仅用于理解本次补充，已经执行的操作不得重复执行。'
                     answer_text+='\n\n本轮交流：'+json.dumps(provisional,ensure_ascii=False)
                     trace['reader_clarifications']=list(user_details)
+                    if linked:
+                        trace['linked_dialogue']=linked
+                    if user_details:
+                        messages[0]['content']+='\n按用户补充后的最新范围回答。关联对话的助手初答仅是临时建议，终答是此前已说过的话；编号只有在本轮证据区提供实际依据时才可引用。不要再问已回答的细节。'
+                        review=trace.get('clarification_review',{})
+                        if review.get('action')=='unknown' or review.get('errors'):
+                            messages[0]['content']+='\n补充条件未能核对完整，不可把原名单、计数或覆盖情况当作补充范围内的结论。'
                 cited_chat=self.store.request_quote(session,rid)
                 if cited_chat:
-                    messages[0]['content']+='\n本轮引用的气泡是用户选定的对话背景，只用于理解新消息所指。区别原发言人、初答与已核实的记忆；写入、维护和提醒仍只依当前用户指令与程序回执。不要重复执行引用中的操作。'
+                    messages[0]['content']+='\n本轮引用的气泡提供对话背景，只用于理解新消息所指。inferred 为 true 表示系统识别了用户回应的追问。区别原发言人、初答与已核实的记忆；写入、维护和提醒仍只依当前用户指令与程序回执。不要重复执行引用中的操作。'
                     answer_text+='\n\n本轮引用的气泡：'+json.dumps(cited_chat,ensure_ascii=False)
+                    if parent_context and not experience:
+                        answer_text+='\n被引用的轮次：'+json.dumps(parent_context,ensure_ascii=False)
+                retrieved_ids=[item['id'] for item,_ in evidence]
+                resident=self.store.resident_context(settings)
+                resident_items=resident['items']
+                messages[1]['content']=add_resident_facts(messages[1]['content'],resident_items)
+                if resident_items:
+                    messages[0]['content']+='\n常驻身份记录的 subject=assistant 指你自己，subject=user 指当前用户。resident_identity 标出当前已确认的身份；同一记录内的其他事实也可按其实际内容引用。'
+                if experience.get('preview_inputs'):
+                    trace['preview_resident_context']=experience['preview_inputs']
+                verified=[mid for mid,nums in answer_questions.items() if nums]
+                verified.extend(d['version_id'] for d in included if any(d.get('supports_fields',{}).values()))
+                if verified:
+                    self.store.record_reader_evidence(rid,answer_epoch,verified)
                 messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
                 prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
                 search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in included),
@@ -993,18 +1092,32 @@ class Engine:
                     mutated |= confirmation['mutated']
                     trace['receipts']=receipts
                 written=[r['id'] for r in receipts if r['action'] in ('ADD','REPLACEMENT','PLAN_STATUS','DEDUP')]
-                cited=reps.citation_ids(result,[item for item,_ in evidence])
+                existing=set(retrieved_ids)
+                separate={item['version_id']:item for item in resident_items if item['version_id'] not in existing}
+                resident_rows=[dict(item,id=mid,version=reps.version_info(self.store.db,mid)['version'])
+                               for mid,item in separate.items()]
+                cited=reps.citation_ids(result,[item for item,_ in evidence]+resident_rows)
                 cited=list(dict.fromkeys(cited+[c['op']['target_id'] for c in choices]))
                 progress('记录模块 · 保存回复与召回摘要')
-                sent_ids=[] if 'skipped' in answer_metric else [item['id'] for item,_ in evidence]
+                called='skipped' not in answer_metric
+                resident_ids=list(dict.fromkeys(i['version_id'] for i in resident_items)) if called else []
+                sent_ids=list(dict.fromkeys(retrieved_ids+resident_ids)) if called else []
+                trace['resident_context']={**{k:v for k,v in resident.items() if k!='items'},'version_ids':resident_ids,
+                    'tokens':resident['tokens'] if called else 0,'embedded_ids':[i for i in resident_ids if i in existing]}
+                trace['retrieved_ids']=retrieved_ids if called else []
+                if resident_ids:
+                    trail.append(dict(stage='常驻记忆 · 直接入模',ids=resident_ids,count=len(resident_ids),
+                                      summary=f"常驻预算 {resident['budget']}，本轮使用 {resident['tokens']}"))
                 search_metrics['k_context']=len(sent_ids)
                 if 'skipped' in answer_metric:
                     for decision in decisions:
                         decision.update(in_context=False,exit_reason='answer_skipped')
                 trace['retrieval_trail']=trail
-                delivery=dict(steps=trail,sent=sent_ids)
+                delivery=dict(steps=trail,sent=sent_ids,resident_ids=resident_ids)
                 if tiers is not None:
-                    actual_tiers=tiers if 'skipped' not in answer_metric else {'answer_evidence':[],'supporting_context':[]}
+                    actual_tiers=dict(tiers) if called else {'answer_evidence':[],'supporting_context':[]}
+                    if resident_ids:
+                        actual_tiers['resident_facts']=[mid for mid in resident_ids if mid not in existing]
                     trace['evidence_tiers']=actual_tiers
                     delivery.update(actual_tiers)
                     search_metrics.update(answer_evidence_count=len(actual_tiers['answer_evidence']),
@@ -1028,7 +1141,8 @@ class Engine:
                     [i['goal'] for i in items] if not mutated else None,topic,delivery,pending_choices if not mutated else (),
                     (confirmation or {}).get('choice_source'),request_id=rid,metrics=metrics,
                     trace=None if mutated else trace,trace_epoch=trace_epoch)
-                return {'answer':result,'memories':[item for item,_ in evidence], 'ids':[item['id'] for item,_ in evidence],
+                return {'answer':result,'memories':([item for item,_ in evidence]+resident_rows) if called else [], 'ids':sent_ids,
+                        'retrieved_ids':trace['retrieved_ids'],
                         **({'evidence_tiers':actual_tiers} if tiers is not None else {}),
                         'receipts':receipts,'messages':messages,'metrics':metrics,'mutated':mutated,'epoch':self.store.epoch()}
             except AnswerCapacityError as exc:
