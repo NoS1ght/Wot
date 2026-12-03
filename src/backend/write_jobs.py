@@ -335,6 +335,7 @@ def retry_fact(store,client,row):
                 job_key=? AND state='replan' AND epoch=?""",(row['job_key'],store.epoch())).fetchone()):
             raise RuntimeError('来源或候选已变化，需要重新核对')
     msg=store.db.execute('SELECT created_at,text FROM messages WHERE id=?',(row['source_id'],)).fetchone()
+    background=[]
     if item.get('context_refs'):
         if not context:
             trace=store.db.execute("""SELECT json_extract(trace,'$.intent_items') FROM logs.turn_context
@@ -355,20 +356,36 @@ def retry_fact(store,client,row):
             if quote_supported(span,item,items):
                 quote=span
                 item=dict(item,quote=span,context_refs=[])
+            else:
+                # Separate antecedents from the assertion being recovered. Intervening
+                # clauses must not become new actions or evidence for this predicate.
+                background=[dict(role='context',text=items[k]['quote']) for k in items
+                            if k in seen and k!=item['id'] and msg[1].count(items[k]['quote'])==1]
     anchor=turn_clock.set(datetime.fromisoformat(msg[0]))
     token=before_model_use.set(guard)
     try:
         guard()
         rows=store.memories()
-        actions,metric=client.plan(quote,rows,[],[],[],[item],store.validate,rows)
+        actions,metric=client.plan(quote,rows,[],background,[],[item],store.validate,rows)
         if metric.get('blocked_intents') or not actions:
             raise ValueError('仍需核对，不能自动补写')
-        if any(op['action']!='ADD' or op.get('slot') or op.get('when') or op.get('target_id')
-               or op.get('confirm_target') for op in actions):
-            with store.db:
-                store.db.execute("""UPDATE memory_write_jobs SET state='review',error='需要确认事项或目标'
-                    WHERE job_key=? AND state='replan'""",(row['job_key'],))
-            return
+        # A planner can describe the same independent slot assertion as an UPDATE.
+        # Accept it for comparison only when storage independently finds that exact target.
+        jobs=[]
+        for op in actions:
+            independent=(item.get('purpose')=='assert' and not item.get('depends_on')
+                         and 'when' not in op and not op.get('confirm_target') and op.get('intent_id')==item['id'])
+            state='review'
+            if independent and op.get('action')=='ADD' and not op.get('target_id') and not op.get('matches'):
+                state='pending'
+            elif (independent and op.get('action')=='UPDATE' and op.get('slot') and type(op.get('target_id')) is int
+                    and op.get('matches',[op['target_id']])==[op['target_id']]):
+                add={k:v for k,v in op.items() if k not in ('target_id','matches')}
+                add['action']='ADD'
+                effect=store.validate([add],msg[1])[0]
+                if effect.get('target_id')==op['target_id'] and effect['action']=='UPDATE':
+                    state='compare'
+            jobs.append((state,op))
     except (ValueError,RuntimeError) as exc:
         with store.db:
             store.db.execute("""UPDATE memory_write_jobs SET due=?,attempts=attempts+1,error=?
@@ -379,6 +396,18 @@ def retry_fact(store,client,row):
         turn_clock.reset(anchor)
     with store.db:
         store.db.execute('BEGIN IMMEDIATE')
-        if stamp!=store.revision():return
-        store.db.execute("""UPDATE memory_write_jobs SET state='pending',payload=? WHERE job_key=?
-            AND state='replan' AND epoch=?""",(wire(dict(operations=actions,checks={})),row['job_key'],store.epoch()))
+        if stamp!=store.revision() or row['epoch']!=store.epoch():return
+        for index,(state,op) in enumerate(jobs):
+            data=dict(operations=[op],checks=stamps(store.db,[op]))
+            if state=='pending':data['recovered_add']=True
+            payload=wire(data)
+            error='需要确认事项或目标' if state=='review' else ''
+            if index==0:
+                changed=store.db.execute("""UPDATE memory_write_jobs SET state=?,payload=?,due=0,error=?
+                    WHERE job_key=? AND state='replan' AND epoch=?""",(state,payload,error,row['job_key'],row['epoch']))
+                if not changed.rowcount:return
+            else:
+                key=hashlib.sha256(wire([row['job_key'],op]).encode()).hexdigest()
+                store.db.execute("""INSERT OR IGNORE INTO memory_write_jobs
+                    (job_key,session,source_id,request_id,epoch,payload,state,error) VALUES(?,?,?,?,?,?,?,?)""",
+                    (key,row['session'],row['source_id'],row['request_id'],row['epoch'],payload,state,error))

@@ -184,7 +184,66 @@ class WriteRecoveryTests(unittest.TestCase):
         row=self.store.db.execute('SELECT * FROM memory_write_jobs WHERE job_key=?',(key,)).fetchone()
         client=Client({})
         self.addCleanup(client.session.close)
-        with patch.object(client,'plan',return_value=([self.op],{})):
+        with patch.object(client,'plan',return_value=([dict(self.op,slot='tea')],{})):
             write_jobs.retry_fact(self.store,client,row)
         receipt,_=write_jobs.apply(self.store,key,foreground=False)
         self.assertEqual(self.store.evidence(receipt[0]['id'])[0]['message_id'],self.uid)
+        self.assertEqual(self.store.memories()[0]['slot'],'tea')
+        self.assertEqual(write_jobs.apply(self.store,key,foreground=False)[0],receipt)
+        self.assertEqual(len(self.store.memories()),1)
+
+    def test_slot_recovery_rechecks_current_value_in_transaction(self):
+        item=dict(id='i',kind='memory',purpose='assert',quote=self.op['quote'],goal=self.op['text'])
+        key,=write_jobs.enqueue(self.store,'test','r',self.uid,[[item]],state='replan')
+        self.store.add_answer('test','已收到',[],[],self.uid,request_id='r')
+        def job():
+            return self.store.db.execute('SELECT * FROM memory_write_jobs WHERE job_key=?',(key,)).fetchone()
+        client=Client({})
+        self.addCleanup(client.session.close)
+        op=dict(self.op,slot='tea')
+        with patch.object(client,'plan',return_value=([op],{})):
+            write_jobs.retry_fact(self.store,client,job())
+        self.assertEqual(job()['state'],'pending')
+        old='我喜欢冷茶'
+        old_op=dict(op,text=old,quote=old,facts=[dict(op['facts'][0],object='冷茶',quote=old)])
+        mid=self.store.commit('other',old,[old_op])[0][0]['id']
+        receipt,changed=write_jobs.apply(self.store,key,foreground=False)
+        self.assertFalse(changed)
+        self.assertEqual(receipt[0]['action'],'REVIEW_QUEUED')
+        self.assertEqual(job()['state'],'compare')
+        self.assertEqual(json.loads(job()['payload'])['operations'][0]['target_id'],mid)
+        self.assertEqual([r['text'] for r in self.store.memories()],[old])
+
+    def test_referring_fact_uses_local_quote_with_separate_subject_source(self):
+        from v3.src.backend.models import narrow_fact_quotes,operation_problem
+        ref='阿宁来了'
+        local='不吃香菜'
+        text=ref+'，喜欢喝茶，'+local
+        item=dict(id='p',kind='memory',purpose='assert',quote=local,context_refs=['s'],triple=['阿宁','不吃','香菜'])
+        items={'s':dict(id='s',quote=ref),'p':item}
+        fact=dict(subject='阿宁',relation='不吃',object='香菜',basis_id='p',verified=True,quote=text)
+        for obj,expected in [('茶',text),('香菜',local)]:
+            op=dict(action='ADD',intent_id='p',quote=text,facts=[dict(fact,object=obj)])
+            narrow_fact_quotes(op,items,text)
+            self.assertEqual(op['facts'][0]['quote'],expected)
+            self.assertEqual(operation_problem(op,items,set(),set()) is None,obj=='香菜')
+
+    def test_recovered_slot_update_is_compared_and_independent_add_can_commit(self):
+        old='我喜欢冷茶'
+        stored=dict(self.op,slot='tea',text=old,quote=old,facts=[dict(self.op['facts'][0],object='冷茶',quote=old)])
+        mid=self.store.commit('old',old,[stored])[0][0]['id']
+        item=dict(id='i',kind='memory',purpose='assert',quote=self.text,goal='记下陈述')
+        key,=write_jobs.enqueue(self.store,'test','r',self.uid,[[item]],state='replan')
+        self.store.add_answer('test','收到',[],[],self.uid,request_id='r')
+        proposed=dict(self.op,action='UPDATE',slot='tea',target_id=mid,matches=[mid])
+        done='我完成了报告'
+        separate=dict(self.op,text=done,quote=done,facts=[dict(subject='我',relation='完成',object='报告',quote=done)])
+        client=Client({})
+        self.addCleanup(client.session.close)
+        row=self.store.db.execute('SELECT * FROM memory_write_jobs WHERE job_key=?',(key,)).fetchone()
+        with patch.object(client,'plan',return_value=([proposed,separate],{})):
+            write_jobs.retry_fact(self.store,client,row)
+        jobs=dict(self.store.db.execute('SELECT state,job_key FROM memory_write_jobs'))
+        self.assertEqual(jobs['compare'],key)
+        write_jobs.apply(self.store,jobs['pending'],foreground=False)
+        self.assertEqual({r['text'] for r in self.store.memories()},{old,done})

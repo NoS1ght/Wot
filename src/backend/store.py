@@ -1152,6 +1152,7 @@ class Store:
             receipts = []
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
+                recovered_add=False
                 if write_job:
                     job=self.db.execute('SELECT * FROM memory_write_jobs WHERE job_key=?',(write_job,)).fetchone()
                     if not job or self.session_deleted(session) or job['source_id']!=source_message or job['session']!=session:
@@ -1164,19 +1165,21 @@ class Store:
                     payload=json.loads(job['payload'])
                     if 'guard_revision' in payload and self.revision()!=payload['guard_revision']:
                         raise ValueError('前置查询依据已变化，需要重新核验')
-                    if payload['operations']!=operations or payload['checks']!=write_jobs.stamps(self.db,operations):
+                    recovered_add=(payload.get('recovered_add') is True and len(operations)==1
+                                   and operations[0].get('action')=='ADD' and not task_ops)
+                    if payload['operations']!=operations or (not recovered_add and payload['checks']!=write_jobs.stamps(self.db,operations)):
                         raise ValueError('操作目标已变更，请重新确认')
                 self.guard_request(request_id,inside_transaction=True)
                 if expected_revision is not None and self.revision()!=expected_revision:
                     raise ValueError('条件核验后记忆已更新')
                 operations = self.validate(memory_ops, confirmation['text'] if confirmation else text,bind_relations=True,
-                                           allow_replace=not write_job)
+                                           allow_replace=not write_job or recovered_add)
                 if write_job and any(write_jobs.conflicts(left,right)
                                      for i,left in enumerate(operations) for right in operations[i+1:]):
                     raise ValueError('规范化后出现互不兼容的写入，需要确认')
                 mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
                 keep_display=mutating and all(o['action'] not in ('DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
-                if keep_display:
+                if keep_display and not recovered_add:
                     chat_archive.preserve(self.db)
                 if (planning_revision is not None and planning_revision!=self.revision()
                         and (mutating or any(o['action'] in ('PLAN_STATUS','LINK') for o in operations))):
@@ -1187,6 +1190,14 @@ class Store:
                     if (not row or (request_id is None and row[0]!=text) or (request_id is not None and
                             (text not in row[0] or self.request_info(request_id)['user_message_id']!=source_message))):
                         raise ValueError('依赖操作未绑定本轮原句')
+                if recovered_add and operations[0]['action']=='UPDATE':
+                    # Re-evaluate the slot in this transaction, then compare after the reply.
+                    target=operations[0]['target_id']
+                    proposal=dict(memory_ops[0],action='UPDATE',target_id=target,matches=[target])
+                    comparison=dict(operations=[proposal],checks=write_jobs.stamps(self.db,[proposal]))
+                    self.db.execute("UPDATE memory_write_jobs SET state='compare',payload=?,due=0 WHERE job_key=?",
+                                    (write_jobs.wire(comparison),write_job))
+                    return [dict(action='REVIEW_QUEUED',intent_id=proposal.get('intent_id'))],False
                 if confirmation:
                     current=self.pending_changes(session,request_id)
                     if current!=confirmation or len(operations)!=1:

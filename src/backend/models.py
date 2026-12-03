@@ -131,7 +131,7 @@ CLEAR_CONTEXT 不会删除事实，不能替代 DELETE。问题“如何遗忘/�
 遗忘同一句话中的新规则：删除旧内容的同时 ADD 新规则。新规则独立保存。
 用户说的 M 编号对应 memory_id；维护操作 target_id 取候选的物理版本 id。DELETE 只能引用 candidates 中的 id，FORGET_SOURCE 只能引用 raw_candidates 中的 id。
 系统会撤销原句重叠的派生记忆并隐藏整段原文，不需要为连带记忆额外编造 UPDATE。
-ADD/UPDATE 的 quote 也尽量引用支持该条记忆的最短完整原句，避免夹带无关信息。
+ADD/UPDATE 的 quote 尽量引用支持该条记忆的最短完整原句。facts[].quote 引用支持本项动作、取值、否定和限定的子句；主体指代可独立从 context_refs 的原话解析，无须把中间的其他事情也摘进事实引文。整轮未对齐时仍逐条提供有依据的独立 ADD，保留其 slot 及事实自身的条件；需要先查证才能执行的操作保留执行依赖。
 用户明确表达对回答的语气、篇幅、组织方式的长期偏好时，提取为 semantic，增加 style 字段，由你用一句话总结交流方式。用稳定的 slot（如 style.length）处理新旧冲突。不根据身份猜测性格。
 同一主体对同一长期交流风格维度作多处更正且指向同一已有版本时，可输出一个完整 UPDATE，保留 target_id、已比对的 matches、原 slot，以及每项各自的 verified facts、basis_id、连续引文与限定；不同主体、维度、目标或另有执行前提的修正分别处理。
 只有用户在本轮原话中直接为助手命名、陈述自己的名字或明确指定长期如何称呼自己，才可在对应 semantic/fact 的 ADD 或 UPDATE 附 resident 对象，字段为 subject、relation、object、quote。subject 只可为 assistant 或 user，relation 只可为 name 或用户的 address_as，object 保留用户指定的原有写法，quote 为本轮逐字、明确指定该身份的完整连续原句，并包含在操作的 quote 内。为这条标记提供经核验的核心事实，明确同一主体、使用相同 name/address_as 关系、取值与对应原句。逐条分清同一消息中的不同称呼和人。转述、引用、举例、猜测、暂用角色、多个未定选项和第三人的名字不标为常驻；普通偏好和交流风格沿用原有规则。
@@ -202,6 +202,47 @@ def quote_supported(quote,item,items):
             covered[start:start+len(phrase)]=[True]*len(phrase)
         pending.extend(items[k] for k in part.get('context_refs',()) if k in items)
     return all(ok or ch.isspace() or ch in '，,。；;、：:' for ch,ok in zip(quote,covered))
+
+
+def narrow_fact_quotes(op, items, source):
+    """Keep the predicate's own span when a wider quotation only supplies its subject."""
+    outer = op.get('quote')
+    if not isinstance(outer, str) or outer not in source or not isinstance(op.get('facts'), list):
+        return
+    for fact in op['facts']:
+        if not isinstance(fact, dict) or not isinstance(fact.get('basis_id'), str):
+            continue
+        basis = items.get(fact['basis_id'])
+        wide = fact.get('quote')
+        if (not basis or not basis.get('context_refs') or not isinstance(wide, str)
+                or wide not in outer or fact.get('verified') is not True or fact.get('offset') is not None):
+            continue
+        local = basis['quote']
+        if wide.count(local) != 1 or source.count(wide) != 1 or quote_supported(wide,basis,items):
+            continue
+        triple = basis.get('triple')
+        if triple != [fact.get(k) for k in ('subject','relation','object')]:
+            continue
+        if not isinstance(fact.get('object'), str) or fact['object'] not in local:
+            continue
+        # An independently stated condition/time must stay in the quotation that proves it.
+        if any(fact.get(k) for k in ('time','condition','scope','certainty')):
+            continue
+        pending = list(basis['context_refs'])
+        seen = set()
+        phrases = [local]
+        while pending:
+            key = pending.pop()
+            if key in seen or key not in items:
+                continue
+            seen.add(key)
+            phrase = items[key]['quote']
+            if source.count(phrase) == 1:
+                phrases.append(phrase)
+                pending.extend(items[key].get('context_refs', []))
+        if (isinstance(fact.get('subject'), str) and any(fact['subject'] in p for p in phrases)
+                and any(p in wide for p in phrases[1:])):
+            fact['quote'] = local
 
 
 def operation_problem(op, items, allowed, raw, *, verified_style_update=False):
@@ -659,12 +700,10 @@ slots 是需要查证的具体属性或推理前提数组；distinctions 是容�
         required={i['id'] for i in items if i['kind']=='query'}
         if not aligned:
             safe=check.get('safe_queries',[])
-            writes=check.get('safe_writes',[])
-            writes=set(writes) if strings(writes) else set()
             required &= {k for k in safe if k in by_id and not by_id[k].get('depends_on')} if strings(safe) else set()
             queries=[q for q in queries if q['intent_id'] in required]
-            operations=[o for o in operations if isinstance(o,dict) and o.get('action')=='ADD' and not o.get('slot') and not o.get('when')
-                        and (check['grounded'] or o['intent_id'] in writes)
+            operations=[o for o in operations if isinstance(o,dict) and o.get('action')=='ADD' and 'when' not in o
+                        and not o.get('confirm_target') and not o.get('target_id')
                         and by_id[o['intent_id']].get('purpose')=='assert' and not by_id[o['intent_id']].get('depends_on')
                         and isinstance(o.get('quote'),str) and o['quote'] in text and o.get('facts')]
             metric['clarification']=check.get('question') or '请确认需要处理的事项。'
@@ -756,6 +795,13 @@ slots 是需要查证的具体属性或推理前提数组；distinctions 是容�
             complete_style_matches(op)
         def problem(op,classified=None):
             try:
+                if op.get('action') in ('ADD','UPDATE'):
+                    narrow_fact_quotes(op,by_id,text)
+                if not aligned and op.get('action')=='ADD':
+                    for fact in op.get('facts') or []:
+                        basis=by_id.get(fact.get('basis_id')) if isinstance(fact,dict) else None
+                        if not basis or basis.get('purpose')!='assert' or basis.get('depends_on'):
+                            return 'facts','整轮尚未对齐，只能保存有独立依据的陈述'
                 issue=operation_problem(op,by_id if classified is None else classified,allowed,allowed_raw,
                                         verified_style_update=classified is None and verified_style(op))
                 if issue:
@@ -979,7 +1025,8 @@ slots 是需要查证的具体属性或推理前提数组；distinctions 是容�
         salvaged=[]
         for pos in sorted(invalid_positions):
             op=operations[pos]
-            if (op.get('action')!='ADD' or op.get('slot') or op.get('when') or not isinstance(op.get('facts'),list) or len(op['facts'])<2
+            if (op.get('action')!='ADD' or 'when' in op or op.get('target_id') or op.get('confirm_target')
+                    or by_id[op['intent_id']].get('depends_on') or not isinstance(op.get('facts'),list) or len(op['facts'])<2
                     or any(f['stage']=='operation_conflict' and f['intent_id']==op['intent_id'] for f in failures)):
                 continue
             for fact in op['facts']:
@@ -988,6 +1035,11 @@ slots 是需要查证的具体属性或推理前提数组；distinctions 是容�
                 if basis.get('purpose')!='assert' or basis.get('depends_on') or not isinstance(fact.get('quote'),str):
                     continue
                 part=dict(op,intent_id=basis['id'],facts=[fact],text=fact['quote'],quote=fact['quote'],search_terms=[])
+                if basis['id'] != op['intent_id']:
+                    # Operation-level slot, style and event metadata belong to its head.
+                    if op.get('kind') != 'semantic' or any(op.get(k) for k in ('style','resident','expires_at')):
+                        continue
+                    part['slot']=''
                 if not problem(part):
                     salvaged.append(part)
         operations=[op for i,op in enumerate(operations) if i not in invalid_positions]+salvaged

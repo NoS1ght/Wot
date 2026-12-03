@@ -88,7 +88,7 @@ class Engine:
             self.store.guard_request(request_id)
         settings = getattr(self.client, 'settings', {})
         mode = evidence_filter_mode or (settings.get('MEMORY_EVIDENCE_FILTER') if isinstance(settings, dict) else None)
-        with source_retrieval(mode == 'source'):
+        with source_retrieval(mode == 'source'), relation_catalog.request_judgments():
             epoch=req['epoch']
             clock_token=turn_clock.set(datetime.now(timezone.utc))
             token=model_calls.set(trace['model_calls'])

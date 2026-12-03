@@ -1,8 +1,47 @@
 """Shared vocabulary for directed predicates. Only fact writes can grow it."""
 import json
 import sqlite3
+from concurrent.futures import Future
+from contextlib import contextmanager
+from contextvars import ContextVar
+from threading import Lock
 
 import numpy as np
+
+
+_query_judgments = ContextVar('query_relation_judgments', default=None)
+
+
+@contextmanager
+def request_judgments():
+    # Parallel retrieval workers inherit the same table via copy_context().
+    token = _query_judgments.set((Lock(), {}))
+    try:
+        yield
+    finally:
+        _query_judgments.reset(token)
+
+
+def query_judgment(db, name, context, candidates):
+    scope = _query_judgments.get()
+    if scope is None:
+        return db.relation_judge(name, context, candidates)
+    lock, pending = scope
+    key = json.dumps([name, context, candidates], ensure_ascii=False, sort_keys=True)
+    with lock:
+        future = pending.get(key)
+        owner = future is None
+        if owner:
+            future = pending[key] = Future()
+    if owner:
+        try:
+            future.set_result(db.relation_judge(name, context, candidates))
+        except BaseException as exc:
+            with lock:
+                future.set_exception(exc)
+                del pending[key]
+            raise
+    return future.result()
 
 
 class Connection(sqlite3.Connection):
@@ -163,7 +202,10 @@ def match(db,name,context,previous,write,exclude=None):
             candidates.append(dict(id=rid, name=r['name'], description=r['description'],
                                    previous=r['name'] in previous))
     if candidates:
-        result = db.relation_judge(name, context, candidates)
+        if write:
+            result = db.relation_judge(name, context, candidates)
+        else:
+            result = query_judgment(db, name, context, candidates)
         if result['id'] is not None:
             hit = next(c for c in candidates if c['id']==result['id'])
             return dict(result,name=hit['name'])

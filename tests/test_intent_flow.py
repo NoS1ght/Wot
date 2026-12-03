@@ -334,6 +334,18 @@ class IntentFlowTests(unittest.TestCase):
         self.assertIn('你要创建哪个提醒',result['answer'])
         self.assertEqual(tasks(self.store.db),[])
 
+    def test_partial_plan_commits_grounded_slot_fact_and_salvages_it_from_bad_sibling(self):
+        self.check.update(grounded=False,covered=False,question='提醒时间是什么？')
+        text='我住在海边。提醒我'
+        item=dict(id='a',kind='memory',purpose='assert',quote='我住在海边',goal='保存住址')
+        fact=dict(subject='我',relation='residence',object='海边',quote=item['quote'],basis_id='a',verified=True)
+        op=dict(action='ADD',intent_id='a',slot='user.residence',kind='semantic',text=item['quote'],
+                quote=item['quote'],facts=[fact,dict(fact,quote='没有说过的话')])
+        self.send(text,[item,self.task],[op,self.action],[],repairs=['{}'])
+        rows=self.store.memories()
+        self.assertEqual([(r['slot'],r['text']) for r in rows],[('user.residence',item['quote'])])
+        self.assertEqual(tasks(self.store.db),[])
+
     def test_recall_summary_persists_only_boundary(self):
         for name in ('甲','乙','丙','丁'):
             self.store.commit('旧会话',name,[dict(action='ADD',kind='semantic',text=name,quote=name)])

@@ -1,5 +1,8 @@
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
+from threading import Event
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -50,6 +53,36 @@ class RelationReplay(unittest.TestCase):
         calls=self.db.relation_judge.call_count
         self.assertEqual(catalog.resolve(self.db,'address_as',''),(old['relation_id'],'preferred_address'))
         self.assertEqual(calls,self.db.relation_judge.call_count)
+
+    def test_identical_inflight_judgments_are_shared_only_within_this_turn(self):
+        entered, release = Event(), Event()
+        def decide(*args):
+            entered.set()
+            self.assertTrue(release.wait(3))
+            return dict(id=None, alias=False)
+        self.db.relation_judge = Mock(side_effect=decide)
+        args = (self.db, '属性', '问题', [dict(id=1, name='关系')])
+        with catalog.request_judgments(), ThreadPoolExecutor(2) as pool:
+            first = pool.submit(copy_context().run, catalog.query_judgment, *args)
+            self.assertTrue(entered.wait(3))
+            second = pool.submit(copy_context().run, catalog.query_judgment, *args)
+            release.set()
+            self.assertEqual(first.result(), second.result())
+            catalog.query_judgment(*args)
+            self.assertEqual(self.db.relation_judge.call_count, 1)
+            catalog.query_judgment(self.db, args[1], '另一语境', args[3])
+            catalog.query_judgment(*args[:3], [dict(id=1, name='另一个关系')])
+        with catalog.request_judgments():
+            catalog.query_judgment(*args)
+        self.assertEqual(self.db.relation_judge.call_count, 4)
+
+    def test_failed_judgment_can_be_retried(self):
+        self.db.relation_judge.side_effect = [RuntimeError('temporary'), dict(id=None,alias=False)]
+        with catalog.request_judgments():
+            self.assertIsNone(catalog.resolve(self.db,'new','q'))
+            self.assertIsNone(catalog.resolve(self.db,'new','q'))
+            self.assertIsNone(catalog.resolve(self.db,'new','q'))
+        self.assertEqual(self.db.relation_judge.call_count, 2)
 
     def test_direction_conditions_and_contextual_alias(self):
         a=self.write('lends_to','林','周一借给林',condition='周一')
