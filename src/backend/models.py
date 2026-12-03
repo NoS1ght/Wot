@@ -80,7 +80,7 @@ def answer_output_reserve(settings, prompt_tokens):
 
 def config():
     # 独立读入字典，不覆盖进程环境，不复制任何密钥文件。
-    values = {**dotenv_values(Path(__file__).resolve().parents[3] / '.env'), **os.environ}
+    values = {**dotenv_values(os.environ.get('WOT_SETTINGS_FILE',Path(__file__).resolve().parents[3] / '.env')), **os.environ}
     values.setdefault('MEMORY_EVIDENCE_TIERS','on')
     return {k:v for k,v in values.items() if v is not None}
 
@@ -230,7 +230,7 @@ def operation_problem(op, items, allowed, raw, *, verified_style_update=False):
             except (ValueError,TypeError):
                 return 'start/end','日期范围无效'
         return None
-    allowed_actions = {'assert':('ADD','LINK','MEMORY_ASK','UPDATE'), 'update':('UPDATE','MEMORY_ASK'),
+    allowed_actions = {'assert':('ADD','LINK','MEMORY_ASK','UPDATE'), 'update':('UPDATE','PLAN_STATUS','MEMORY_ASK'),
         'progress':('PLAN_STATUS','MEMORY_ASK'), 'cancel':('PLAN_STATUS','MEMORY_ASK'),
         'forget':('DELETE','CLEAR_CONTEXT','FORGET_SOURCE','MEMORY_ASK')}
     if item['kind']!='memory' or action not in allowed_actions.get(item.get('purpose'),()):
@@ -246,6 +246,9 @@ def operation_problem(op, items, allowed, raw, *, verified_style_update=False):
         return 'message_id','原始消息无效'
     if action=='PLAN_STATUS' and (op.get('status')=='cancelled')!=(item['purpose']=='cancel'):
         return 'status','日程状态与意图不符'
+    if action=='PLAN_STATUS' and (not isinstance(op.get('quote'),str) or not op['quote'].strip()
+                                  or op['quote'] not in item['quote']):
+        return 'quote','进展须有本项用户原话依据'
     if action in ('ADD','UPDATE'):
         facts=op.get('facts')
         if not isinstance(facts,list) or not facts:
@@ -419,6 +422,7 @@ class Client:
 初次叙述事件的先后经过（包括改期、替换、改变主意）可以是 assert。区分用户在陈述目前有效的结果，还是要求你更正已经保存的记录；出现变化动词本身不能确定是库内 update。区分已答应的安排、邀请和个人愿望，保留主体、否定和确定性。
 引用和依赖的项都排在前面。context_refs 仅列用于理解本项的同轮已陈述事实；goal 与 triple 要解析指代并能独立表达完整事件，必要时把先前事件的时间和参与者写进对象描述。quote 始终逐字取自原文，可选覆盖必要前文的连续范围。用于消解指代的前文不放进 depends_on。depends_on 只列执行必须获得的结果；需要查证某条件才写时，将查证拆成独立 query 并在 depends_on 引用，保留原条件。提醒内容里的将来动作不是当前请求。用户要求先查再按结果安排时，将查询和依赖它的操作拆开。旧对话只用于消解指代。把多人共同经历与个体属性分别拆到可逐条核验。区分行为、偏好、原因和提问中的不确定前提，禁止将推测拆成要写入的事实。建议请求保留建议目标并规划支持它的查询。
 用户明确要求批量遗忘才给 scope=all。每个 query 项可给 search_goal，独立描述查找对象和所求属性，不猜答案。取消日程及随日程撤下关联提醒属于同一项；只有明确另行操作提醒时才拆 task。每个 memory 项必须给 purpose（assert/update/progress/cancel/forget）；日程取消与忘掉记忆分开。维护项保留时间修饰的不同可能含义。询问建议且人际关系会实质影响选择时，query 可给 relationship_context（本轮原文中的具体人名）。用户针对上次自然追问明确作答时，按本轮原句提取；历史只用于确认问的是谁。"""
+        instruction+='\n报告既有计划的执行结果属于 progress；改变安排本身属于 update。用前文消解指代，是否执行、执行到哪一步须由本轮原话支持。不要将原计划日期当成实际完成日期。'
         payload = dict(text=text, recent_dialogue=history, time_context=clock(), confirmed_language_habits=habits)
         if followup_candidates:
             instruction += """
@@ -527,6 +531,7 @@ class Client:
             'raw_candidates':[{k:r[k] for k in ('id','text','created_at')} for r in raw_candidates],
             'recent_dialogue':[{'role':r['role'],'text':r['text'][:1600]} for r in history], 'items':items}
         instruction = MANAGER
+        instruction+='\n即使拆解标为 update，若本轮明确陈述既有计划的执行结果，也可以用 PLAN_STATUS；须核对全部候选并填写 matches。引用本项原话，区分已完成、准备做、否定和提问，不推测实际完成日。'
         if use_views:
             payload['observed_fields'] = [
                 {'id': r['id'], 'relations': r['observed_relations']}
@@ -845,6 +850,9 @@ slots 是需要查证的具体属性或推理前提数组；distinctions 是容�
                     continue
             def validate_fix(out):
                 fixed=decode_object(out)
+                # Some responses echo the request envelope around the corrected operation.
+                if set(fixed)<=set(data) and isinstance(fixed.get('operation'),dict):
+                    fixed=fixed['operation']
                 if (fixed.get('action')=='MEMORY_ASK' and fixed.get('intent_id')==key and by_id[key]['kind']=='memory'
                         and field in ('matches','target_id','message_id') and isinstance(fixed.get('question'),str)
                         and fixed['question'].strip()):
@@ -859,6 +867,10 @@ slots 是需要查证的具体属性或推理前提数组；distinctions 是容�
                                   and by_id[key].get('purpose')=='assert' and op.get('target_id') in allowed
                                   and 'target_id' not in fixed and fixed.get('quote')==op.get('quote'))
                 protected = ('intent_id','message_id','when') if compare_repeat else ('action','intent_id','target_id','message_id','when')
+                if op['action']=='PLAN_STATUS' and field=='matches':
+                    protected+=('status','quote')
+                    if op.get('confirm_target') is True:
+                        protected+=('confirm_target',)
                 for name in protected:
                     if name in op and fixed.get(name)!=op[name]:
                         raise ValueError(f'{name} 不可改变')
@@ -891,9 +903,17 @@ slots 是需要查证的具体属性或推理前提数组；distinctions 是容�
                 instruction+=' 对换种说法重述的已知断言，请保留原 quote、intent_id 与条件依赖，改为完整 ADD，去掉 target_id，提供逐项核验的事实和限定。'
             data=dict(request=text,intent=by_id[key],operation=op,error=diagnosis,
                       candidates=payload['candidates'],raw_candidates=payload['raw_candidates'],pending_tasks=pending_tasks)
+            if field=='matches' and op['action']=='PLAN_STATUS':
+                data['recent_dialogue']=payload['recent_dialogue']
+                instruction+=' 对照最近对话及全部候选，核实指代和用户实际报告的状态；只有匹配的计划才列入 matches。单一候选仍有歧义时附 confirm_target=true，多解或原话不足时返回 MEMORY_ASK。直接返回带 action、intent_id 字段的操作对象，不复述外层请求。'
             try:
                 operations[idx],_=self.checked('MANAGER',[dict(role='system',content=instruction),
                     dict(role='user',content=json.dumps(data,ensure_ascii=False))],validate_fix,'事项纠正',attempts=1)
+                fixed=operations[idx]
+                if fixed.get('confirm_target') is True and fixed['action']=='PLAN_STATUS' and fixed.get('matches')==[fixed.get('target_id')]:
+                    blocked.add(key)
+                    failures.append(dict(stage='target_confirmation',intent_id=key,action=fixed['action'],
+                                         field='target_id',reason='需要确认所指记录',confirm_operation=fixed))
                 metric.setdefault('operation_repairs',[]).append(diagnosis)
             except (ValueError,RuntimeError) as exc:
                 blocked.add(key)

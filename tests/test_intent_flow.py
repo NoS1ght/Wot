@@ -436,6 +436,26 @@ class IntentFlowTests(unittest.TestCase):
         self.assertIn(1,r['ids'])
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM plan_status').fetchone()[0],1)
 
+    def test_update_can_report_a_verified_plan_result(self):
+        self.seed()
+        text='已经交了'
+        item=dict(id='m',kind='memory',purpose='update',quote=text,goal='记录作业提交结果')
+        op=dict(intent_id='m',action='PLAN_STATUS',quote=text,target_id=1,status='submitted')
+        envelope=dict(request=text,intent=item,operation=dict(op,matches=[1]))
+        result,_=self.send(text,[item],[op],[],repairs=[json.dumps(envelope)])
+        self.assertEqual([(r['id'],r['status']) for r in result['receipts'] if r['action']=='PLAN_STATUS'],[(1,'submitted')])
+        self.assertEqual(len(self.store.memories()),1)
+
+    def test_uncertain_repaired_plan_result_requires_confirmation(self):
+        self.seed()
+        text='已经做完了'
+        item=dict(id='m',kind='memory',purpose='update',quote=text,goal='记录完成状态')
+        op=dict(intent_id='m',action='PLAN_STATUS',quote=text,target_id=1,status='completed')
+        result,_=self.send(text,[item],[op],[],repairs=[json.dumps(dict(op,matches=[1],confirm_target=True))])
+        self.assertFalse(any(r['action']=='PLAN_STATUS' for r in result['receipts']))
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM plan_status').fetchone()[0],0)
+        self.assertIn('作业',result['answer'])
+
     def test_turn_nine_resolves_entity_then_packs_facts_before_opening_sources(self):
         from unittest.mock import patch
         from v3.src.backend import representations

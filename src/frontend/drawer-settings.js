@@ -25,11 +25,46 @@
     line.append(node('span', label), control);
     return line;
   }
-  function select(id, options) {
-    const control = node('select');
-    control.id = id;
-    for (const [key, label] of options) control.add(new Option(label, key));
-    return control;
+  function choiceRow(label, id, options, initial) {
+    const line=node('div'), picker=node('div'), trigger=node('button'), menu=node('div');
+    line.className='row'; picker.className='choice-picker'; menu.className='choice-menu';
+    trigger.type='button';trigger.id=id;trigger.className='choice-trigger';
+    menu.id=id+'Options';menu.hidden=true;menu.setAttribute('role','menu');menu.setAttribute('aria-label',label);
+    trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-controls',menu.id);
+    trigger.setAttribute('aria-expanded','false');
+    function choose(option){
+      trigger.value=option.value;trigger.textContent=option.textContent;
+      trigger.setAttribute('aria-label',label+'：'+option.textContent);
+      for(const entry of menu.children)entry.setAttribute('aria-checked',String(entry===option));
+    }
+    function close(){
+      menu.hidden=true;trigger.setAttribute('aria-expanded','false');
+    }
+    function open(){
+      menu.hidden=false;trigger.setAttribute('aria-expanded','true');
+      const drawer=el('drawer').getBoundingClientRect(), bounds=trigger.getBoundingClientRect();
+      menu.classList.toggle('above',drawer.bottom-bounds.bottom<menu.getBoundingClientRect().height && bounds.top-drawer.top>drawer.bottom-bounds.bottom);
+      menu.querySelector('[aria-checked=true]').focus({preventScroll:true});
+      menu.querySelector('[aria-checked=true]').scrollIntoView({block:'nearest'});
+    }
+    for(const [key,text] of options){
+      const option=node('button',text);option.type='button';option.value=String(key);
+      option.setAttribute('role','menuitemradio');option.tabIndex=-1;
+      option.onclick=()=>{choose(option);close();trigger.focus();trigger.dispatchEvent(new Event('change',{bubbles:true}))};
+      menu.append(option);
+    }
+    choose([...menu.children].find(o=>o.value===initial)||menu.firstElementChild);
+    trigger.onclick=()=>menu.hidden?open():close();
+    trigger.onkeydown=e=>{if(['ArrowDown','ArrowUp'].includes(e.key)){e.preventDefault();open()}};
+    menu.onkeydown=e=>{
+      if(e.key==='Escape'){e.preventDefault();e.stopPropagation();close();trigger.focus();return}
+      const buttons=[...menu.children],i=buttons.indexOf(document.activeElement);
+      const next={Home:0,End:buttons.length-1,ArrowDown:(i+1)%buttons.length,ArrowUp:(i+buttons.length-1)%buttons.length}[e.key];
+      if(next!==undefined){e.preventDefault();buttons[next].focus()}
+    };
+    picker.onfocusout=e=>{if(!picker.contains(e.relatedTarget))close()};
+    picker.append(trigger,menu);line.append(node('span',label),picker);
+    return line;
   }
   function input(id, type) {
     const control = node('input');
@@ -46,25 +81,22 @@
     const box = details('模型与检索');
     const hybrid = input('bsHybrid', 'checkbox');
     hybrid.checked = true;
-    const method = select('bsMethod', [['qwen','Qwen3 单向量'], ['original','BM25 + BGE']]);
-    hybrid.onchange = () => { method.disabled = !hybrid.checked; };
-    const evidence = select('bsEvidence', [
+    const saved = storage.read('retrieval', {}) || {};
+    const method = choiceRow('向量检索方案','bsMethod', [['qwen','Qwen3 单向量'], ['original','BM25 + BGE']],saved.original_retrieval?'original':'qwen');
+    const methodButton=method.querySelector('.choice-trigger');
+    hybrid.onchange = () => { methodButton.disabled = !hybrid.checked; };
+    const evidence = choiceRow('回答使用的证据','bsEvidence', [
       ['', '按服务配置'], ['llm', '分批筛选'], ['joint', '分批筛选＋跨批复核'],
       ['source', '按原文核验证据'], ['fast', '快速筛选'], ['all', '全部候选']
-    ]);
+    ],saved.evidence_filter_mode||'');
     const start = input('bsStart', 'date'), end = input('bsEnd', 'date');
     start.onchange = () => { end.min = start.value; };
     end.onchange = () => { start.max = end.value; };
-    box.append(row('使用向量检索', hybrid), row('向量检索方案', method),
-      row('回答使用的证据', evidence), row('事件开始日期', start), row('事件结束日期', end),
+    box.append(row('使用向量检索', hybrid), method,
+      evidence, row('事件开始日期', start), row('事件结束日期', end),
       node('p', '日期可留空。长期事实仍可参与检索。'));
-    const saved = storage.read('retrieval', {}) || {};
     hybrid.checked = saved.hybrid !== false;
-    method.value = saved.original_retrieval ? 'original' : 'qwen';
-    method.disabled = !hybrid.checked;
-    if ([...evidence.options].some(o => o.value === saved.evidence_filter_mode)) {
-      evidence.value = saved.evidence_filter_mode;
-    }
+    methodButton.disabled = !hybrid.checked;
     start.value = saved.start || '';
     end.value = saved.end || '';
     start.max = end.value; end.min = start.value;
@@ -213,7 +245,8 @@
         node('p', dates.map(([day,id])=> day+' [M'+id+']').join(' · ')));
     }
     if (!data.report.length) report.append(node('p','暂无待确认的关系线索。'));
-    const filter = select('bsCategory', [['','全部'],['semantic','语义记忆'],['episode','情景记忆']]);
+    const category = choiceRow('显示类别','bsCategory', [['','全部'],['semantic','语义记忆'],['episode','情景记忆']]);
+    const filter=category.querySelector('.choice-trigger');
     const list = node('div');
     const draw = () => {
       const selected = data.memories.filter(item => !filter.value || item.kind === filter.value);
@@ -222,7 +255,7 @@
     };
     filter.onchange = draw;
     draw();
-    body.append(report, row('显示类别', filter), list);
+    body.append(report, category, list);
   }
   function logs(body, data, actions) {
     if (data.latest) {
@@ -231,7 +264,8 @@
       body.append(metrics);
     }
     if (!data.turns.length) {body.append(node('p','本会话暂无可查看的逐轮记录。')); return;}
-    const turn = select('bsTurn', [['','选择轮次'], ...data.turns.map(t => [t.id,'#'+t.id+' · '+t.date])]);
+    const turnRow = choiceRow('本会话日志','bsTurn', [['','选择轮次'], ...data.turns.map(t => [t.id,'#'+t.id+' · '+t.date])]);
+    const turn=turnRow.querySelector('.choice-trigger');
     const display = node('div');
     let serial = 0;
     turn.onchange = async () => {
@@ -244,7 +278,7 @@
         if (live()) display.append(data.trace ? node('pre',JSON.stringify(data.trace,null,2)) : node('p','这轮记录已失效。'));
       } catch (error) {if (live()) showError(display,error);}
     };
-    body.append(row('本会话日志', turn), display);
+    body.append(turnRow, display);
   }
   window.mountSettings = () => {
     if (el('bsHybrid')) return;

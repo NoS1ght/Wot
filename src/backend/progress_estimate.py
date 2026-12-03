@@ -2,6 +2,8 @@
 import json
 import math
 import time
+import logging
+from pathlib import Path
 from statistics import median
 
 # Indices describe milestones entered. Finishing the save callback is still in flight.
@@ -95,10 +97,66 @@ def _duration_sample(profile, size):
     return abs(math.log(max(1, size) / old_size)), seconds
 
 
+_FIELDS=('models','input_chars','wall_ms','http_ms','prompt_chars','calls')
+
+
+def _profiles(values):
+    for value in values:
+        if not isinstance(value,dict):
+            continue
+        pair=value.get('models')
+        if (not isinstance(pair,list) or len(pair)!=2 or not all(isinstance(x,str) and x for x in pair)
+                or not _positive(value.get('input_chars')) or not _duration_sample(value,value['input_chars'])):
+            continue
+        yield {field:value[field] for field in _FIELDS}
+
+
+def _portable_profiles(path):
+    if path:
+        try:
+            rows=json.loads(Path(path).read_text(encoding='utf-8'))
+            if isinstance(rows,list):
+                return list(_profiles(rows[:48]))
+        except (ValueError,OSError):
+            pass
+    return []
+
+
+def local_profiles(db):
+    rows=db.execute("""SELECT CASE WHEN json_valid(metrics) THEN json_extract(metrics,'$.progress_profile') END
+                       FROM logs.turns ORDER BY id DESC LIMIT 48""")
+    for (raw,) in rows:
+        if isinstance(raw,str):
+            try:
+                yield from _profiles([json.loads(raw)])
+            except ValueError:
+                continue
+
+
+def refresh_portable_profiles(db,path):
+    if not path:
+        return
+    try:
+        previous=_portable_profiles(path)
+        profiles=[]
+        for profile in [*local_profiles(db),*previous]:
+            if profile not in profiles:
+                profiles.append(profile)
+        profiles=profiles[:48]
+        if profiles!=previous:
+            dest=Path(path)
+            temp=dest.with_suffix('.json.tmp')
+            temp.write_text(json.dumps(profiles,ensure_ascii=False,separators=(',',':')),encoding='utf-8')
+            temp.replace(dest)
+    except OSError:
+        logging.getLogger(__name__).warning('试用估时样本文件写入失败')
+
+
 class TurnProgress:
-    def __init__(self, samples=(), legacy=()):
+    def __init__(self, samples=(), legacy=(), portable=False):
         self.samples = samples
         self.legacy = legacy
+        self.portable = portable
         self.index = 0
         self.time_fraction = None
         self.started = self.entered = time.monotonic()
@@ -110,25 +168,12 @@ class TurnProgress:
         samples = []
         # SQLite projects only aggregate fields. The primary-key limit also bounds
         # work if all recent data came from another model or predates profiling.
-        rows = db.execute("""
-            SELECT CASE WHEN json_valid(metrics) THEN json_extract(metrics,'$.progress_profile') END
-            FROM logs.turns ORDER BY id DESC LIMIT 48
-        """)
-        for (encoded,) in rows:
-            if not isinstance(encoded, str):
-                continue
-            try:
-                profile = json.loads(encoded)
-            except ValueError:
-                continue
-            if not isinstance(profile, dict) or not all(pair) or profile.get('models') != pair:
-                continue
-            sample = _duration_sample(profile, size)
-            if sample:
-                samples.append(sample)
-        if samples:
-            samples.sort(key=lambda item: item[0])
-            return cls(samples=[durations for _, durations in samples[:8]])
+        for portable in (False,True):
+            profiles=_portable_profiles(settings.get('WOT_TIMING_SAMPLES')) if portable else local_profiles(db)
+            samples=[_duration_sample(p,size) for p in profiles if p['models']==pair]
+            if samples:
+                samples.sort(key=lambda item: item[0])
+                return cls(samples=[durations for _,durations in samples[:8]],portable=portable)
 
         # Legacy traces lack model IDs. Select only scalar lengths and wall times,
         # and exclude failures and any profiles known to use a different model.
@@ -177,6 +222,8 @@ class TurnProgress:
                     return dict(result, eta_basis='当前阶段已超过同模型历史耗时')
                 remaining = median(current) - spent + median(sum(s[self.index + 1:]) for s in paths)
             basis = f'同模型 {len(self.samples)} 轮历史粗估' if len(self.samples) < 3 else '同模型历史阶段、请求耗时和输入长度估算'
+            if self.portable:
+                basis='参考试用样本'
         elif self.legacy:
             remaining = median(self.legacy) - elapsed
             basis = '本机历史粗估，旧记录未标模型'

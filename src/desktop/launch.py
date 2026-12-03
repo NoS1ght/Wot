@@ -14,7 +14,7 @@ from dotenv import dotenv_values
 
 PROJECT = Path(__file__).resolve().parents[2]
 SERVER = 'v3.src.desktop.server'
-PORT = 8514
+PORT = int(os.environ.get('WOT_DESKTOP_PORT','8514'))
 URL = f'http://127.0.0.1:{PORT}'
 
 
@@ -43,10 +43,10 @@ def ensure_service(port=PORT):
         raise RuntimeError(f'端口 {port} 被其他程序使用，请释放端口后重新打开 Wot。')
     if not existing:
         runtime = Path(os.environ.get('MEMORY_V3_RUNTIME', PROJECT / 'runtime'))
-        logs = runtime / 'logs'
+        logs = Path(os.environ.get('WOT_LOG_DIRECTORY',runtime / 'logs'))
         logs.mkdir(parents=True, exist_ok=True)
         env = os.environ.copy()
-        settings = dotenv_values(PROJECT.parent / '.env')
+        settings = dotenv_values(os.environ.get('WOT_SETTINGS_FILE',PROJECT.parent / '.env'))
         if 'MEMORY_EVIDENCE_FILTER' not in settings:
             env.setdefault('MEMORY_EVIDENCE_FILTER', 'fast')
         with (logs / 'desktop-service.log').open('ab') as output:

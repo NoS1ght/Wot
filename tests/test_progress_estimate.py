@@ -3,8 +3,10 @@ import json
 import sqlite3
 import unittest
 from unittest.mock import patch
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
-from v3.src.backend.progress_estimate import TurnProgress, history_profile
+from v3.src.backend.progress_estimate import TurnProgress, history_profile, refresh_portable_profiles
 
 
 SETTINGS = {'MANAGER_MODEL': 'planner', 'ANSWER_MODEL': 'writer'}
@@ -39,6 +41,24 @@ class TurnProgressTests(unittest.TestCase):
             dict(channel='PREVIEW', http_ms=90000, messages=[dict(content='机密')]),
         ])
         return history_profile(SETTINGS, '机密' * 50, trace, 57000)
+
+    def test_packaged_samples_seed_a_new_machine_until_a_local_turn_finishes(self):
+        with TemporaryDirectory() as folder:
+            path=Path(folder)/'timing-samples.json'
+            settings=dict(SETTINGS,WOT_TIMING_SAMPLES=str(path))
+            self.add({'progress_profile':dict(self.sample(),unrelated_text='不能导出')})
+            refresh_portable_profiles(self.db,path)
+            self.db.execute('DELETE FROM logs.turns')
+            refresh_portable_profiles(self.db,path)
+            self.assertNotIn('unrelated_text',path.read_text(encoding='utf-8'))
+            cold=TurnProgress.from_history(self.db,settings,'测试')
+            self.assertEqual(cold.snapshot('running')['eta_basis'],'参考试用样本')
+            self.assertGreater(cold.snapshot('running')['eta_seconds'],0)
+            self.assertIsNone(TurnProgress.from_history(self.db,dict(settings,ANSWER_MODEL='new'),'测试').snapshot('running')['eta_seconds'])
+            self.add({'progress_profile':dict(self.sample(),input_chars=25)})
+            refresh_portable_profiles(self.db,path)
+            self.assertEqual(len(json.loads(path.read_text(encoding='utf-8'))),2)
+            self.assertFalse(TurnProgress.from_history(self.db,settings,'测试').portable)
 
     def test_size_adjustment_affects_http_time_only_and_preserves_privacy(self):
         profile = self.sample()

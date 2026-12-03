@@ -13,7 +13,7 @@ from . import derive_queue, models, representations, relation_catalog, store as 
 from .engine import Engine
 from .retrieval import Index, ORIGINAL_BGE, QWEN_MODEL
 from .scheduler import start_worker
-from .progress_estimate import TurnProgress
+from .progress_estimate import TurnProgress, refresh_portable_profiles
 from .secretary import describe, profile, tasks
 
 RUNTIME = Path(__file__).resolve().parents[2] / 'runtime'
@@ -34,9 +34,11 @@ def configuration():
 class SecretaryService:
     def __init__(self, runtime):
         root = Path(runtime)
-        self._store = storage.Store(root / 'data' / 'live.sqlite3', root / 'logs' / 'turns.sqlite3')
+        logs=Path(os.environ.get('WOT_LOG_DIRECTORY',root / 'logs'))
+        self._store = storage.Store(root / 'data' / 'live.sqlite3', logs / 'turns.sqlite3')
         settings = models.config()
         self._settings = settings
+        refresh_portable_profiles(self._store.db,settings.get('WOT_TIMING_SAMPLES'))
         self._pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-turn')
         self._preview_pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-preview')
         self._jobs_lock = threading.Lock()
@@ -227,6 +229,7 @@ class SecretaryService:
             options.update(request_id=rid,progress=progress)
             result=self._execute_turn((session,text,previous,hybrid),options,original)
             with self._store.lock:
+                refresh_portable_profiles(self._store.db,self._settings.get('WOT_TIMING_SAMPLES'))
                 if result['epoch']==self._store.epoch():
                     # The latest input owns the front-end continuity, even if an
                     # older model call happens to finish afterwards.
@@ -443,7 +446,7 @@ class SecretaryService:
                         total=timing['stage_total']
                         bubble['followup']=dict(memory=100*(timing['time_fraction'] or 0),
                             compose=100*timing['stage_index']/max(1,total),index=timing['stage_index'],
-                            total=total,eta=timing['eta_seconds'],open=1)
+                            total=total,eta=timing['eta_seconds'],sample_basis=timing['eta_basis'],open=1)
                 return bubbles,cursor,bool(active)
 
     def _decorate_history(self,session,history):
