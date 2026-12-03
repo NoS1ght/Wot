@@ -18,13 +18,30 @@ internal static class Wot
                 try
                 {
                     var package = AppDomain.CurrentDomain.BaseDirectory;
-                    var python = File.ReadAllText(Path.Combine(package, "python.path")).Trim();
-                    var script = Path.GetFullPath(Path.Combine(package, @"..\..\src\desktop\launch.py"));
+                    var bundledPython = Path.Combine(package, @"python\python.exe");
+                    var portable = File.Exists(bundledPython);
+                    var python = portable ? bundledPython : File.ReadAllText(Path.Combine(package, "python.path")).Trim();
+                    var script = Path.GetFullPath(Path.Combine(package,
+                        portable ? @"v3\src\desktop\launch.py" : @"..\..\src\desktop\launch.py"));
+                    var config = Path.Combine(package, ".env");
+                    if (portable && !File.Exists(config))
+                    {
+                        File.Copy(Path.Combine(package, "api-settings.example"), config);
+                        MessageBox.Show("请在即将打开的配置文件里填写你自己的 API Key，保存后再次启动 Wot。",
+                            "Wot · 首次使用", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                        Process.Start("notepad.exe", "\"" + config + "\"");
+                        return 0;
+                    }
                     var start = new ProcessStartInfo(python, "\"" + script + "\"") {
                         UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true,
                         WorkingDirectory = package, StandardErrorEncoding = System.Text.Encoding.UTF8
                     };
                     start.EnvironmentVariables["PYTHONIOENCODING"] = "utf-8";
+                    if (portable)
+                    {
+                        start.EnvironmentVariables["MEMORY_V3_RUNTIME"] = Path.Combine(package, @"v3\runtime");
+                        start.EnvironmentVariables["V3_QWEN_PATH"] = Path.Combine(package, @"models\Qwen3-Embedding-0.6B");
+                    }
                     using (var child = Process.Start(start))
                     {
                         var error = child.StandardError.ReadToEnd();

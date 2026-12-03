@@ -1,0 +1,9 @@
+# 默认使用 DeepSeek。将自己的 Key 填在下面这一行，两个模型共用。
+WOT_API_KEY=
+MANAGER_API_KEY=${WOT_API_KEY}
+ANSWER_API_KEY=${WOT_API_KEY}
+MANAGER_BASE_URL=https://api.deepseek.com
+ANSWER_BASE_URL=https://api.deepseek.com
+MANAGER_MODEL=deepseek-flash
+ANSWER_MODEL=deepseek-flash
+MEMORY_EVIDENCE_FILTER=fast

@@ -28,6 +28,12 @@ body.night{color-scheme:dark}
 #nameDialog button[type=submit]{background:var(--send);color:var(--onSend)}
 #nameError{color:var(--ink);margin:8px 0}
 #drawer h1{overflow-wrap:anywhere}
+.theme-picker{position:relative}
+#themeSelect,.theme-choice{background:var(--ghost);color:var(--ink);padding:6px 12px;border-radius:9px;font-size:15px}
+#themeSelect::after{content:"";display:inline-block;width:7px;height:7px;border:solid currentColor;border-width:0 1.5px 1.5px 0;transform:translateY(-3px) rotate(45deg);margin-left:12px}
+#themeChoices{position:absolute;z-index:2;right:0;top:calc(100% + 3px);min-width:106px;padding:4px;border:1px solid var(--line);border-radius:12px;background:var(--surface);box-shadow:0 4px 15px #06192024}
+.theme-choice{display:block;width:100%;background:transparent;text-align:left}
+.theme-choice:hover,.theme-choice:focus-visible,.theme-choice[aria-checked=true]{background:var(--chip);color:var(--ink)}
 #chatList .session-row{display:grid;grid-template-columns:minmax(0,1fr) 40px;align-items:center}
 #chatList .session-row+.session-row{border-top:1px solid var(--line)}
 #chatList .session-more{text-align:center;border:0;font-size:20px}
@@ -57,7 +63,7 @@ body.night{color-scheme:dark}
  <div id="backdrop" hidden><aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="settingsName">
   <header><div><h1 id="assistantHeading">助手</h1><p id="settingsName">设置与详情</p></div><button id="close" class="small" aria-label="关闭设置">关闭</button></header>
   <div class="row">助手名字<button id="rename" class="small">修改名字</button></div>
-  <h2>外观</h2><div class="block"><label class="row">主题<select id="themeSelect"><option value="light">白天</option><option value="dark">暗夜</option></select></label><div class="row">助手头像<button id="pick" class="small">头像设置</button></div><label class="row">显示已读回执<input id="receipt" type="checkbox" checked></label></div>
+  <h2>外观</h2><div class="block"><div class="row"><span id="themeLabel">主题</span><div class="theme-picker"><button type="button" id="themeSelect" aria-labelledby="themeLabel themeSelect" aria-haspopup="menu" aria-controls="themeChoices" aria-expanded="false">白天</button><div id="themeChoices" role="menu" aria-labelledby="themeLabel" hidden><button class="theme-choice" role="menuitemradio" data-theme="light">白天</button><button class="theme-choice" role="menuitemradio" data-theme="dark">暗夜</button></div></div></div><div class="row">助手头像<button id="pick" class="small">头像设置</button></div><label class="row">显示已读回执<input id="receipt" type="checkbox" checked></label></div>
   <h2>会话</h2><div class="block" id="chatList"></div>
   <div id="businessSettings"></div>
  </aside></div>
@@ -180,13 +186,15 @@ function refresh(){
  portrait.setAttribute('aria-haspopup','dialog');portrait.setAttribute('aria-controls','avatarMenu');
  portrait.setAttribute('aria-expanded',String(!el('avatarMenu').hidden));
  renderHistory();
- el('footArt').innerHTML=svg(footer(p),86);el('themeSelect').value=mode;el('receipt').checked=receipts;
+ el('footArt').innerHTML=svg(footer(p),86);el('themeSelect').textContent=mode==='dark'?'暗夜':'白天';
+ for(const option of el('themeChoices').children)option.setAttribute('aria-checked',String(option.dataset.theme===mode));
+ el('receipt').checked=receipts;
  el('quoteBar').hidden=!quoted;if(quoted)el('quoteText').textContent='引用 · '+quoted.s;
 }
 function toast(s){el('toast').textContent=s;el('toast').hidden=false;clearTimeout(toastTimer);toastTimer=setTimeout(()=>el('toast').hidden=true,1800)}
 function toBottom(){el('scroll').scrollTop=el('scroll').scrollHeight}
 function theme(v){mode=v;storage.write('theme',v);refresh()}
-function closeDrawer(){clearSettings();el('backdrop').hidden=true;el('drawer').removeAttribute('open');if(lastFocus?.isConnected)lastFocus.focus();else el('hero').querySelector('[data-do="menu"]').focus()}
+function closeDrawer(){themeChoices(false);clearSettings();el('backdrop').hidden=true;el('drawer').removeAttribute('open');if(lastFocus?.isConnected)lastFocus.focus();else el('hero').querySelector('[data-do="menu"]').focus()}
 function renderChatList(){
  const list=el('chatList');list.replaceChildren();
  for(const chat of chats){
@@ -230,7 +238,22 @@ document.addEventListener('click',e=>{
 document.addEventListener('keydown',e=>{if(e.target.closest('.wot-markdown a'))return;const a=e.target.closest('[data-do]');if(a&&[' ','Enter'].includes(e.key)){e.preventDefault();dispatch(a.dataset.do)}if(!el('backdrop').hidden){if(e.key==='Escape')closeDrawer();if(e.key==='Tab'){let list=[...el('drawer').querySelectorAll('button,input,select,textarea,summary')],first=list[0],last=list.at(-1);if(e.shiftKey&&document.activeElement===first){e.preventDefault();last.focus()}else if(!e.shiftKey&&document.activeElement===last){e.preventDefault();first.focus()}}}});
 el('draft').onkeydown=e=>{if(e.key==='Enter'&&!e.shiftKey&&!e.isComposing&&e.keyCode!==229){e.preventDefault();send()}};
 el('cancelQuote').onclick=()=>{quoted=null;refresh();el('draft').focus()};el('close').onclick=closeDrawer;el('backdrop').onclick=e=>{if(e.target===el('backdrop'))closeDrawer()};
-el('themeSelect').onchange=e=>theme(e.target.value);el('receipt').onchange=e=>{receipts=e.target.checked;storage.write('receipts',receipts);refresh()};
+function themeChoices(open){
+ el('themeChoices').hidden=!open;el('themeSelect').setAttribute('aria-expanded',String(open));
+ if(open)el('themeChoices').querySelector('[aria-checked=true]').focus();
+}
+el('themeSelect').onclick=()=>themeChoices(el('themeChoices').hidden);
+el('themeChoices').onclick=e=>{if(e.target.dataset.theme){theme(e.target.dataset.theme);themeChoices(false);el('themeSelect').focus()}};
+el('themeChoices').onkeydown=e=>{
+ if(e.key==='Escape'){e.stopPropagation();themeChoices(false);el('themeSelect').focus()}
+ if(['ArrowDown','ArrowUp','Home','End'].includes(e.key)){
+   e.preventDefault();const options=[...el('themeChoices').children];
+   options[e.key==='Home'?0:e.key==='End'?1:1-options.indexOf(document.activeElement)].focus();
+ }
+};
+document.addEventListener('pointerdown',e=>{if(!e.target.closest('.theme-picker'))themeChoices(false)});
+document.querySelector('.theme-picker').addEventListener('focusout',e=>{if(!e.currentTarget.contains(e.relatedTarget))themeChoices(false)});
+el('receipt').onchange=e=>{receipts=e.target.checked;storage.write('receipts',receipts);refresh()};
 el('pick').onclick=()=>{closeDrawer();avatarMenu.open()};
 </script>
 <script src="/drawer-settings.js"></script>
