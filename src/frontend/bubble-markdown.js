@@ -10,7 +10,8 @@ const bubbleMarkdown = (() => {
     return true;
   });
   parser.renderer.rules.memory_citation = (tokens, index) =>
-    '<sup class="memory-citation">' + parser.utils.escapeHtml(tokens[index].content) + '</sup>';
+    '<sup class="memory-citation"><button type="button" data-citation="'+tokens[index].content+
+    '" aria-label="查看 '+tokens[index].content+' 原文">'+tokens[index].content+'</button></sup>';
   const normalLink = parser.validateLink;
   parser.validateLink = href => /^https?:\/\//i.test(href) && normalLink(href);
   parser.renderer.rules.link_open = (tokens, index, options, env, renderer) => {

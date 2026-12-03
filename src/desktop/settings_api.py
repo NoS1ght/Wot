@@ -17,6 +17,16 @@ def _id(data):
 
 def settings_action(service, name, data):
     session = data['session']
+    if name == 'create-session':
+        service._store.create_session(session)
+        return {'session':session}
+    if name == 'delete-session':
+        service.delete_session(session)
+        return {'deleted':session}
+    if name == 'reply-sources':
+        if isinstance(data.get('preview_request'),str):
+            return {'records':service.reply_sources(session,None,data.get('label'),preview_request=data['preview_request'])}
+        return {'records':service.reply_sources(session,_id(data),data.get('label'))}
     if name == 'assistant-name':
         return {'name':service.set_assistant_name(session,_text(data,'value',32),data.get('previous'))}
     if name == 'personality':

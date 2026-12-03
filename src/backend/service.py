@@ -86,6 +86,11 @@ class SecretaryService:
             self._store.expire()
             return self._store.session_list()
 
+    def delete_session(self,session):
+        self._store.delete_session(session)
+        with self._jobs_lock:
+            self._latest.pop(session,None)
+
     def _execute_turn(self,args,options,original):
         model=(self._settings.get('BGE_MODEL') or ORIGINAL_BGE) if original else QWEN_MODEL
         with closing(self._store.fork()) as store:
@@ -233,6 +238,10 @@ class SecretaryService:
                             self._latest[session]=result
         except Exception as exc:
             self._mark_failed(rid)
+            with self._store.lock,self._store.db:
+                self._store.db.execute("""UPDATE display_bubbles SET detail=? WHERE ref=?
+                    AND EXISTS(SELECT 1 FROM turn_requests WHERE request_id=? AND epoch=(
+                        SELECT value FROM meta WHERE key='privacy_epoch'))""",(str(exc),'e:'+rid,rid))
             with self._jobs_lock:
                 tracker=self._progress.get(rid)
                 self._errors[rid]=(epoch,str(exc),self._active.get(rid,''),tracker.snapshot('error') if tracker else {})
@@ -251,6 +260,8 @@ class SecretaryService:
 
     def turn_result(self,session,request_id):
         with self._store.lock:
+            if self._store.session_deleted(session):
+                return None
             self._store.expire()
             epoch=self._store.epoch()
             req=self._store.request_info(request_id)
@@ -304,6 +315,54 @@ class SecretaryService:
                     self._derivations.wake()
             return representations.source(db, revision), representations.version_info(db, revision)
 
+    def reply_sources(self, session, mid, label=None, *, preview_request=None):
+        """Resolve only the physical evidence delivered with this visible reply."""
+        import re
+        with self._store.lock:
+            self._store.expire()
+            db=self._store.db
+            if preview_request is not None:
+                preview=db.execute("""SELECT p.preview,s.ids FROM display_bubbles b
+                    JOIN display_preview_text p USING(request_id) JOIN display_preview_sources s USING(request_id)
+                    WHERE b.session=? AND b.ref=?""",(session,'p:'+preview_request)).fetchone()
+                if not preview or not label:
+                    return []
+                text=preview['preview']
+                delivery={'sent':json.loads(preview['ids'])}
+            else:
+                row=db.execute("""SELECT m.text,coalesce(h.detail,b.detail) AS detail FROM messages m
+                    LEFT JOIN logs.bubble_retrieval b ON b.message_id=m.id LEFT JOIN archived_references h ON h.message_id=m.id
+                    WHERE m.session=? AND m.id=? AND m.role='assistant' AND EXISTS(
+                        SELECT 1 FROM display_bubbles v WHERE v.session=m.session AND (v.message_id=m.id OR v.confirmed=m.id))""",
+                    (session,mid)).fetchone()
+                if not row or not row['detail']:
+                    return []
+                text=row['text']
+                delivery=json.loads(row['detail'])
+            labels=delivery.get('confirmed') or []
+            if label is not None:
+                if not isinstance(label,str) or label not in re.findall(r'\[([MS]\d+(?:@v\d+)?)[ \t]*\]',text):
+                    return []
+                labels=[label]
+            sent=set(delivery.get('sent') or [])
+            mapping=delivery.get('citation_map')
+            result=[]
+            for key in labels:
+                if mapping is not None:
+                    revision=mapping.get(key)
+                elif key.startswith('S'):
+                    revision=-int(key[1:]) if key[1:].isdigit() else None
+                else:
+                    logical,_,version=key[1:].partition('@v')
+                    rows=db.execute('SELECT revision_id,version FROM memory_versions WHERE memory_id=?',(logical,))
+                    matches=[r[0] for r in rows if r[0] in sent and (not version or r[1]==int(version))]
+                    revision=matches[0] if len(matches)==1 else None
+                if revision in sent:
+                    sources=representations.source(db,revision)
+                    if sources:
+                        result.append(dict(label=key,sources=sources))
+            return result
+
     def retry_derivation(self, revision):
         if not self._derivations:
             return False
@@ -353,6 +412,40 @@ class SecretaryService:
     def history(self, session):
         return self.chat_view(session)[0]
 
+    def display_page(self,session,before=None,limit=30,*,since=None):
+        from .transcript import page
+        with self._store.lock:
+            self._store.recover_abandoned(session)
+            db=self._store.db
+            with db:
+                db.execute('BEGIN')
+                bubbles,cursor=page(db,session,before,limit,since=since)
+                active=dict(db.execute("""SELECT request_id,status FROM turn_requests WHERE session=?
+                    AND status IN ('queued','running')""",(session,)))
+                for bubble in bubbles:
+                    ref=bubble.pop('quote_ref',None)
+                    if ref:
+                        quote=db.execute("""SELECT m.text,b.kind,p.preview,p.question,b.detail FROM display_bubbles b
+                            LEFT JOIN messages m ON m.id=b.message_id LEFT JOIN display_preview_text p USING(request_id)
+                            WHERE b.session=? AND b.ref=?""",(session,ref)).fetchone()
+                        if quote:
+                            body=quote['text'] or ('\n\n'.join(filter(None,(quote['preview'],quote['question'])))
+                                                  if quote['kind']=='preview' else quote['detail'])
+                            if body:bubble['quote']=dict(id=ref,s=body)
+                    rid=bubble.get('request')
+                    status=active.get(rid)
+                    if bubble['me'] and status:
+                        bubble['read']=status!='queued'
+                    if status and bubble['id'].startswith('p:'):
+                        with self._jobs_lock:
+                            progress=self._progress.get(rid)
+                            timing=(progress or TurnProgress()).snapshot(status)
+                        total=timing['stage_total']
+                        bubble['followup']=dict(memory=100*(timing['time_fraction'] or 0),
+                            compose=100*timing['stage_index']/max(1,total),index=timing['stage_index'],
+                            total=total,eta=timing['eta_seconds'],open=1)
+                return bubbles,cursor,bool(active)
+
     def _decorate_history(self,session,history):
         for message in history:
             mid=message['id']
@@ -384,18 +477,26 @@ class SecretaryService:
         """Read user/answer pairs and stage information using explicit message IDs."""
         with self._store.lock:
             self._store.expire()
+            if self._store.session_deleted(session):
+                return [],[]
             self._store.recover_abandoned(session)
             with self._store.db:
                 self._store.db.execute('BEGIN')
                 epoch=self._store.epoch()
-                messages={msg['id']:msg for msg in self._store.history(session,40 if details else -1)}
+                messages={m['id']:dict(m) for m in self._store.db.execute("""SELECT id,role,text,created_at
+                    FROM chat_messages WHERE session=? ORDER BY id DESC LIMIT ?""",(session,40 if details else -1))}
                 floor=min(messages,default=0)
                 rows=self._store.db.execute("""SELECT r.request_id,r.status,r.epoch,r.publish_user,q.target_ref,q.epoch AS quote_epoch,
-                    u.id AS user_id,u.usable AS visible,u.created_at AS submitted_at,
-                    CASE WHEN u.usable OR (r.status!='completed' AND r.publish_user AND r.epoch=?)
+                    u.id AS user_id,(u.usable OR h.id IS NOT NULL) AS visible,u.created_at AS submitted_at,
+                    CASE WHEN u.usable OR h.id IS NOT NULL OR (r.status!='completed' AND r.publish_user AND r.epoch=?)
                          THEN u.text END AS user_text,
-                    a.id AS answer_id FROM turn_requests r JOIN messages u ON u.id=r.user_message_id
-                    LEFT JOIN messages a ON a.id=r.answer_message_id AND a.usable=1 LEFT JOIN turn_quotes q ON q.request_id=r.request_id
+                    a.id AS answer_id, coalesce(json_array_length(b.detail,'$.confirmed'),p.confirmed) AS confirmed,
+                    p.preview AS archived_preview,p.question AS archived_question
+                    FROM turn_requests r JOIN messages u ON u.id=r.user_message_id
+                    LEFT JOIN displayed_history h ON h.id=u.id
+                    LEFT JOIN chat_messages a ON a.id=r.answer_message_id LEFT JOIN turn_quotes q ON q.request_id=r.request_id
+                    LEFT JOIN display_preview_text p ON p.request_id=r.request_id
+                    LEFT JOIN logs.bubble_retrieval b ON b.message_id=a.id
                     WHERE r.session=? AND (u.id>=? OR a.id>=? OR r.status IN ('queued','running'))
                     ORDER BY u.id""",(epoch,session,floor,floor)).fetchall()
                 jobs=[]
@@ -413,16 +514,20 @@ class SecretaryService:
                         if mid is None:
                             continue
                         if mid not in messages:
-                            msg=self._store.db.execute('SELECT id,role,text,created_at FROM messages WHERE id=? AND usable=1',(mid,)).fetchone()
+                            msg=self._store.db.execute('SELECT id,role,text,created_at FROM chat_messages WHERE id=?',(mid,)).fetchone()
                             if msg:
                                 messages[mid]=dict(msg)
                         if mid in messages:
                             messages[mid]['request_id']=rid
                     if not row['visible'] and not provisional:
+                        if row['answer_id'] in messages:
+                            messages[row['answer_id']].pop('request_id',None)
                         continue
                     status={'completed':'done','failed':'error'}.get(row['status'],row['status'])
                     _,error,last_stage,stopped_progress=errors.get(rid,(None,'','',{}))
                     experience=self._store.request_experience(session,rid)
+                    if not experience and row['archived_preview']:
+                        experience=dict(preview=row['archived_preview'],clarifying_question=row['archived_question'])
                     quote=(self._store.resolve_quote(session,row['target_ref']) if
                            row['target_ref'] and row['quote_epoch']==epoch and row['epoch']==epoch else None)
                     timing=progress.get(rid,stopped_progress)
@@ -431,7 +536,7 @@ class SecretaryService:
                     jobs.append(dict(request_id=rid,user_id=row['user_id'],answer_id=row['answer_id'],
                                      text=row['user_text'],submitted_at=row['submitted_at'],
                                      quote_ref=quote['id'] if quote else None,quote=quote,
-                                     status=status,stage=active.get(rid,last_stage),error=error,**experience,**timing))
+                                     status=status,confirmed=bool(row['confirmed']),stage=active.get(rid,last_stage),error=error,**experience,**timing))
                 history=[messages[i] for i in sorted(messages)]
                 if details:
                     history=self._decorate_history(session,history)
@@ -490,12 +595,16 @@ class SecretaryService:
     def logs(self, session):
         with self._store.lock:
             self._store.expire()
+            if self._store.session_deleted(session):
+                return {}
             return dict(self._store.db.execute('''SELECT t.id,t.created_at FROM logs.turns t
                 JOIN logs.turn_context c ON c.turn_id=t.id WHERE t.session=? ORDER BY t.id DESC''', (session,)))
 
     def trace(self, session, turn_id):
         with self._store.lock:
             self._store.expire()
+            if self._store.session_deleted(session):
+                return None
             row = self._store.db.execute('''SELECT c.trace FROM logs.turn_context c JOIN logs.turns t
                 ON t.id=c.turn_id WHERE t.session=? AND t.id=?''', (session, turn_id)).fetchone()
             return json.loads(row[0]) if row else None

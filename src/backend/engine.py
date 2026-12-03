@@ -15,6 +15,7 @@ import uuid
 
 from .refinement import replace_read, without_scope
 from .query_plan import parse_plan, execute
+from .models import CONFIRM_RULE, PREVIEW_UPDATE, confirmation_sources
 from .calendar_query import calendar_window, calendar_question, requested_kind
 from .secretary import profile, tasks, apply_after_lookup
 from .models import ANSWER, AnswerCapacityError, answer_output_reserve, clock, forgetting, model_calls, turn_clock, active_request, before_model_use
@@ -1045,7 +1046,7 @@ class Engine:
                                      user_details=user_details,linked_dialogue=linked)
                     if parent_context:
                         provisional['parent_conversation']=parent_context
-                    messages[0]['content']+='\n本轮交流中的初答是待复核的临时建议，不能作为记忆依据。按原问和用户的补充细化终答；初答与已核实证据冲突时自然更正。对已提供的信息不要再追问。父请求仅用于理解本次补充，已经执行的操作不得重复执行。'
+                    messages[0]['content']+='\n'+PREVIEW_UPDATE
                     answer_text+='\n\n本轮交流：'+json.dumps(provisional,ensure_ascii=False)
                     trace['reader_clarifications']=list(user_details)
                     if linked:
@@ -1074,6 +1075,14 @@ class Engine:
                 if verified:
                     self.store.record_reader_evidence(rid,answer_epoch,verified)
                 messages[-1]['content']=answer_text+'\n\n当前时间参照：'+json.dumps(clock(),ensure_ascii=False)+'\n后台操作回执：'+json.dumps(answer_receipts,ensure_ascii=False)
+                confirm_labels=[]
+                if (experience.get('preview') and not experience.get('clarifying_question') and
+                        not any((mutated,receipt_only,unsupported,user_details,linked,notices,topic,confirmation,choices,blocked))
+                        and {i['id'] for i in items}=={q['intent_id'] for q in queries}
+                        and len(answer_receipts)==len(queries) and queries):
+                    confirm_labels=confirmation_sources(answer_receipts)
+                    if confirm_labels:
+                        messages[0]['content']+='\n'+CONFIRM_RULE
                 prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
                 search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in included),
                     budget_omitted=0,k_context=len(evidence),request_tokens_estimated=prompt_cost,
@@ -1112,7 +1121,12 @@ class Engine:
                     answer_metric={'model_ms':0,'usage':{},'skipped':'memory_receipt' if saved_only else 'task_receipt'}
                 elif not mutated:
                     progress('回答助手 · 生成回复')
-                    result, answer_metric = self.client.reply(messages)
+                    result, answer_metric = (self.client.reply(messages,confirmation_preview=experience['preview'])
+                                             if confirm_labels else self.client.reply(messages))
+                preview_decision=answer_metric.get('preview_decision',{})
+                confirmed=bool(confirm_labels and preview_decision.get('decision')=='confirmed')
+                if preview_decision:
+                    trace['preview_decision']=preview_decision
                 if user_details and 'skipped' in answer_metric and not mutated and not all_unsupported:
                     progress('回答助手 · 回应用户补充')
                     extra,answer_metric=self.client.reply(messages)
@@ -1164,6 +1178,12 @@ class Engine:
                         decision.update(in_context=False,exit_reason='answer_skipped')
                 trace['retrieval_trail']=trail
                 delivery=dict(steps=trail,sent=sent_ids,resident_ids=resident_ids)
+                if called:
+                    delivery['citation_map']={json.loads(block)['label']:item['id'] for item,block in evidence}
+                    delivery['citation_map'].update({i['label']:i['version_id'] for i in resident_items})
+                if confirmed:
+                    delivery['confirmed']=preview_decision['sources']
+                    trace['confirmed']=preview_decision['sources']
                 if tiers is not None:
                     actual_tiers=dict(tiers) if called else {'answer_evidence':[],'supporting_context':[]}
                     if resident_ids:

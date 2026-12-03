@@ -19,7 +19,7 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-from . import graph_review, provenance, representations as reps, resident, relation_catalog
+from . import graph_review, provenance, representations as reps, resident, relation_catalog, chat_archive, transcript
 from .calendar_query import KINDS, CERTAINTIES, legacy_time
 from .secretary import SCHEMA, apply_task
 from .communication_scope import turn_only_reason, confirmed_interpretation
@@ -47,6 +47,7 @@ class Store:
             id INTEGER PRIMARY KEY, session TEXT NOT NULL, role TEXT NOT NULL,
             text TEXT NOT NULL, created_at TEXT NOT NULL, usable INTEGER NOT NULL DEFAULT 1);
         CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session,id);
+        CREATE TABLE IF NOT EXISTS empty_sessions(session TEXT PRIMARY KEY,created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS turn_requests(
             request_id TEXT PRIMARY KEY, session TEXT NOT NULL,
             user_message_id INTEGER NOT NULL UNIQUE REFERENCES messages(id),
@@ -102,7 +103,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS logs.turn_context(turn_id INTEGER PRIMARY KEY REFERENCES turns(id), trace TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS logs.turns(
             id INTEGER PRIMARY KEY, session TEXT, created_at TEXT, metrics TEXT NOT NULL);
-        """ + SCHEMA + reps.SCHEMA + graph_review.SCHEMA)
+        """ + SCHEMA + reps.SCHEMA + graph_review.SCHEMA + chat_archive.SCHEMA + transcript.SCHEMA)
         try:
             if 'snapshot_ready' not in {r['name'] for r in self.db.execute('PRAGMA table_info(turn_requests)')}:
                 with self.db:
@@ -114,6 +115,8 @@ class Store:
             resident.install(self.db)
             from . import derive_queue
             derive_queue.install(self.db)
+            chat_archive.recover(self.db)
+            transcript.install(self.db)
         except Exception:
             self.db.close()
             raise
@@ -186,7 +189,7 @@ class Store:
                 # Freeze the questions actually visible when the user submitted this
                 # message. A preview which arrives while decomposition runs is ineligible.
                 self.db.execute("""INSERT INTO turn_question_candidates
-                    SELECT ?,r.request_id FROM turn_requests r JOIN turn_experience e USING(request_id)
+                    SELECT ?,r.request_id FROM turn_requests r JOIN live_experience e USING(request_id)
                     LEFT JOIN messages a ON a.id=r.answer_message_id
                     WHERE r.session=? AND r.user_message_id<? AND r.epoch=? AND e.epoch=r.epoch
                     AND r.publish_user AND length(trim(e.question))>0 AND length(trim(e.preview))>0
@@ -203,7 +206,7 @@ class Store:
     def followup_candidates(self,session,rid):
         rows=self.db.execute("""SELECT p.request_id AS id, u.text AS original_question, e.question
             FROM turn_question_candidates c JOIN turn_requests child ON child.request_id=c.request_id
-            JOIN turn_requests p ON p.request_id=c.parent_id JOIN turn_experience e ON e.request_id=p.request_id
+            JOIN turn_requests p ON p.request_id=c.parent_id JOIN live_experience e ON e.request_id=p.request_id
             JOIN messages u ON u.id=p.user_message_id
             WHERE child.request_id=? AND p.session=? AND child.session=p.session AND child.epoch=p.epoch
             AND child.publish_user AND p.publish_user AND e.epoch=p.epoch AND p.status!='failed'
@@ -255,13 +258,13 @@ class Store:
                  AND r.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')))""",(session,mid)).fetchone()
             return dict(id=ref,s=row['text'],role=row['role'],kind='message') if row else None
         if kind=='p':
-            row=self.db.execute("""SELECT e.preview,e.question FROM turn_experience e
+            row=self.db.execute("""SELECT e.preview,e.question FROM live_experience e
                 JOIN turn_requests r USING(request_id) WHERE r.session=? AND e.request_id=?
                 AND e.epoch=r.epoch AND r.publish_user AND e.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')
                 AND e.preview IS NOT NULL""",(session,key)).fetchone()
             return dict(id=ref,s='\n\n'.join(x for x in row if x),role='assistant',kind='preview') if row else None
         if kind=='c':
-            row=self.db.execute("""SELECT c.text FROM turn_clarifications c
+            row=self.db.execute("""SELECT c.text FROM live_clarifications c
                 JOIN turn_experience e USING(request_id) JOIN turn_requests r USING(request_id)
                 WHERE r.session=? AND c.submission_id=? AND c.followup_id IS NULL AND c.text IS NOT NULL
                 AND r.publish_user AND r.epoch=e.epoch AND e.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",
@@ -294,6 +297,8 @@ class Store:
                 for i,piece in enumerate(pieces,1)]
 
     def _reserve_in_transaction(self,session,request_id,text):
+        if self.session_deleted(session):
+            raise ValueError('该会话已删除，请开启新对话。')
         old = self.request_info(request_id)
         if old:
             original=self.db.execute('SELECT text FROM messages WHERE id=?',(old['user_message_id'],)).fetchone()[0]
@@ -303,6 +308,7 @@ class Store:
         pending=self.pending_changes(session)
         uid=self.db.execute("""INSERT INTO messages(session,role,text,created_at,usable)
             VALUES(?,'user',?,?,0)""",(session,text,now())).lastrowid
+        self.db.execute('DELETE FROM empty_sessions WHERE session=?',(session,))
         self.db.execute("""INSERT INTO turn_requests(request_id,session,user_message_id,status,owner_pid,
             epoch,generation,confirmation_answer_id) VALUES(?,?,?,'queued',?,?,?,?)""",
             (request_id,session,uid,os.getpid(),self.epoch(),self.read_generation(),
@@ -342,18 +348,20 @@ class Store:
             self.db.execute("""INSERT OR REPLACE INTO turn_preview_inputs SELECT request_id,? FROM turn_experience
                 WHERE request_id=? AND epoch=? AND epoch=(SELECT value FROM meta WHERE key='privacy_epoch') AND sealed=0""",
                 (json.dumps(audit),rid,epoch))
+            self.db.execute("""INSERT OR REPLACE INTO display_preview_sources SELECT request_id,json_extract(audit,'$.version_ids'),json_extract(audit,'$.style_ids')
+                FROM turn_preview_inputs WHERE request_id=?""",(rid,))
 
     def request_experience(self,session,rid):
-        row=self.db.execute("""SELECT e.*,p.audit FROM turn_experience e JOIN turn_requests r USING(request_id)
+        row=self.db.execute("""SELECT e.*,p.audit FROM live_experience e JOIN turn_requests r USING(request_id)
             LEFT JOIN turn_preview_inputs p USING(request_id)
             WHERE e.request_id=? AND r.session=? AND e.epoch=r.epoch AND r.publish_user
             AND e.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')""",(rid,session)).fetchone()
         if not row:
             return {}
         clarifications=[dict(c) for c in self.db.execute("""SELECT c.submission_id,c.followup_id,
-            coalesce(c.text,m.text) AS text FROM turn_clarifications c LEFT JOIN turn_requests r
+            coalesce(c.text,m.text) AS text FROM live_clarifications c LEFT JOIN turn_requests r
             ON r.request_id=c.followup_id LEFT JOIN messages m ON m.id=r.user_message_id
-            WHERE c.request_id=? ORDER BY c.rowid""",(rid,))]
+            WHERE c.request_id=? ORDER BY c.ordinal""",(rid,))]
         return dict(experience_enabled=True,preview=row['preview'] or '',clarifying_question=row['question'] or '',
                     parent_id=row['parent_id'],sealed=bool(row['sealed']),clarifications=clarifications,
                     preview_inputs=json.loads(row['audit']) if row['audit'] else None)
@@ -394,7 +402,7 @@ class Store:
         rows=self.db.execute("""SELECT child.request_id,m.text,e.preview,e.question,a.text AS answer,
             proof.verified_ids,details.cited FROM turn_quotes q
             JOIN turn_requests child ON child.request_id=q.request_id JOIN messages m ON m.id=child.user_message_id
-            LEFT JOIN turn_experience e ON e.request_id=child.request_id AND e.epoch=q.epoch
+            LEFT JOIN live_experience e ON e.request_id=child.request_id AND e.epoch=q.epoch
             LEFT JOIN messages a ON a.id=child.answer_message_id AND a.usable
             LEFT JOIN bubble_details details ON details.message_id=a.id
             LEFT JOIN turn_reader_evidence proof ON proof.request_id=child.request_id
@@ -465,7 +473,7 @@ class Store:
             rid=parent['request_id']
             exp=self.request_experience(session,rid)
             if not exp:break
-            previous=self.db.execute("""SELECT c.text AS detail,c.created_at AS stamp FROM turn_clarifications c
+            previous=self.db.execute("""SELECT c.text AS detail,c.created_at AS stamp FROM live_clarifications c
                 WHERE c.request_id=? AND c.followup_id IS NULL AND c.created_at<=?
                 UNION ALL SELECT m.text,m.created_at FROM turn_requests s JOIN messages m ON m.id=s.user_message_id
                 LEFT JOIN turn_experience e ON e.request_id=s.request_id LEFT JOIN turn_quotes q ON q.request_id=s.request_id
@@ -640,10 +648,21 @@ class Store:
     def epoch(self):
         return self.db.execute("SELECT value FROM meta WHERE key='privacy_epoch'").fetchone()[0]
 
-    def bump(self, privacy=False):
+    def bump(self, privacy=False, *, keep_display=False, clear_display=False):
         self.db.execute("UPDATE meta SET value=value+1 WHERE key='revision'")
         self.db.execute("DELETE FROM graph_review")
         if privacy:
+            if not keep_display:
+                self.db.execute('DELETE FROM displayed_history')
+                if clear_display:
+                    transcript.purge(self.db)
+                self.db.execute("DELETE FROM archived_previews WHERE 'p:'||request_id NOT IN (SELECT ref FROM display_bubbles)")
+                self.db.execute("DELETE FROM display_preview_sources WHERE 'p:'||request_id NOT IN (SELECT ref FROM display_bubbles)")
+                self.db.execute("""DELETE FROM archived_references WHERE message_id NOT IN (
+                    SELECT message_id FROM display_bubbles WHERE message_id IS NOT NULL UNION
+                    SELECT confirmed FROM display_bubbles WHERE confirmed IS NOT NULL)""")
+                self.db.execute("""DELETE FROM display_bubbles WHERE kind='user' AND message_id IN(
+                    SELECT user_message_id FROM turn_requests WHERE status!='completed' AND publish_user)""")
             self.db.execute('DELETE FROM turn_experience')
             self.db.execute('DELETE FROM pending_changes')
             self.db.execute("DELETE FROM logs.intent_details")
@@ -715,17 +734,51 @@ class Store:
             ORDER BY m.id""")]
 
     def sessions(self):
-        return [r[0] for r in self.db.execute("SELECT session FROM messages GROUP BY session ORDER BY MAX(id) DESC")]
+        return [r['sid'] for r in self.session_list()]
+
+    def session_deleted(self, session):
+        return self.db.execute('SELECT 1 FROM deleted_sessions WHERE session=?',(session,)).fetchone() is not None
+
+    def delete_session(self,session):
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            self.db.execute('INSERT OR IGNORE INTO deleted_sessions VALUES(?)',(session,))
+            self.db.execute('DELETE FROM display_bubbles WHERE session=?',(session,))
+            self.db.execute('DELETE FROM display_preview_sources WHERE request_id IN (SELECT request_id FROM turn_requests WHERE session=?)',(session,))
+            self.db.execute('DELETE FROM empty_sessions WHERE session=?',(session,))
+            self.db.execute('UPDATE messages SET usable=0 WHERE session=?',(session,))
+            self.db.execute("""UPDATE turn_requests SET status='failed',publish_user=0 WHERE session=?
+                AND status IN ('running','queued')""",(session,))
+            for table in ('archived_previews','turn_experience'):
+                self.db.execute(f'DELETE FROM {table} WHERE request_id IN (SELECT request_id FROM turn_requests WHERE session=?)',(session,))
+            self.db.execute('DELETE FROM pending_changes WHERE session=?',(session,))
+            self.db.execute('DELETE FROM displayed_history WHERE id IN (SELECT id FROM messages WHERE session=?)',(session,))
+            self.db.execute('DELETE FROM archived_references WHERE message_id IN (SELECT id FROM messages WHERE session=?)',(session,))
+            self.db.execute('DELETE FROM logs.turn_context WHERE turn_id IN (SELECT id FROM logs.turns WHERE session=?)',(session,))
+            self.db.execute('DELETE FROM logs.turns WHERE session=?',(session,))
+            self.bump()
+        self._notify()
+
+    def create_session(self,session):
+        with self.lock,self.db:
+            self.db.execute('BEGIN IMMEDIATE')
+            if self.session_deleted(session):
+                raise ValueError('该会话已删除。')
+            self.db.execute("""INSERT OR IGNORE INTO empty_sessions SELECT ?,? WHERE NOT EXISTS
+                (SELECT 1 FROM messages WHERE session=?)""",(session,now(),session))
 
     def session_list(self):
         return [dict(r) for r in self.db.execute("""WITH visible AS (
-            SELECT m.id,m.session,m.role,m.text,row_number() OVER (PARTITION BY m.session
-                ORDER BY CASE WHEN m.role='user' THEN 0 ELSE 1 END,m.id) AS ordinal
-            FROM messages m LEFT JOIN turn_requests r ON r.user_message_id=m.id
-            WHERE m.usable OR (r.publish_user AND r.status IN ('queued','running','failed')
-                AND r.epoch=(SELECT value FROM meta WHERE key='privacy_epoch')))
-            SELECT session AS sid,coalesce(max(CASE WHEN ordinal=1 AND role='user' THEN substr(text,1,13) END),'新对话') AS name
-            FROM visible GROUP BY session ORDER BY max(id) DESC""")]
+            SELECT b.session,b.kind AS role,m.text,b.created_at,row_number() OVER (PARTITION BY b.session
+                ORDER BY CASE WHEN b.kind='user' THEN 0 ELSE 1 END,b.turn_id,b.position) AS ordinal
+            FROM display_bubbles b LEFT JOIN messages m ON m.id=b.message_id)
+            SELECT sid,name FROM (
+              SELECT session AS sid,coalesce(max(CASE WHEN ordinal=1 AND role='user' THEN substr(text,1,13) END),'新对话') AS name,
+                     coalesce(max(CASE WHEN role='user' THEN created_at END),min(created_at)) AS activity
+              FROM visible GROUP BY session
+              UNION ALL SELECT session,'新对话',created_at FROM empty_sessions e
+              WHERE NOT EXISTS(SELECT 1 FROM messages m WHERE m.session=e.session)
+            ) ORDER BY activity DESC,sid""")]
 
     def history(self, session, limit=8):
         rows = self.db.execute(
@@ -794,6 +847,8 @@ class Store:
                     # Hide its other complete messages without extending the user's forgotten span.
                     sources.update(r[0] for r in self.db.execute(
                         'SELECT message_id FROM source_ranges WHERE memory_id=?',(mid,)))
+        if reason!='superseded':
+            transcript.revoke(self.db,ids,sources)
         if sources:
             q = ','.join('?' * len(sources))
             self.db.execute(f"UPDATE messages SET usable=0 WHERE id IN ({q})", tuple(sources))
@@ -1071,6 +1126,9 @@ class Store:
                     raise ValueError('条件核验后记忆已更新')
                 operations = self.validate(memory_ops, confirmation['text'] if confirmation else text,bind_relations=True)
                 mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
+                keep_display=mutating and all(o['action'] not in ('DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
+                if keep_display:
+                    chat_archive.preserve(self.db)
                 if (planning_revision is not None and planning_revision!=self.revision()
                         and (mutating or any(o['action'] in ('PLAN_STATUS','LINK') for o in operations))):
                     raise ValueError('核对后维护目标已变更，请重新确认。')
@@ -1121,6 +1179,8 @@ class Store:
                         (session,'user',text,now(),int(not mutating))).lastrowid
                 elif mutating:
                     self.db.execute('UPDATE messages SET usable=0 WHERE id=?',(source,))
+                if keep_display:
+                    self.db.execute('INSERT OR IGNORE INTO displayed_history VALUES(?)',(source,))
                 if confirmation:
                     source=confirmation['source_id']
                 writes = False
@@ -1189,7 +1249,8 @@ class Store:
                                 raise ValueError('合并修正未能完整保存其事实。')
                     receipts.append(receipt)
                 if writes or mutating:
-                    self.bump(privacy=mutating)
+                    self.bump(privacy=mutating,keep_display=keep_display,
+                              clear_display=any(o['action']=='CLEAR_CONTEXT' for o in operations))
                 if any(o['action']=='PLAN_STATUS' for o in operations):
                     self.db.execute("UPDATE meta SET value=value+1 WHERE key='read_generation'")
                 if request_id:
@@ -1218,6 +1279,12 @@ class Store:
             answer_id=self.db.execute("INSERT INTO messages(session,role,text,created_at) VALUES(?,?,?,?)", (session,'assistant',text,now())).lastrowid
             if request_id:
                 self.db.execute("UPDATE turn_requests SET answer_message_id=?,status='completed',phase='ready' WHERE request_id=?",(answer_id,request_id))
+                if retrieval and retrieval.get('confirmed'):
+                    transcript.confirmed(self.db,request_id,answer_id)
+                if retrieval:
+                    refs={key:retrieval[key] for key in ('sent','confirmed','citation_map') if key in retrieval}
+                    refs['dependencies']=list(dict.fromkeys([*written,*cited]))
+                    self.db.execute('INSERT OR REPLACE INTO archived_references VALUES(?,?)',(answer_id,json.dumps(refs)))
             if choices and not self.db.execute("""SELECT 1 FROM messages WHERE session=? AND role='user' AND id>? LIMIT 1""",(session,user_message)).fetchone():
                 self.db.execute('INSERT OR REPLACE INTO pending_changes VALUES(?,?,?,?)',
                     (session,answer_id,choice_source or user_message,json.dumps(choices,ensure_ascii=False)))

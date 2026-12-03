@@ -4,6 +4,41 @@ let booted = false;
 let privacyGeneration = 0;
 let animation = 0;
 let assistantName = '', connection = 'connecting', previousName = '', needsName = false;
+let proofSequence=0;
+async function showProof(mid,label,previewRequest) {
+  const modal=el('proofDialog'), body=el('proofBody'), seq=++proofSequence;
+  const sid=chats[active].sid, epoch=currentEpoch;
+  el('proofTitle').textContent=label ? label+' · 原文' : '本轮核对的记忆';
+  body.textContent='正在读取…';
+  if(!modal.open)modal.showModal();
+  try {
+    const response=(Number.isSafeInteger(mid) && mid>0) || previewRequest
+      ? await api('settings/reply-sources',{session:sid,epoch,id:mid,label,preview_request:previewRequest}) : {records:[]};
+    if(seq!==proofSequence || !modal.open || sid!==chats[active].sid || epoch!==currentEpoch)return;
+    body.replaceChildren();
+    for(const record of response.records){
+      const title=document.createElement('h3');title.textContent=record.label;body.append(title);
+      for(const source of record.sources){
+        const p=document.createElement('p');p.textContent=source.text || source.quote;body.append(p);
+      }
+    }
+    if(!response.records.length)body.textContent='来源已不可查看。';
+  } catch(error){if(seq===proofSequence && modal.open)body.textContent=error.message}
+}
+el('proofDialog').addEventListener('close',()=>{proofSequence++;el('proofBody').replaceChildren()});
+document.addEventListener('click',event=>{
+  const button=event.target.closest('[data-citation]');
+  if(!button)return;
+  event.stopPropagation();
+  const ref=button.closest('foreignObject')?.dataset.do?.slice(6);
+  showProof(ref?.startsWith('m:')?Number(ref.slice(2)):null,button.dataset.citation,
+    ref?.startsWith('p:')?ref.slice(2):undefined);
+},true);
+document.addEventListener('keydown',event=>{
+  if(event.target.closest('[data-citation]') && ['Enter',' '].includes(event.key)){
+    event.preventDefault();event.stopPropagation();event.target.click();
+  }
+},true);
 
 function updateHero() {
   const name = assistantName || '助手', chat = chats[active];
@@ -97,12 +132,14 @@ function paintHistory() {
 }
 
 function resetPrivateView(epoch) {
+  if(el('proofDialog').open)el('proofDialog').close();
   privacyGeneration++;
   currentEpoch = epoch;
   quoted = expanded = null;
   clearSettings();
   for (const chat of chats) {
     chat.sequence++;
+    chat.before=chat.since=null;
     chat.messages = [];
     chat.draft = '';
     chat.name = '新对话';
@@ -119,7 +156,37 @@ function resetPrivateView(epoch) {
   refresh();
 }
 
+function saveEmptyChat(chat){
+  if(chat.creating || chat.persisted)return;
+  chat.creating=true;
+  chat.writes=api('settings/create-session',{session:chat.sid,epoch:currentEpoch})
+    .then(()=>syncChat(chat)).catch(error=>toast(error.message)).finally(()=>{chat.creating=false});
+}
+
+function newChatAtTop(){
+  const fresh=emptyChat();
+  chats.unshift(fresh);active=0;
+  quoted=expanded=null;el('draft').value='';
+  refresh();toBottom();
+  saveEmptyChat(fresh);
+}
+
+function discardChat(chat){
+  if(!chats.includes(chat))return;
+  const selected=chats[active];
+  chat.sequence++;
+  chats.splice(chats.indexOf(chat),1);
+  if(selected===chat){
+    clearSettings();
+    if(el('proofDialog').open)el('proofDialog').close();
+    if(!el('backdrop').hidden)closeDrawer();
+    newChatAtTop();
+  }else active=chats.indexOf(selected);
+  if(!el('backdrop').hidden)renderChatList();
+}
+
 function acceptState(chat, state) {
+  if(!chats.includes(chat))return;
   if (currentEpoch !== state.epoch) {
     if (currentEpoch !== null && Number(state.epoch) < Number(currentEpoch)) return;
     if (currentEpoch !== null) resetPrivateView(state.epoch);
@@ -131,11 +198,25 @@ function acceptState(chat, state) {
   updateHero();
   if (!assistantName && !state.sessions.length && !state.messages.length) editName(true);
   else if (assistantName && needsName && el('nameDialog').open) el('nameDialog').close();
+  const selected=chats[active];
+  const menuState=()=>JSON.stringify(chats.map(c=>[c.sid,c.name]));
+  const menuBefore=el('backdrop').hidden?null:menuState();
   for (const row of state.sessions) {
     const found = chats.find(item => item.sid === row.sid);
-    if (found) found.name = row.name;
-    else chats.push(emptyChat(row.sid, row.name));
+    if (found) {found.name = row.name;found.persisted=true}
+    else chats.push(Object.assign(emptyChat(row.sid, row.name),{persisted:true}));
   }
+  // Keep optimistic creations/sends in place until the server knows about them.
+  const order=new Map(state.sessions.map((row,i)=>[row.sid,i]));
+  const rank=c=>c.pending.size || !order.has(c.sid)?-1:order.get(c.sid);
+  chats.sort((a,b)=>rank(a)-rank(b));
+  active=chats.indexOf(selected);
+  const visible=new Set(state.sessions.map(row=>row.sid));
+  for(const item of [...chats])if(item.persisted && !visible.has(item.sid))discardChat(item);
+  if(!chats.includes(chat))return;
+  if(menuBefore!==null && !el('backdrop').hidden && menuBefore!==menuState())renderChatList();
+  chat.before=state.before;
+  if(chat===chats[active])el('older').hidden=!chat.before;
   const rows = state.messages;
   for (const item of rows) {
     if (item.me && item.request) {
@@ -209,7 +290,7 @@ function animateClosing(now) {
 async function syncChat(chat) {
   const seq = ++chat.sequence, generation = privacyGeneration;
   try {
-    const result = await api('state?session='+encodeURIComponent(chat.sid));
+    const result = await api('state?session='+encodeURIComponent(chat.sid)+(chat.since?'&since='+chat.since:''));
     if (generation === privacyGeneration && seq === chat.sequence) acceptState(chat, result);
   } catch (error) {
     if(seq!==chat.sequence || generation!==privacyGeneration || chat!==chats[active])return;
@@ -221,6 +302,21 @@ async function syncChat(chat) {
   }
   chat.offline = false;
 }
+
+el('older').onclick=async()=>{
+  const chat=chats[active],generation=privacyGeneration,button=el('older'),scroll=el('scroll');
+  if(!chat.before || button.disabled)return;
+  button.disabled=true;
+  try{
+    const page=await api('state?session='+encodeURIComponent(chat.sid)+'&before='+chat.before);
+    if(chat!==chats[active] || generation!==privacyGeneration || page.epoch!==currentEpoch)return;
+    if(!page.messages.length){chat.before=null;button.hidden=true;return}
+    const top=scroll.scrollTop,height=scroll.scrollHeight;
+    chat.since=page.messages[0].turn;
+    await syncChat(chat);
+    if(chat===chats[active] && generation===privacyGeneration)scroll.scrollTop=top+scroll.scrollHeight-height;
+  }catch(error){toast(error.message)}finally{button.disabled=false}
+};
 
 function send() {
   const s = el('draft').value.trim();
@@ -236,6 +332,7 @@ function send() {
   const bubble = {id:'local:'+id, request:id, me:true, s, quote, pending:true,
     t:new Date().toLocaleTimeString('zh-CN',{hour:'2-digit',minute:'2-digit'})};
   if (!chat.messages.length) chat.name = Array.from(s).slice(0,13).join('');
+  chats.splice(active,1);chats.unshift(chat);active=0;
   chat.pending.set(id, bubble);
   chat.messages.push(bubble);
   quoted = null;

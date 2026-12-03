@@ -2,7 +2,7 @@
 from contextlib import contextmanager
 from http.client import HTTPConnection
 import json
-from threading import RLock, Thread
+from threading import Lock, RLock, Thread
 from tempfile import TemporaryDirectory
 from pathlib import Path
 import unittest
@@ -29,6 +29,41 @@ def local_api(service):
 
 
 class DesktopHTMLTests(unittest.TestCase):
+    def test_update_keeps_display_context_separate_and_delete_preserves_memory(self):
+        with TemporaryDirectory() as temp:
+            service=SecretaryService.__new__(SecretaryService)
+            store=service._store=Store(Path(temp)/'test.sqlite')
+            service._jobs_lock=Lock()
+            service._active,service._progress,service._errors,service._latest={},{},{},{}
+            try:
+                first='以后说话口语一点'
+                op=dict(action='ADD',kind='semantic',slot='style.language',text=first,quote=first,style=first)
+                receipts,_=store.commit('old',first,[op])
+                old=receipts[-1]['id']
+                store.add_answer('old','我记下了。',[],[],None)
+                change='以后简洁一点'
+                req=store.reserve_request('edit','r',change)
+                store.claim_request('r')
+                updated,_=store.commit('edit',change,[dict(op,action='UPDATE',target_id=old,
+                    text=change,quote=change,style=change)],request_id='r',source_message=req['user_message_id'])
+                mid=updated[-1]['id']
+                store.add_answer('edit','已更新。',[mid],[],req['user_message_id'],request_id='r')
+                self.assertEqual([m['s'] for m in dialogue(*service.chat_view('old',details=False))],[first,'我记下了。'])
+                self.assertEqual([m['s'] for m in dialogue(*service.chat_view('edit',details=False))],[change,'已更新。'])
+                self.assertFalse(store.planning_history('old'))
+                store.reserve_request('edit','late','再问一句')
+                service.delete_session('edit')
+                self.assertEqual(service.chat_view('edit'),([],[]))
+                self.assertEqual(store.request_info('late')['status'],'failed')
+                self.assertEqual(store.planning_history('edit'),[])
+                self.assertEqual([r['id'] for r in store.memories()],[mid])
+                with self.assertRaises(ValueError):
+                    store.reserve_request('edit','later','再问')
+                store.forget(mid)
+                self.assertEqual(service.history('old'),[])
+            finally:
+                store.close()
+
     def test_settings_and_chat_share_current_assistant_identity(self):
         with TemporaryDirectory() as temp:
             service=SecretaryService.__new__(SecretaryService)

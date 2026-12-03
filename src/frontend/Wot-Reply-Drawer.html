@@ -28,6 +28,10 @@ body.night{color-scheme:dark}
 #nameDialog button[type=submit]{background:var(--send);color:var(--onSend)}
 #nameError{color:var(--ink);margin:8px 0}
 #drawer h1{overflow-wrap:anywhere}
+#chatList .session-row{display:grid;grid-template-columns:minmax(0,1fr) 40px;align-items:center}
+#chatList .session-row+.session-row{border-top:1px solid var(--line)}
+#chatList .session-more{text-align:center;border:0;font-size:20px}
+#chatList .session-delete{grid-column:1/-1;text-align:right;color:var(--ink);padding-right:10px}
 #hero::after{content:"";position:absolute;top:100%;inset-inline:0;height:26px;pointer-events:none;background:linear-gradient(to bottom,var(--bg) 0%,color-mix(in srgb,var(--bg) 68%,transparent) 32%,transparent 100%)}
 </style><link rel="stylesheet" href="/avatar.css"><link rel="stylesheet" href="/bubble-markdown.css">
 <body>
@@ -47,7 +51,7 @@ body.night{color-scheme:dark}
   </div>
   <button type="button" id="importPhoto" class="small">导入静态图片</button>
  </section>
- <section id="scroll" aria-label="聊天记录"><div id="history"></div></section>
+ <section id="scroll" aria-label="聊天记录"><button id="older" class="small" hidden>查看更早消息</button><div id="history"></div></section>
  <div id="quoteBar" hidden><span id="quoteText"></span><button class="small" id="cancelQuote" aria-label="取消引用">×</button></div>
  <div id="footer"><div id="footArt"></div><textarea id="draft" aria-label="消息" rows="1"></textarea></div>
  <div id="backdrop" hidden><aside id="drawer" role="dialog" aria-modal="true" aria-labelledby="settingsName">
@@ -57,6 +61,7 @@ body.night{color-scheme:dark}
   <h2>会话</h2><div class="block" id="chatList"></div>
   <div id="businessSettings"></div>
  </aside></div>
+ <dialog id="proofDialog" aria-labelledby="proofTitle"><header><h2 id="proofTitle">记忆原文</h2><button class="small" onclick="this.closest('dialog').close()">关闭</button></header><section id="proofBody" aria-live="polite"></section></dialog>
  <dialog id="nameDialog" aria-labelledby="nameTitle"><form id="nameForm">
   <h2 id="nameTitle">给助手起个名字</h2><input id="nameInput" aria-label="助手名字" maxlength="32" required autocomplete="off">
   <p id="nameError" role="alert" hidden></p><footer><button type="button" id="cancelName" class="small">取消</button><button id="saveName" class="small" type="submit">保存</button></footer>
@@ -131,6 +136,7 @@ function thread(p,msgs,expanded=null,receipts=true){
     out+=action('reply:'+m.id,'引用这条消息',bubble);
     if(md)out+=`<foreignObject x="${x+17}" y="${y+10+quoteHeight}" width="${w-34}" height="${md.height}" data-do="reply:${esc(m.id)}"><div xmlns="http://www.w3.org/1999/xhtml" class="wot-markdown">${md.html}</div></foreignObject>`;
     y+=h;
+    if(m.confirmed){out+=action('confirmed:'+m.confirmed,'查看本轮核对的记忆',hit(x,y,87,28)+txt(x+4,y+20,'✓ 已确认',13,p.sub));y+=27}
     if(m.me&&receipts&&!m.pending&&m.read!==false){out+=icon('read',322,y+10,14,p.accent)+txt(342,y+22,'已读  '+m.t,11,p.sub);y+=27}
     if(task){
       const clip='reply-drawer-'+Array.from(m.id,c=>c.codePointAt(0).toString(16)).join('-');
@@ -159,6 +165,7 @@ let chats=[],active=0,toastTimer=null;
 const msgs=()=>chats[active].messages;
 function resize(){el('stage').style.setProperty('--scale',Math.min(innerWidth/432,innerHeight/768))}
 function renderHistory(){
+ el('older').hidden=!chats[active]?.before;
  const p=palettes[mode];
  bubbleMarkdown.prepare(msgs());
  const sc=thread(p,msgs(),expanded,receipts);
@@ -180,13 +187,38 @@ function toast(s){el('toast').textContent=s;el('toast').hidden=false;clearTimeou
 function toBottom(){el('scroll').scrollTop=el('scroll').scrollHeight}
 function theme(v){mode=v;storage.write('theme',v);refresh()}
 function closeDrawer(){clearSettings();el('backdrop').hidden=true;el('drawer').removeAttribute('open');if(lastFocus?.isConnected)lastFocus.focus();else el('hero').querySelector('[data-do="menu"]').focus()}
-function openDrawer(){lastFocus=document.activeElement;el('backdrop').hidden=false;const list=el('chatList');list.replaceChildren();
- chats.forEach((chat,i)=>{const b=document.createElement('button');b.textContent=chat.name;b.setAttribute('aria-current',String(i===active));b.onclick=()=>{switchTo(i);closeDrawer()};list.append(b)});el('close').focus();loadSettings(chats[active].sid,currentEpoch)}
+function renderChatList(){
+ const list=el('chatList');list.replaceChildren();
+ for(const chat of chats){
+   const row=document.createElement('div');row.className='session-row';
+   const entry=document.createElement('button');entry.textContent=chat.name;
+   entry.setAttribute('aria-current',String(chat===chats[active]));
+   entry.onclick=()=>{switchTo(chats.indexOf(chat));closeDrawer()};
+   const more=document.createElement('button');more.textContent='⋯';more.className='session-more';
+   more.setAttribute('aria-label',chat.name+'的会话操作');more.setAttribute('aria-expanded','false');
+   const remove=document.createElement('button');remove.textContent='删除会话';remove.className='session-delete';remove.hidden=true;
+   more.onclick=()=>{remove.hidden=!remove.hidden;more.setAttribute('aria-expanded',String(!remove.hidden))};
+   remove.onclick=async()=>{
+     if(!confirm('删除「'+chat.name+'」的聊天记录？已保存的记忆和日程会保留。'))return;
+     remove.disabled=true;
+     try{await api('settings/delete-session',{session:chat.sid,epoch:currentEpoch});discardChat(chat)}
+     catch(error){toast(error.message);remove.disabled=false}
+   };
+   row.append(entry,more,remove);list.append(row);
+ }
+}
+function openDrawer(){lastFocus=document.activeElement;el('backdrop').hidden=false;renderChatList();
+ el('close').focus();loadSettings(chats[active].sid,currentEpoch)}
 function switchTo(i){chats[active].draft=el('draft').value;active=i;el('draft').value=chats[i].draft;quoted=null;expanded=null;refresh();toBottom();syncChat(chats[active])}
 function dispatch(a){
  const [kind,...parts]=a.split(':');const id=parts.join(':');
+ if(kind==='confirmed'){showProof(Number(id));return}
  if(kind==='menu')openDrawer();if(kind==='theme')theme(mode==='light'?'dark':'light');if(kind==='avatar')avatarMenu.toggle();if(kind==='send')send();
- if(kind==='new'){if(msgs().length){chats.push(emptyChat());switchTo(chats.length-1)}el('draft').focus()}
+ if(kind==='new' && booted){if(msgs().length || active!==0){
+   chats[active].draft=el('draft').value;newChatAtTop();
+ }else{
+   saveEmptyChat(chats[active]);
+ }el('draft').focus()}
  if(kind==='reply'){let m=msgs().find(v=>v.id===id);if(m){quoted={id,who:m.me?'我':assistantName||'助手',s:bubbleMarkdown.excerpt(m).replace(/\n/g,' ')};refresh();el('draft').focus()}}
  if(kind==='progress'){expanded=expanded===id?null:id;refresh();if(expanded)el('history').querySelector('[data-do="'+CSS.escape('progress:'+id)+'"]').scrollIntoView({block:'nearest'})}
 }

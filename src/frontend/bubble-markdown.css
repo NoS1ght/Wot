@@ -28,6 +28,14 @@
 .wot-markdown .memory-citation {font-size:.76em;line-height:0;vertical-align:super;
   margin-inline-start:.12em;white-space:nowrap;color:#61686c}
 .night .wot-markdown .memory-citation {color:#b5bdc1}
+.memory-citation button{font:inherit;color:inherit;background:transparent;padding:0}
+.memory-citation button:hover{text-decoration:underline}
+#proofDialog{width:min(390px,92vw);max-height:75vh;border:1px solid var(--line);border-radius:18px;
+  background:var(--surface);color:var(--ink);padding:20px;overflow:auto}
+#proofDialog::backdrop{background:#04182388}
+#proofDialog header{display:flex;align-items:center;justify-content:space-between;gap:16px}
+#proofDialog h2{font-size:19px;margin:0}
+#proofDialog p{white-space:pre-wrap;overflow-wrap:anywhere}
 .wot-markdown table {width:100%;table-layout:fixed;border-collapse:collapse}
 .wot-markdown :is(th,td) {padding:.25em;border:1px solid var(--rail);text-align:start}
 .wot-markdown hr {border:0;border-top:1px solid var(--rail)}

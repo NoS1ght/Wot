@@ -60,7 +60,9 @@ def dialogue(history, jobs):
                                          eta=job.get('eta_seconds'), index=job.get('stage_index') or 0,
                                          total=job.get('stage_total') or 0, open=1)
             items.append(first)
-        if aid in by_id:
+        if aid in by_id and initial and job.get('confirmed'):
+            first['confirmed']=aid
+        elif aid in by_id:
             final = by_id[aid]
             items.append(dict(id=f'm:{aid}', request=rid, me=False, s=final['text'],
                               replyTo=user_ref, after=f'p:{rid}', t=display_time(final['created_at'])))
@@ -114,10 +116,16 @@ class WotHandler(BaseHTTPRequestHandler):
                 epoch = service.epoch()
                 sessions = service.session_list()
                 sid = parse_qs(url.query).get('session', [''])[0] or (sessions[0]['sid'] if sessions else '')
-                history, jobs = service.chat_view(sid, details=False) if sid else ([], [])
-                payload = dict(epoch=epoch, sessions=sessions, session=sid, messages=dialogue(history,jobs),
-                               assistant_name=service.assistant_name(),
-                               busy=any(j['status'] in ('running','queued') for j in jobs))
+                params=parse_qs(url.query)
+                cursors=[params.get(k,['0'])[0] for k in ('before','since')]
+                if not all(s.isascii() and s.isdecimal() and len(s)<=19 and int(s)<2**63 for s in cursors):
+                    return self.respond(400,{'error':'历史分页位置无效。'})
+                before,since=map(int,cursors)
+                bubbles,cursor,busy=service.display_page(sid,before,since=since) if sid else ([],None,False)
+                for bubble in bubbles:
+                    bubble['t']=display_time(bubble.pop('stamp'))
+                payload = dict(epoch=epoch, sessions=sessions, session=sid, messages=bubbles,
+                               assistant_name=service.assistant_name(),before=cursor,busy=busy)
             self.respond(200, payload)
         except (BrokenPipeError, ConnectionResetError):
             pass
@@ -160,9 +168,9 @@ class WotHandler(BaseHTTPRequestHandler):
     def submit(self, data):
         opts = data.get('options') or {}
         sid = data['session']
-        _, jobs = self.service.chat_view(sid, details=False)
-        latest = next((j for j in reversed(jobs) if j['status']=='done'), None)
-        previous = self.service.turn_result(sid, latest['request_id']) if latest else None
+        latest=self.service._store.db.execute("""SELECT request_id FROM turn_requests WHERE session=?
+            AND status='completed' AND publish_user ORDER BY user_message_id DESC LIMIT 1""",(sid,)).fetchone()
+        previous = self.service.turn_result(sid, latest[0]) if latest else None
         since, until = (date.fromisoformat(opts[k]) if opts.get(k) else None for k in ('start','end'))
         if since and until and since > until:
             raise ValueError('开始日期不能晚于结束日期。')

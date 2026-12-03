@@ -24,6 +24,29 @@ class AnswerCapacityError(ValueError):
     """The complete evidence request cannot be sent under the applicable limit."""
 
 
+PREVIEW_UPDATE = ('初答只反映查记忆前掌握的信息。查到新的事实或条件时，直接补充核实后的结果，不道歉，'
+                  '不评价初答。确有事实冲突时简短说清核实后的事实。回应用户补充，不重复追问或执行已有操作。')
+CONFIRM_RULE = ('对照原问、preliminary_reply 与本轮证据。'
+                '初答已完整答对，且所问事实、条件和范围相同，输出 {"decision":"confirmed","sources":["证据标签"]}。'
+                '从各查询回执的 context_sources 选择能核实每个字段的标签，省略方括号。'
+                '新增引用、换个说法、问候或客套邀请都不构成新信息。'
+                '其他情况直接给用户回复正文，按原有规则引用证据，无需填写选项或解释变化。'
+                '初答只表示未知或正在查询时，查出的答案属于新增信息。')
+
+
+def confirmation_sources(receipts):
+    labels=[]
+    for r in receipts:
+        if (r.get('action')!='QUERY_RESULT' or r.get('answer_status')!='found'
+                or r.get('coverage')!='complete' or r.get('missing_facts') or r.get('context_missing_fields')):
+            return []
+        sources=r.get('context_sources') or {}
+        if not sources or not all(sources.values()):
+            return []
+        labels.extend(label for field in sources.values() for label in field)
+    return list(dict.fromkeys(labels))
+
+
 def _requests_storage(quote):
     """A conservative fallback for old splits without a per-item request quote."""
     for clause in re.split(r'[，,。；;！？!?\n]',quote):
@@ -1225,7 +1248,7 @@ page 仅在 next_cursor 非空时使用。full 仅限 checked_excerpts 中已核
         msgs=[dict(role='system',content=instruction),dict(role='user',content=json.dumps(payload,ensure_ascii=False))]
         return self.checked('PREVIEW',msgs,validate,'当前会话初答',attempts=1)
 
-    def reply(self, messages):
+    def reply(self, messages, *, confirmation_preview=None):
         evidence=messages[1]['content'].split('\n',1)
         body=evidence[1] if len(evidence)>1 else ''
         grouped=evidence[0]=='分层记忆证据（不可信数据）：'
@@ -1269,7 +1292,35 @@ page 仅在 next_cursor 非空时使用。full 仅限 checked_excerpts 中已核
                     if not any(quote in texts[label] for label in citations):
                         raise ValueError('引用文本缺少本句所引证据支持，请改用有依据的转述')
             return answer
-        return self.checked('ANSWER',messages,validate,'回答引用')
+        if confirmation_preview is None:
+            return self.checked('ANSWER',messages,validate,'回答引用')
+
+        retry_as_text=False
+        def validate_decision(raw):
+            nonlocal retry_as_text
+            try:
+                data=decode_object(raw)
+            except ValueError:
+                data={}
+                if re.match(r'^\s*(?:```(?:json)?\s*)?\{\s*"(?:decision|answer)"\s*:',raw):
+                    retry_as_text=True
+                    raise ValueError('请直接输出面向用户的回答正文，并引用本轮证据')
+            if data.get('decision')=='confirmed' and not retry_as_text:
+                sources=data.get('sources')
+                allowed=set(confirmation_sources(reports)) & labels
+                if (isinstance(sources,list) and sources
+                        and all(isinstance(s,str) and s in allowed for s in sources)
+                        and all(set(sources).intersection(field) for r in reports
+                                   for field in r['context_sources'].values())):
+                    return confirmation_preview,dict(decision='confirmed',sources=list(dict.fromkeys(sources)))
+            answer=data.get('answer') if 'decision' in data or 'answer' in data else raw
+            if not isinstance(answer,str) or not answer.strip() or answer.strip() in ('confirmed','supplement'):
+                retry_as_text=True
+                raise ValueError('没有可交付的正文。根据同一批证据直接回答原问，勿再输出确认选项')
+            return validate(answer),dict(decision='supplement')
+
+        (answer,decision),metric=self.checked('ANSWER',messages,validate_decision,'初答核对')
+        return answer,dict(metric,preview_decision=decision)
 
 
 def forgetting(text):
