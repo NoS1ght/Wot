@@ -239,6 +239,14 @@
     return card;
   }
   function memories(body, data, actions) {
+    if(data.unfinished?.length){
+      const pending=details('本会话未完成的写入（'+data.unfinished.length+'）');
+      for(const job of data.unfinished){
+        const state=job.state==='compare'?'等待核对原记录':job.state==='review'?'需确认':job.state==='draft'?'待处理':'等待重试';
+        pending.append(node('p',state+' · '+job.quotes.join('；')));
+      }
+      body.append(pending);
+    }
     const report = details('空闲整理报告');
     for (const [person, dates] of data.report) {
       report.append(node('p', '与'+person+'有 '+dates.length+' 天的共同活动记录，关系待确认。'),

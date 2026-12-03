@@ -124,7 +124,7 @@ def migrate(db):
                 if f['offset'] in starts and f['offset'] != starts[0]:
                     starts = [f['offset']]
                 ref = reference(db,message,raw,quote,starts)
-                db.execute('INSERT INTO fact_entries VALUES(?,?,?,?,?,?,?)',
+                db.execute('INSERT INTO fact_entries(revision_id,subject,relation,object,ref_id,qualifiers,origin) VALUES(?,?,?,?,?,?,?)',
                            (f['revision_id'],f['subject'],f['relation'],f['object'],ref,f['qualifiers'],'core'))
         if 'plan_status' in legacy:
             for mid,msg,status,quote in db.execute('SELECT memory_id,message_id,status,quote FROM plan_status'):

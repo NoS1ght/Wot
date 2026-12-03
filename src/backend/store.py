@@ -19,7 +19,7 @@ def digest(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-from . import graph_review, provenance, representations as reps, resident, relation_catalog, chat_archive, transcript
+from . import graph_review, provenance, representations as reps, resident, relation_catalog, chat_archive, transcript, write_jobs
 from .calendar_query import KINDS, CERTAINTIES, legacy_time
 from .secretary import SCHEMA, apply_task
 from .communication_scope import turn_only_reason, confirmed_interpretation
@@ -103,7 +103,7 @@ class Store:
         CREATE TABLE IF NOT EXISTS logs.turn_context(turn_id INTEGER PRIMARY KEY REFERENCES turns(id), trace TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS logs.turns(
             id INTEGER PRIMARY KEY, session TEXT, created_at TEXT, metrics TEXT NOT NULL);
-        """ + SCHEMA + reps.SCHEMA + graph_review.SCHEMA + chat_archive.SCHEMA + transcript.SCHEMA)
+        """ + SCHEMA + reps.SCHEMA + graph_review.SCHEMA + chat_archive.SCHEMA + transcript.SCHEMA + write_jobs.SCHEMA)
         try:
             if 'snapshot_ready' not in {r['name'] for r in self.db.execute('PRAGMA table_info(turn_requests)')}:
                 with self.db:
@@ -570,15 +570,22 @@ class Store:
             self.db.execute("UPDATE turn_requests SET phase=? WHERE request_id=? AND status='running'",(phase,request_id))
         self._notify()
 
-    def wait_for_prior_effects(self, request_id, progress=None):
+    def wait_for_prior_effects(self, request_id, progress=None, *, resources=()):
         current=self.request_info(request_id)
+        if resources:
+            with self.lock,self.db:
+                self.db.executemany('INSERT OR IGNORE INTO turn_write_scopes VALUES(?,?)',
+                                    [(request_id,key) for key in resources])
         notified=False
         while True:
             self.guard_request(request_id)
             with self.lock:
-                blocked=self.db.execute("""SELECT 1 FROM turn_requests WHERE session=? AND user_message_id<?
-                    AND status IN ('queued','running') AND phase NOT IN ('readonly','ready') LIMIT 1""",
-                    (current['session'],current['user_message_id'])).fetchone()
+                blocked=self.db.execute("""SELECT 1 FROM turn_requests r WHERE session=? AND user_message_id<?
+                    AND status IN ('queued','running') AND phase NOT IN ('readonly','ready') AND
+                    (?=0 OR NOT EXISTS(SELECT 1 FROM turn_write_scopes s WHERE s.request_id=r.request_id)
+                    OR EXISTS(SELECT 1 FROM turn_write_scopes s JOIN turn_write_scopes mine USING(resource)
+                              WHERE s.request_id=r.request_id AND mine.request_id=?)) LIMIT 1""",
+                    (current['session'],current['user_message_id'],len(resources),request_id)).fetchone()
             if not blocked:
                 with self.lock,self.db:
                     self.db.execute('BEGIN IMMEDIATE')
@@ -608,6 +615,8 @@ class Store:
             timer.start()
 
     def close(self):
+        recovery=getattr(self,'_write_recovery',None)
+        if recovery:recovery.close()
         with self.lock:
             worker = getattr(self, '_derivation_worker', None)
             if worker:
@@ -653,6 +662,7 @@ class Store:
         self.db.execute("DELETE FROM graph_review")
         if privacy:
             if not keep_display:
+                self.db.execute('DELETE FROM memory_write_jobs')
                 self.db.execute('DELETE FROM displayed_history')
                 if clear_display:
                     transcript.purge(self.db)
@@ -743,6 +753,7 @@ class Store:
         with self.lock,self.db:
             self.db.execute('BEGIN IMMEDIATE')
             self.db.execute('INSERT OR IGNORE INTO deleted_sessions VALUES(?)',(session,))
+            self.db.execute('DELETE FROM memory_write_jobs WHERE session=?',(session,))
             self.db.execute('DELETE FROM display_bubbles WHERE session=?',(session,))
             self.db.execute('DELETE FROM display_preview_sources WHERE request_id IN (SELECT request_id FROM turn_requests WHERE session=?)',(session,))
             self.db.execute('DELETE FROM empty_sessions WHERE session=?',(session,))
@@ -929,6 +940,16 @@ class Store:
                 if keys and old['status'] == 'ready':
                     if (same_text or cross_summary) and keys == {reps.fact_key(f) for f in old['facts']}:
                         return mid, None
+                    # A replay of the exact same dated episode may refine a legacy model's
+                    # predicate wording. Keep both sourced representations on the same event.
+                    if (same_text and op['kind']=='episode' and op['event_start']
+                            and self._same_source_wording(mid,op['quote'],source_text)):
+                        original=reps.load_representations(self.db,[mid],core_only=True)[mid]['facts']
+                        def witnesses(facts):
+                            return sorted((f['quote'],reps.fact_key(dict(f,relation=''))) for f in facts)
+                        if (all(source_text.count(f['quote'])==1 for f in incoming)
+                                and witnesses(incoming)==witnesses(original)):
+                            return mid,None
                 elif same_text and self._same_source_wording(mid, op['quote'], source_text):
                     # Legacy entries have no complete fact set; require the same source wording.
                     return mid, None
@@ -946,7 +967,7 @@ class Store:
         with self.lock:
             return scope(self.db,candidate_ids)
 
-    def validate(self, operations, user_text, *, bind_relations=False):
+    def validate(self, operations, user_text, *, bind_relations=False,allow_replace=True):
         if not isinstance(operations, list) or len(operations) > 1000:
             raise ValueError("operations 必须是数组，且不能超过 1000 项。")
         active = {r['id']: r for r in self.memories()}
@@ -995,6 +1016,14 @@ class Store:
                 item['intent_id']=op['intent_id']
             if action != 'ADD':
                 target = op.get('target_id')
+                if action=='UPDATE' and type(target) is int and target in touched:
+                    prev=next((r for r in clean if r['action']=='UPDATE' and r.get('target_id')==target),None)
+                    next_op=self.validate([op],user_text,bind_relations=bind_relations)[0]
+                    if prev is not None and not write_jobs.conflicts(prev,next_op) and not prev.get('style_sources') and not next_op.get('style_sources'):
+                        prev['_update_sources']=list(dict.fromkeys([*prev.get('_update_sources',[prev['quote']]),next_op['quote']]))
+                        prev['facts']=[*(prev.get('facts') or []),*(next_op.get('facts') or [])]
+                        prev['search_terms']=list(dict.fromkeys([*prev['search_terms'],*next_op['search_terms']]))
+                        continue
                 historical_delete=action=='DELETE' and type(target) is int and self.db.execute(
                     'SELECT 1 FROM readable_revisions WHERE id=?',(target,)).fetchone()
                 if type(target) is not int or (target not in active and not historical_delete) or target in touched:
@@ -1081,12 +1110,14 @@ class Store:
                             for k in ('subject','relation','object','quote')) and fact['quote'] in user_text
                             and confirmed_interpretation(fact,user_text)):
                         _,name = relation_catalog.resolve(self.db,fact['relation'],fact,write=True,previous=previous)
-                        fact=dict(fact,relation=name)
+                        fact=dict(fact,relation=name,original_relation=fact['relation'])
                     canonical.append(fact)
                 item['facts']=canonical
             if action == 'ADD' and slot:
                 _, conflict = self._match_add(item, self._fingerprint(item), user_text)
                 if conflict is not None:
+                    if not allow_replace:
+                        raise ValueError('新增内容与已有属性冲突，需要确认后修改')
                     if conflict in touched:
                         raise ValueError('本轮对同一属性给出了多种修改。')
                     touched.add(conflict)
@@ -1110,7 +1141,7 @@ class Store:
             return dict(row,choices=json.loads(row['choices']))
 
     def commit(self, session, text, operations, *, independent_tasks=False, confirmation=None, source_message=None,
-               expected_revision=None, request_id=None, planning_revision=None):
+               expected_revision=None, request_id=None, planning_revision=None,write_job=None):
         with self.lock:
             if not isinstance(operations,list) or len(operations)>1000:
                 raise ValueError('操作列表无效。')
@@ -1121,10 +1152,28 @@ class Store:
             receipts = []
             with self.db:
                 self.db.execute('BEGIN IMMEDIATE')
+                if write_job:
+                    job=self.db.execute('SELECT * FROM memory_write_jobs WHERE job_key=?',(write_job,)).fetchone()
+                    if not job or self.session_deleted(session) or job['source_id']!=source_message or job['session']!=session:
+                        raise ValueError('写入任务已失效')
+                    if job['state']=='done':
+                        receipt=json.loads(job['receipt'])
+                        return receipt['actions'],receipt['mutated']
+                    if job['state']!='pending' or self.epoch()!=job['epoch']:
+                        raise ValueError('操作需要重新核对')
+                    payload=json.loads(job['payload'])
+                    if 'guard_revision' in payload and self.revision()!=payload['guard_revision']:
+                        raise ValueError('前置查询依据已变化，需要重新核验')
+                    if payload['operations']!=operations or payload['checks']!=write_jobs.stamps(self.db,operations):
+                        raise ValueError('操作目标已变更，请重新确认')
                 self.guard_request(request_id,inside_transaction=True)
                 if expected_revision is not None and self.revision()!=expected_revision:
                     raise ValueError('条件核验后记忆已更新')
-                operations = self.validate(memory_ops, confirmation['text'] if confirmation else text,bind_relations=True)
+                operations = self.validate(memory_ops, confirmation['text'] if confirmation else text,bind_relations=True,
+                                           allow_replace=not write_job)
+                if write_job and any(write_jobs.conflicts(left,right)
+                                     for i,left in enumerate(operations) for right in operations[i+1:]):
+                    raise ValueError('规范化后出现互不兼容的写入，需要确认')
                 mutating = any(o['action'] in ('UPDATE','DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
                 keep_display=mutating and all(o['action'] not in ('DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
                 if keep_display:
@@ -1151,7 +1200,7 @@ class Store:
                 if request_id:
                     self.db.execute('''DELETE FROM pending_changes WHERE session=? AND answer_id=(
                         SELECT confirmation_answer_id FROM turn_requests WHERE request_id=?)''',(session,request_id))
-                else:
+                elif not write_job:
                     self.db.execute('DELETE FROM pending_changes WHERE session=?',(session,))
                 for task in task_ops:
                     try:
@@ -1196,7 +1245,11 @@ class Store:
                     target = op['target_id']
                     logical = reps.version_info(self.db,target)['memory_id']
                     ref, _ = provenance.link(self.db, target, source, op['quote'])
-                    self.db.execute('INSERT INTO plan_status_entries VALUES(?,?,?,?)',(logical,source,op['status'],ref))
+                    existing=self.db.execute('SELECT status FROM plan_status_entries WHERE memory_id=? AND message_id=?',
+                                             (logical,source)).fetchone()
+                    if existing and existing[0]!=op['status']:
+                        raise ValueError('同一来源给出了冲突的计划状态')
+                    self.db.execute('INSERT OR IGNORE INTO plan_status_entries VALUES(?,?,?,?)',(logical,source,op['status'],ref))
                     if op['status']=='cancelled':
                         self.db.execute("UPDATE tasks SET status='cancelled' WHERE status='pending' AND id IN (SELECT task_id FROM reminder_plans WHERE memory_id=?)",(logical,))
                     receipts.append(dict(action='PLAN_STATUS',id=target,status=op['status']))
@@ -1215,11 +1268,14 @@ class Store:
                             VALUES(?,?,?,?,?,?,?,?,?,?)""", (op['kind'],op['text'],op['slot'],op['state'],op['event_start'],op['event_end'],op['expires_at'],now(),op.get('target_id'),fingerprint)).lastrowid
                         writes = True
                         action = 'ADD' if op['action']=='ADD' else 'REPLACEMENT'
-                    spans=op.get('style_sources')
+                    spans=op.get('style_sources') or op.get('_update_sources')
                     for source_quote in spans or [op['quote']]:
                         _,added=provenance.link(self.db,mid,source,source_quote)
                         writes |= added
-                    installed=reps.persist(self.db,mid,source,text,op['quote'],op,source_quotes=spans)
+                    installed=reps.persist(self.db,mid,source,text,op['quote'],op,source_quotes=spans,
+                                           supplement=action=='DEDUP')
+                    if write_job and op.get('facts') and action!='DEDUP' and not installed:
+                        raise ValueError('写入事实无法与当前原文绑定')
                     if spans and not installed:
                         raise ValueError('合并修正未能完整保存其事实来源。')
                     if installed:
@@ -1242,7 +1298,7 @@ class Store:
                             basis={}
                             for f in facts:
                                 if (isinstance(f,dict) and f.get('verified') is True and f.get('basis_id')
-                                        and isinstance(f.get('quote'),str) and f['quote'] and f['quote'] in op['quote']):
+                                        and isinstance(f.get('quote'),str) and f['quote'] and any(f['quote'] in span for span in spans or [op['quote']])):
                                     basis.setdefault(f['basis_id'],set()).add(reps.fact_key(f))
                             receipt['covered_intents']=[k for k,values in basis.items() if values<=stored]
                             if spans and set(receipt['covered_intents'])!=set(basis):
@@ -1251,6 +1307,10 @@ class Store:
                 if writes or mutating:
                     self.bump(privacy=mutating,keep_display=keep_display,
                               clear_display=any(o['action']=='CLEAR_CONTEXT' for o in operations))
+                    if keep_display:
+                        self.db.execute("""UPDATE memory_write_jobs SET epoch=? WHERE epoch=? AND
+                            (source_id IN (SELECT id FROM messages WHERE usable) OR source_id=?)""",
+                            (self.epoch(),self.epoch()-1,source_message))
                 if any(o['action']=='PLAN_STATUS' for o in operations):
                     self.db.execute("UPDATE meta SET value=value+1 WHERE key='read_generation'")
                 if request_id:
@@ -1259,6 +1319,9 @@ class Store:
                     if writes and not mutating:
                         self.db.execute('''UPDATE messages SET usable=1 WHERE id=? AND EXISTS(
                             SELECT 1 FROM turn_requests WHERE request_id=? AND publish_user=1)''',(source_message,request_id))
+                if write_job:
+                    self.db.execute("""UPDATE memory_write_jobs SET state='done',payload=NULL,receipt=?,error=''
+                        WHERE job_key=?""",(write_jobs.wire(dict(actions=receipts,mutated=mutating)),write_job))
                 return receipts, mutating
 
     def add_answer(self, session, text, written=(), cited=(), user_message=None, recall=None, details=None, asked=None, retrieval=None, choices=(), choice_source=None,

@@ -3,6 +3,7 @@ from datetime import date, datetime, timezone
 from contextlib import closing
 from copy import copy
 from . import graph_review, representations as reps, relation_catalog
+from . import write_jobs
 from .evidence import run as run_plan, run_queries, recall_summary, arrange, request_tokenizer, fact_snapshots, tiered_reader_input, add_resident_facts
 from .evidence_filter import select_evidence
 from .progress_estimate import history_profile
@@ -229,12 +230,23 @@ class Engine:
                     items=[query if i is detail else i for i in items]
             readonly=bool(items) and all(i.get('kind') in ('query','chat') for i in items)
             self.store.request_phase(rid,'readonly' if readonly else 'writing')
-            self.store.wait_for_prior_effects(rid,progress)
+            # Only self-contained assertions can plan before an earlier writer publishes.
+            # Ambiguous references and reads still require the preceding conversation state.
+            plan_in_parallel=bool(items) and not quote and all(
+                i['kind']=='memory' and i.get('purpose')=='assert' and not i.get('depends_on') and not i.get('context_refs')
+                and isinstance(i.get('triple'),list) and len(i['triple'])==3
+                and all(isinstance(v,str) and v and v in i['quote'] for v in (i['triple'][0],i['triple'][2]))
+                for i in items)
+            if not plan_in_parallel:self.store.wait_for_prior_effects(rid,progress)
             history=self.store.planning_history(session,before_user_id=user_message)+parent_history+self.store.quote_history(session,rid)
             planning_revision=self.store.revision()
             all_rows = self.store.memories()
+            write_snapshot=write_jobs.planning_stamps(self.store.db,all_rows)
             trace['intent_items'] = [i.copy() for i in items]
             item_map = {item['id']:item for item in items}
+            drafts=[[item] for item in items if item['kind']=='memory' and item.get('purpose')!='forget']
+            if drafts:
+                write_jobs.enqueue(self.store,session,rid,user_message,drafts,state='draft')
             progress('检索模块 · 准备管理候选')
             managers = []
             trail = []
@@ -327,12 +339,14 @@ class Engine:
             # Validate storage constraints before combining independent intents into one transaction.
             for item in maintenance:
                 group = [o for o in operations if item['id'] in operation_intents(o) and o['action']!='MEMORY_ASK']
-                if group and item['id'] not in blocked:
+                for candidate in group if item['id'] not in blocked else ():
                     try:
-                        self.store.validate(group,text)
+                        self.store.validate([candidate],text)
                     except (ValueError,TypeError,KeyError) as exc:
-                        blocked.update(k for op in group for k in operation_intents(op))
-                        failures.append(dict(stage='storage_validation',intent_id=item['id'],action=group[0]['action'],
+                        operations.remove(candidate)
+                        if not any(item['id'] in operation_intents(o) for o in operations):
+                            blocked.add(item['id'])
+                        failures.append(dict(stage='storage_validation',intent_id=item['id'],action=candidate['action'],
                                              field='operations',reason=str(exc)))
             for item in items:
                 if any(k in blocked for k in item.get('depends_on',[])):
@@ -361,10 +375,14 @@ class Engine:
             def options(ids):
                 return '；'.join(current_rows[n]['text'].rstrip('。') for n in dict.fromkeys(ids) if n in current_rows)
 
+            comparisons=[]
             for key in dict.fromkeys(f['intent_id'] for f in failures):
                 issue=next(f for f in failures if f['intent_id']==key)
                 op=issue.get('confirm_operation')
                 if op and op['target_id'] in current_rows:
+                    if op['action']=='UPDATE' and not item_map[key].get('depends_on') and not op.get('when'):
+                        comparisons.append(op)
+                        continue
                     row=current_rows[op['target_id']]
                     logical=reps.version_info(self.store.db,row['id'])['memory_id']
                     stamp=self.store.db.execute('SELECT message_id FROM current_plan_status WHERE memory_id=?',(logical,)).fetchone()
@@ -396,31 +414,43 @@ class Engine:
                     operations=[op for op in operations if op not in group]
                     maintenance_notes.append('有多个可能的来源，请确认要忘掉哪一项。')
                     continue
-                targets={n for op in group for n in op.get('matches',[]) if type(n) is int}
-                actions=[op for op in group if op['action']!='MEMORY_ASK']
-                targets.update(op['target_id'] for op in actions if 'target_id' in op)
-                questions=[op.get('question') for op in group if op['action']=='MEMORY_ASK']
-                if len(targets)!=1 or questions or not actions:
-                    operations=[op for op in operations if op not in group]
-                    note=next((q for q in questions if q),None)
+                for op in group:
+                    if op['action'] in ('ADD','MEMORY_ASK'):
+                        continue
+                    targets=set(op.get('matches',[]))
+                    if 'target_id' in op:targets.add(op['target_id'])
+                    if len(targets)==1:continue
+                    operations.remove(op)
                     if len(targets)>1:
                         maintenance_notes.append('有多个可能的条目：'+options(sorted(targets))+'。你指的是哪一个？')
-                    elif note:
-                        maintenance_notes.append(note)
                     else:
                         failed_write(item['id'])
             prior_slots={r['slot'] for r in all_rows if r['slot'] and r['active']}
+            sibling_checks=[]
+            from .write_jobs import conflicts
             for op in operations[:]:
                 if item_map.get(op.get('intent_id'),{}).get('purpose')=='assert':
-                    replaces_slot = (op['action']=='ADD' and op.get('slot') in prior_slots
-                                     and self.store.validate([op],text)[0]['action']=='UPDATE')
-                    if op['action']=='UPDATE' or replaces_slot:
-                        maintenance_notes.append('这项信息和已有记录不同，是否要更正原记录？')
+                    candidate=op
+                    if op['action']=='ADD' and op.get('slot') in prior_slots:
+                        candidate=self.store.validate([op],text)[0]
+                    if candidate['action']=='UPDATE' and (op.get('when') or item_map[op['intent_id']].get('depends_on')):
+                        maintenance_notes.append('这项变更还要核实前提，原记录已保留。')
+                        write_jobs.enqueue(self.store,session,rid,user_message,[[candidate]],state='review')
                         operations.remove(op)
+                        continue
+                    if candidate['action']=='UPDATE' and not op.get('when') and not item_map[op['intent_id']].get('depends_on'):
+                        comparisons.append(dict(op,action='UPDATE',target_id=candidate['target_id']))
+                        operations.remove(op)
+                    elif op['action']=='ADD' and not op.get('when') and not item_map[op['intent_id']].get('depends_on'):
+                        prior=next((o for o in operations[:operations.index(op)] if o['action']=='ADD' and conflicts(o,op)
+                                    and not item_map[o['intent_id']].get('depends_on') and not o.get('when')),None)
+                        if prior:
+                            sibling_checks.append((prior,op))
+                            operations.remove(op)
+            if comparisons:
+                write_jobs.enqueue(self.store,session,rid,user_message,[[op] for op in comparisons],state='compare',expected=write_snapshot)
             maintenance_notes.extend(op.get('question','请确认要修改的条目。') for op in operations if op['action']=='MEMORY_ASK')
             operations=[op for op in operations if op['action']!='MEMORY_ASK']
-            if any(m.get('clarification') for m in managers):
-                operations = []
             trace['proposed_operations']=[op.copy() for op in operations]
             # A general agenda can include reminders as well as dated plan memories.
             plan_queries = [op for op in operations if op['action']=='PLAN_LIST']
@@ -491,24 +521,79 @@ class Engine:
                 if op['action']=='ADD' and item_map.get(key,{}).get('purpose')=='assert' and 'when' not in op:
                     assertions.setdefault(key,[]).append(op)
             if queries is not None:
-                immediate = []
+                immediate=[]
+                writes=[o for o in operations if o['action'] in write_jobs.WRITES]
+                for group in write_jobs.components(writes,item_map):
+                    owners=write_jobs.owners(group)
+                    guarded=any('when' in o or set(item_map[o['intent_id']].get('depends_on',()))-owners for o in group)
+                    for op in group:
+                        item=item_map[op['intent_id']]
+                        refs=[p for k in item.get('context_refs',item.get('depends_on',[])) for p in assertions.get(k,[])]
+                        (deferred if guarded else immediate).append(standalone_episode(op,refs))
                 for op in operations:
-                    item=item_map[op['intent_id']]
-                    if item.get('depends_on') or 'when' in op:
-                        deferred.append(op)
-                    else:
-                        refs=[p for k in item.get('context_refs',[]) for p in assertions.get(k,[])]
-                        immediate.append(standalone_episode(op,refs))
-                operations = immediate
+                    if op['action'] not in write_jobs.WRITES:
+                        item=item_map[op['intent_id']]
+                        (deferred if item.get('depends_on') or 'when' in op else immediate).append(op)
+                operations=immediate
             progress('记忆与事务模块 · 提交本轮操作')
-            receipts, mutated = self.store.commit(session,text,operations,independent_tasks=bool(queries or len(items)>1),
-                source_message=user_message,request_id=rid,planning_revision=planning_revision)
+            if plan_in_parallel:
+                self.store.wait_for_prior_effects(rid,progress,resources=write_jobs.resources(operations) if not deferred else ())
+            destructive=any(o['action'] in ('DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
+            normal=[op for op in operations if op['action'] in write_jobs.WRITES and not destructive]
+            remainder=[op for op in operations if op not in normal]
+            groups=write_jobs.components(normal,item_map)
+            waiting_writes=[op for op in deferred if op['action'] in write_jobs.WRITES]
+            guarded_groups=write_jobs.components(waiting_writes,item_map)
+            guard_keys=write_jobs.enqueue(self.store,session,rid,user_message,guarded_groups,state='review') if guarded_groups else []
+            keys=write_jobs.enqueue(self.store,session,rid,user_message,groups,expected=write_snapshot) if groups else []
+            queued_assertions=set()
+            if not destructive:
+                for m in managers:
+                    for rejected in m.get('unfinished_operations',[]):
+                        key=rejected.get('intent_id')
+                        if key not in blocked and rejected.get('action') in write_jobs.WRITES:
+                            write_jobs.enqueue(self.store,session,rid,user_message,[[rejected]],state='review')
+            receipts=[];mutated=False
+            for key in dict.fromkeys(keys):
+                completed,changed=write_jobs.apply(self.store,key,foreground=True)
+                receipts.extend(completed)
+                mutated|=changed
+            for prior,op in sibling_checks:
+                target=next((r['id'] for r in receipts if r.get('intent_id')==prior['intent_id'] and r['action'] in ('ADD','DEDUP')),None)
+                if target:
+                    write_jobs.enqueue(self.store,session,rid,user_message,
+                        [[dict(op,action='UPDATE',target_id=target,matches=[target])]],state='compare')
+                else:
+                    write_jobs.enqueue(self.store,session,rid,user_message,[[op]],state='review')
+            if comparisons or sibling_checks:
+                receipts.append(dict(action='REVIEW_QUEUED',message='这部分原话已收下，我会核对原记录。'))
+            if remainder or not groups:
+                extra,changed=write_jobs.wait_for_writer(lambda:self.store.commit(session,text,remainder,
+                    independent_tasks=bool(queries or len(items)>1),source_message=user_message,request_id=rid,
+                    planning_revision=planning_revision if not groups else None))
+                receipts.extend(extra)
+                mutated|=changed
+            if not destructive:
+                for item in items:
+                    if item['kind']!='memory' or item['id'] not in blocked:continue
+                    if any(o['intent_id']==item['id'] for o in comparisons):continue
+                    retryable=(item.get('purpose')=='assert' and not item.get('depends_on') and
+                               not any(f.get('stage') in ('operation_conflict','target_confirmation') or f.get('confirm_operation')
+                                       for f in failures if f['intent_id']==item['id']))
+                    rejected=[o for m in managers for o in m.get('unfinished_operations',[]) if o.get('intent_id')==item['id']]
+                    draft=dict(item,rejected_operations=rejected,context_items=[
+                        dict(id=i['id'],quote=i['quote'],context_refs=i.get('context_refs',[])) for i in items
+                        if i['kind']=='memory' and item.get('context_refs')])
+                    write_jobs.enqueue(self.store,session,rid,user_message,[[draft]],state='replan' if retryable else 'review')
+                    if retryable:queued_assertions.add(item['id'])
             if not deferred:
                 self.store.request_phase(rid,'ready')
             if mutated:
                 # Keep counts, never carry old text, memory IDs or raw excerpts across the privacy boundary.
                 trail=[dict(stage=s['stage'].split(' · ')[0],count=s['count'],ids=[],summary='维护前的来源快照已清理') for s in trail]
-            fulfilled = {op.get('intent_id') for op in operations if not op['action'].startswith('TASK_')}
+            pending_ids={k for r in receipts if r['action']=='OPERATION_FAILED' for k in r.get('intent_ids',[])}
+            fulfilled = {op.get('intent_id') for op in operations if not op['action'].startswith('TASK_')
+                         and op.get('intent_id') not in pending_ids}
             saved_assertions={r['intent_id'] for r in receipts if r.get('intent_id') and r['action'] in ('ADD','DEDUP')}
             saved_assertions.update(k for r in receipts for k in r.get('covered_intents',[]))
             fulfilled.update(saved_assertions)
@@ -518,28 +603,47 @@ class Engine:
             # on them. The expected revision is checked inside the write transaction.
             intent_order={item['id']:n for n,item in enumerate(items)}
             deferred.sort(key=lambda op:intent_order[op['intent_id']])
-            for op in deferred[:]:
-                if op['action'].startswith('TASK_'):continue
-                deferred.remove(op)
+            def guards_pass(op,owners):
                 item=item_map[op['intent_id']]
                 deps=item.get('depends_on',[])
                 reads=[k for k in deps if item_map[k]['kind']=='query']
-                writes=[k for k in deps if k not in reads]
-                # Older plans used depends_on even for a reference to an earlier
-                # assertion. Honour that ordering using the committed result.
-                valid=bool(deps) and all(k in saved_assertions and item_map[k].get('purpose')=='assert' for k in writes)
-                if writes and (item.get('purpose')!='assert' or op['action']!='ADD'):
-                    valid=False
+                valid=all(k in owners or k in fulfilled for k in deps if k not in reads)
                 guards=op.get('when')
                 if reads or 'when' in op:
                     valid=valid and bool(reads) and isinstance(guards,dict) and set(guards)==set(reads)
-                stamp=self.store.revision()
                 for key in reads:
                     guard=guards.get(key) if valid else None
                     q=next((q for q in queries or [] if q['intent_id']==key and not q.get('invalid')),None)
                     if not q or not isinstance(guard,dict) or not all(isinstance(guard.get(k),str) and guard[k]
-                            for k in ('subject','relation','object','basis')) or guard['basis'] not in text or not all(
-                            guard[k].casefold() in guard['basis'].casefold() for k in ('subject','object')):
+                            for k in ('subject','relation','object','basis')) or guard['basis'] not in text or (
+                            guard['object'].casefold() not in guard['basis'].casefold()):
+                        valid=False
+                        break
+                    subjects={guard['subject'].casefold()}
+                    aliases=self.store.db.execute("""SELECT f.subject,f.object FROM memory_facts f
+                        JOIN memories m ON m.id=f.revision_id AND m.active WHERE f.relation IN ('name','alias')
+                        AND NOT coalesce(json_extract(f.qualifiers,'$.negated'),0)
+                        AND json_extract(f.qualifiers,'$.condition') IS NULL AND json_extract(f.qualifiers,'$.scope') IS NULL
+                        AND json_extract(f.qualifiers,'$.time') IS NULL AND coalesce(json_extract(f.qualifiers,'$.certainty'),'confirmed')='confirmed'
+                        AND (m.expires_at IS NULL OR julianday(m.expires_at)>julianday('now'))""")
+                    owners_by_alias={}
+                    for owner,alias in aliases:
+                        owners_by_alias.setdefault(alias.casefold(),set()).add(owner.casefold())
+                    owners_for_subject=owners_by_alias.get(guard['subject'].casefold(),set())
+                    if len(owners_for_subject)>1:
+                        valid=False
+                        break
+                    subjects.update(owners_for_subject)
+                    subjects.update({alias for alias,names in owners_by_alias.items() if len(names)==1 and names & subjects})
+                    if not any(name in guard['basis'].casefold() for name in subjects):
+                        entities=q['plan'].get('entities',[])
+                        names=[e.get('name') if isinstance(e,dict) else e for e in entities]
+                        if (len(names)!=1 or not isinstance(names[0],str) or names[0].casefold() not in subjects
+                                or not any(name in text.casefold() for name in subjects)):
+                            valid=False
+                            break
+                    predicate=relation_catalog.resolve(self.store.db,guard['relation'],guard['basis'])
+                    if not predicate:
                         valid=False
                         break
                     _,stats,checks=run_queries(self.store,self.index,self.client,[q],hybrid,(),clock(),
@@ -551,46 +655,51 @@ class Engine:
                         record('写入前置核验 · '+q['query'],[dict(id=i) for i in ids])
                         for i in ids:
                             for f in reps.representation(self.store.db,i,quotes=False)['facts']:
-                                if all(f[k].casefold()==guard[k].casefold() for k in ('subject','relation')) and not any(
+                                if f['subject'].casefold() in subjects and (
+                                    f.get('relation_id')==predicate[0] or f['relation'].casefold()==predicate[1].casefold()) and not any(
                                     f.get(k) for k in ('negated','scope','condition','time')) and f.get('certainty') in (None,'confirmed'):
                                     matches.add(f['object'].casefold())
                     if check['answer_status']!='found' or check['coverage']!='complete' or matches!={guard['object'].casefold()}:
                         valid=False
                         break
-                if valid:
-                    try:
-                        refs=item.get('context_refs',[])
-                        if 'context_refs' not in item:
-                            refs=writes
-                        sources=[p for k in refs for p in assertions.get(k,[])]
-                        prepared=standalone_episode(op,sources)
-                        # A dependent ADD must not silently replace a slot which
-                        # was filled by the prerequisite earlier in this turn.
-                        if op['action']=='ADD' and self.store.validate([prepared],text)[0]['action']!='ADD':
-                            raise ValueError('该属性已有不同记录')
-                        extra,changed=self.store.commit(session,text,[prepared],source_message=user_message,expected_revision=stamp,request_id=rid)
-                    except ValueError:
-                        valid=False
-                    else:
-                        receipts.extend(extra)
-                        fulfilled.add(op['intent_id'])
-                        saved_assertions.update(r['intent_id'] for r in extra if r.get('intent_id') and r['action'] in ('ADD','DEDUP'))
-                        for receipt in extra:
-                            saved_assertions.update(receipt.get('covered_intents',[]))
-                        fulfilled.update(saved_assertions)
-                        mutated |= changed
-                if not valid:
-                    receipts.append(dict(action='TASK_ASK',intent_id=item['id'],
-                        message='尚未执行「'+item['goal']+'」：所需的前提未能核实。'))
+                return valid
+
+            deferred=[o for o in deferred if o not in waiting_writes]
+            for group,guard_key in zip(guarded_groups,guard_keys):
+                stamp=self.store.revision()
+                owners=write_jobs.owners(group)
+                if all(guards_pass(op,owners) for op in group):
+                    keys=write_jobs.enqueue(self.store,session,rid,user_message,[group],expected=write_snapshot,
+                                            guard_revision=stamp,replaces=guard_key)
+                    extra,changed=write_jobs.apply(self.store,keys[0],foreground=True)
+                    receipts.extend(extra)
+                    if not any(r['action']=='OPERATION_FAILED' for r in extra):
+                        fulfilled.update(owners)
+                        for r in extra:
+                            if r['action'] in ('ADD','DEDUP'):
+                                saved_assertions.update(r.get('covered_intents',[]))
+                                if r.get('intent_id'):saved_assertions.add(r['intent_id'])
+                    mutated|=changed
+                else:
+                    for key in sorted(owners):
+                        receipts.append(dict(action='TASK_ASK',intent_id=key,
+                            message='尚未执行「'+item_map[key]['goal']+'」：所需的前提未能核实。'))
             questions = list(dict.fromkeys(maintenance_notes+[m['clarification'] for m in managers if m.get('clarification')]))
             receipts.extend(dict(action='TASK_ASK',message=q) for q in questions)
-            receipts.extend(dict(action='OPERATION_FAILED',intent_ids=sorted(ids),message=msg) for msg,ids in failed_operations.items())
+            for msg,ids in failed_operations.items():
+                queued=ids & queued_assertions
+                if queued:
+                    receipts.append(dict(action='OPERATION_FAILED',intent_ids=sorted(queued),message='部分记忆尚未保存，已保留原句并排队重试。'))
+                if ids-queued:
+                    receipts.append(dict(action='OPERATION_FAILED',intent_ids=sorted(ids-queued),message=msg))
             if turn_only:
                 receipts.append(dict(action='CURRENT_TURN_ONLY',items=turn_only))
             def notice(r):
-                return r['action'].startswith('TASK_') or r['action']=='OPERATION_FAILED'
+                return r['action'].startswith('TASK_') or r['action'] in ('OPERATION_FAILED','REVIEW_QUEUED')
             answer_epoch = self.store.epoch()
             trace['receipts']=receipts
+            with self.store.db:
+                self.store.db.execute("DELETE FROM memory_write_jobs WHERE request_id=? AND state='draft'",(rid,))
             # 维护已提交；后续接口失败不能回滚已经承诺的遗忘。
             try:
                 saved_only=(queries==[] and bool(items) and all(i['kind']=='memory' and i.get('purpose')=='assert'
@@ -730,7 +839,7 @@ class Engine:
                         historical=not row['active'] or bool(row.get('as_of'))
                         label=(f"S{-mid}" if mid<0 else f"M{version['memory_id']}"+(f"@v{version['version']}" if historical else ''))
                         rep=snapshots[mid,row.get('as_of')]
-                        facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')} for f in rep['facts']]
+                        facts=[{k:v for k,v in f.items() if k not in ('message_id','offset','relation_id','original_relation')} for f in rep['facts']]
                         # Identity and version are encoded in the citation label; keep source spans local.
                         packet={'label':label}
                         if row.get('as_of'):packet['as_of']=row['as_of']
@@ -745,7 +854,7 @@ class Engine:
                                 snapshot=snapshots[mid,at]
                                 packet['views'].append(dict(as_of=at or 'current',
                                     query_ids=[k for k,v in views.items() if v==at],
-                                    facts=[{k:v for k,v in f.items() if k not in ('message_id','offset')}
+                                    facts=[{k:v for k,v in f.items() if k not in ('message_id','offset','relation_id','original_relation')}
                                            for f in snapshot['facts']]))
                         if not facts or row['kind']=='episode':
                             packet['summary']=row['text'] if mid>0 else '原始对话片段'

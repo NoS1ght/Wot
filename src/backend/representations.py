@@ -205,7 +205,7 @@ def persist(db, revision, message, raw, quote, data, *, supplement=False, source
     resolved = []
     for f, starts in facts:
         rid, name = relation_catalog.resolve(db, f['relation'], f, write=True, previous=old_names)
-        resolved.append((dict(f, relation=name, relation_id=rid), starts))
+        resolved.append((dict(f, relation=name, relation_id=rid,original_relation=f.get('original_relation',f['relation'])), starts))
     facts = resolved
     if ready:
         facts = _new_supplements(representation(db,revision,quotes=True)['facts'], facts, quote)
@@ -214,6 +214,9 @@ def persist(db, revision, message, raw, quote, data, *, supplement=False, source
         q = f['quote']
         ref = provenance.reference(db,message,raw,q,starts)
         qualifiers = {k:f[k] for k in FACT_FIELDS[3:] if f.get(k) is not None}
+        original=f.get('original_relation',f['relation'])
+        if original!=f['relation']:
+            qualifiers['original_relation']=original
         if f['relation']=='interpretation':
             anchors=[f.get(k) for k in ('expression_quote','meaning_quote')]
             if all(isinstance(a,str) and a and a in q for a in anchors):

@@ -48,7 +48,7 @@ def _snapshot(db, revision):
     rep=representations.representation(db,revision,quotes=False)
     if rep['status']=='ready' and rep['search_terms']:
         return None
-    core=[{k:v for k,v in fact.items() if k not in ('offset','message_id','quote')}
+    core=[{k:v for k,v in fact.items() if k not in ('offset','message_id','quote','relation_id','original_relation')}
           for fact in rep['facts']]
     payload=dict(id=revision,summary=row['text'],quote=source['quote'],known_facts=core)
     signature=json.dumps([row['content_hash'],source['message_id'],payload],sort_keys=True,
@@ -65,9 +65,10 @@ class DerivationWorker:
     LEASE_SECONDS=900
     MAX_ATTEMPTS=3
 
-    def __init__(self, store, client):
+    def __init__(self, store, client, *, owns_store=False):
         self.store=store
         self.client=client
+        self._owns_store=owns_store
         self._timer=None
         self._working=False
         self._closed=False
@@ -75,10 +76,12 @@ class DerivationWorker:
 
     def close(self):
         with self.store.lock:
+            if self._closed:return
             self._closed=True
             if self._timer is not None:
                 self._timer.cancel()
                 self._timer=None
+            if self._owns_store:self.store.db.close()
 
     def wake(self):
         """Debounce after a foreground turn; startup also resumes unfinished jobs."""
@@ -161,11 +164,6 @@ class DerivationWorker:
             by_id={r['id']:r for r in derived}
             if len(by_id)!=len(derived) or set(by_id)!={p['id'] for p,_,_ in claimed}:
                 raise ValueError('后台提取结果与领取的版本不匹配')
-            for payload,_,_ in claimed:
-                row=by_id[payload['id']]
-                if not strings(row.get('search_terms')):
-                    raise ValueError('后台检索词格式无效')
-                validate_facts(row.get('facts'),payload['quote'])
         except Exception as exc:
             with self.store.lock:
                 if not self._closed:
@@ -177,13 +175,12 @@ class DerivationWorker:
             return 0
 
         db=self.store.db
-        with self.store.lock:
-            if self._closed:
-                return 0
-            with db:
-                db.execute('BEGIN IMMEDIATE')
-                changed=0
-                for payload,message,digest in claimed:
+        changed=0
+        for payload,message,digest in claimed:
+            with self.store.lock:
+                if self._closed:return changed
+                with db:
+                    db.execute('BEGIN IMMEDIATE')
                     mid=payload['id']
                     owned=db.execute('SELECT 1 FROM derivation_jobs WHERE revision_id=? AND owner=?',
                                      (mid,owner)).fetchone()
@@ -197,10 +194,20 @@ class DerivationWorker:
                         db.execute("""UPDATE derivation_jobs SET state='pending',attempts=0,owner=NULL,
                             available_at=0,input_hash=NULL WHERE revision_id=?""",(mid,))
                         continue
-                    changed+=bool(representations.persist(db,mid,message,payload['quote'],
-                                                          payload['quote'],by_id[mid],supplement=True))
+                    row=by_id[mid]
+                    try:
+                        if not strings(row.get('search_terms')):
+                            raise ValueError('后台检索词格式无效')
+                        validate_facts(row.get('facts'),payload['quote'])
+                    except (ValueError,TypeError,KeyError) as exc:
+                        db.execute("""UPDATE derivation_jobs SET owner=NULL,
+                            state=CASE WHEN attempts>=? THEN 'failed' ELSE 'pending' END,
+                            available_at=?+60*attempts*attempts,error_type=? WHERE revision_id=? AND owner=?""",
+                            (self.MAX_ATTEMPTS,time.time(),type(exc).__name__,mid,owner))
+                        continue
+                    if representations.persist(db,mid,message,payload['quote'],payload['quote'],row,supplement=True):
+                        changed+=1
+                        self.store.bump()
                     db.execute("""UPDATE derivation_jobs SET state='done',owner=NULL,available_at=0
                         WHERE revision_id=?""",(mid,))
-                if changed:
-                    self.store.bump()
-                return changed
+        return changed

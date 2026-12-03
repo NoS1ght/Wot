@@ -78,6 +78,8 @@ class RelationReplay(unittest.TestCase):
         with self.db:
             self.db.execute('ALTER TABLE fact_entries DROP COLUMN relation_id')
             self.db.execute('DROP TABLE relation_alias')
+            self.db.execute('DROP TABLE relation_review')
+            self.db.execute('DROP TABLE relation_redirect')
             self.db.execute('DROP TABLE relation_catalog')
         catalog.install(self.db)
         first=representations.representation(self.db,self.mid)['facts'][0]

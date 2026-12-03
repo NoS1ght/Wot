@@ -42,7 +42,7 @@ def settings_action(service, name, data):
         fields = ('id', 'kind', 'state', 'text', 'version', 'related', 'event_start',
                   'event_end', 'expires_at', 'agenda_status', 'derivation_state', 'derivation_available')
         return {'memories': [{k: row.get(k) for k in fields} for row in service.memories()],
-                'report': service.review_report()}
+                'report': service.review_report(),'unfinished':service.unfinished_writes(session)}
     elif name == 'source':
         sources, version = service.source(_id(data))
         return {'sources': sources, 'version': version}

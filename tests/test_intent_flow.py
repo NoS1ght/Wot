@@ -436,6 +436,31 @@ class IntentFlowTests(unittest.TestCase):
         self.assertIn(1,r['ids'])
         self.assertEqual(self.store.db.execute('SELECT count(*) FROM plan_status').fetchone()[0],1)
 
+    def _report_with_companion(self, verified):
+        self.seed()
+        text='交作业时我遇到了同学'
+        items=[dict(id=k,kind='memory',purpose='assert',quote=text,goal=v)
+               for k,v in [('done','记录交作业'),('meet','记录遇到同学')]]
+        fact=dict(subject='我',quote=text,verified=True)
+        record=dict(intent_id='done',action='ADD',kind='episode',text=text,quote=text,facts=[
+            dict(fact,basis_id='done',relation='已交',object='作业'),
+            dict(fact,basis_id='meet',relation='遇到',object='同学')])
+        status=dict(intent_id='done',action='PLAN_STATUS',target_id=1,status='submitted',quote=text)
+        verdict=dict(confirmed=verified,kind='memory',purpose='progress',operation=dict(status,matches=[1]))
+        result,_=self.send(text,items,[record,status],[],repairs=[json.dumps(verdict)])
+        return result
+
+    def test_one_assertion_can_record_actual_event_and_finish_prior_plan(self):
+        result=self._report_with_companion(True)
+        self.assertEqual({r['action'] for r in result['receipts']},{'ADD','PLAN_STATUS'})
+        self.assertEqual(set(next(r for r in result['receipts'] if r['action']=='ADD')['covered_intents']),{'done','meet'})
+
+    def test_uncertain_status_does_not_hide_companion_event(self):
+        result=self._report_with_companion(False)
+        self.assertIn('ADD',{r['action'] for r in result['receipts']})
+        self.assertEqual(self.store.db.execute('SELECT count(*) FROM plan_status').fetchone()[0],0)
+        self.assertEqual(self.store.db.execute("SELECT count(*) FROM memory_write_jobs WHERE state='review'").fetchone()[0],1)
+
     def test_update_can_report_a_verified_plan_result(self):
         self.seed()
         text='已经交了'

@@ -51,10 +51,12 @@ class SecretaryService:
         if settings.get('MANAGER_MODEL') and settings.get('MANAGER_BASE_URL'):
             derivation_client = models.Client(settings)
             relation_catalog.configure(self._store.db,derivation_client,Index(self._store))
-            self._derivations = derive_queue.DerivationWorker(self._store, derivation_client)
+            self._derivations = derive_queue.DerivationWorker(self._store.fork(), derivation_client,owns_store=True)
             self._store._derivation_worker = self._derivations
             self._derivations.wake()
         self._store.schedule_review()
+        from .write_jobs import Recovery
+        self._store._write_recovery=Recovery(self._store,models.Client(settings))
 
     def epoch(self):
         with self._store.lock:
@@ -399,6 +401,14 @@ class SecretaryService:
                          derivation_available=bool(self._derivations), agenda_status=statuses.get(representations.version_info(self._store.db,row['id'])['memory_id']),
                          related=related.get(row['id'],[]),version=representations.version_info(self._store.db, row['id']),
                          sources=self._store.evidence(row['id'])) for row in self._store.memories()]
+
+    def unfinished_writes(self,session):
+        with self._store.lock:
+            rows=self._store.db.execute("""SELECT state,attempts,error,payload FROM memory_write_jobs
+                WHERE session=? AND state!='done' AND epoch=? ORDER BY rowid""",(session,self._store.epoch()))
+            return [dict(state=r['state'],attempts=r['attempts'],reason=r['error'],
+                         quotes=list(dict.fromkeys(op['quote'] for op in json.loads(r['payload'])['operations']
+                                                   if isinstance(op.get('quote'),str)))) for r in rows]
 
     def forget(self, revision):
         with self._store.lock:
