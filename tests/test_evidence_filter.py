@@ -134,6 +134,7 @@ class EvidenceFilterTests(unittest.TestCase):
                 store.close()
 
     def test_answer_entry_matches_screened_list(self):
+        self.client.settings['WOT_DUAL_DIRECT']='0'
         with tempfile.TemporaryDirectory() as tmp:
             store = Store(Path(tmp)/'test.db')
             try:

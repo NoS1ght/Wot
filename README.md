@@ -37,6 +37,8 @@ Windows 本机桌面版在 v3 目录执行 `./tools/build_desktop.ps1 -DesktopSh
 
 v3 的「模型与检索设置」默认使用本地 Qwen3-Embedding-0.6B，以末词元生成单向量，按余弦相似度排序。原版 BM25 + BGE 和纯关键词检索仍可切换。两款模型按各自名称独立缓存文档向量。安装依赖使用 `python -m pip install -r v3/requirements.txt`。本机权重目录可在根目录 `.env` 设为 `V3_QWEN_PATH`，未设置时加载 Hugging Face 模型 `Qwen/Qwen3-Embedding-0.6B`。原版继续读取 `BGE_MODEL`。
 
+本实验分支默认开启 `WOT_DUAL_DIRECT=1`。普通事实查询的双路候选直接交给回答模型，日志标记 `skipped_direct`，保留弱候选标记与来源。以下单轮相关性筛选可通过 `WOT_DUAL_DIRECT=0` 恢复。
+
 独立的普通事实查询使用用户原句和管理模型的改写句。同一个索引快照对两句批量打分，各路分别动态截断，再按记忆版本去重。Qwen 使用原始余弦分，最低分由 `WOT_QWEN_MIN_COSINE` 配置，默认 0.40。两路均无有效命中时，按两路最高分合取前三个不同候选，标为弱候选送核对。只有一条过线时保留一条。结构化精确命中也参加同一轮相关性筛选。保留相关及待定项，直接装配回答上下文。普通查询只执行一轮筛选，大集合可以分批处理。某批响应无法校验时，系统沿用现有保留策略并标记核验状态。字段缺失会记录在回执里。
 
 有前置依赖、需要完整枚举、历史版本或原文细节的查询仍可按计划补查。在「模型与检索设置 → 送入回答的证据」可配置复杂查询的核验方式。服务配置为 `MEMORY_EVIDENCE_FILTER=llm|fast|joint|source|all`，默认 `llm`。跨批复核仅重判待定项。逐轮日志的 `candidate_ids`、`evidence_filter`、`selected_ids` 和 `evidence_ids` 分别记录候选、筛选判定、入选顺序和实际送入回答的版本。双路分数和截断位置在检索步骤的 `outcome.scoring.lanes` 中。完整请求超出显式设置的 `ANSWER_CONTEXT_TOKENS` 或服务商窗口时，会报告超限。模型的输出预留由 `ANSWER_OUTPUT_RESERVE` 配置。

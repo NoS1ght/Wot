@@ -48,6 +48,12 @@ class DualLookupTests(unittest.TestCase):
             self.assertFalse(ordinary_fact_query(dict(q,plan={**q['plan'],**change}),items))
 
     def test_engine_sends_batched_query_then_only_checks_joint_top_three(self):
+        self.check_weak_candidates(direct=False)
+
+    def test_direct_route_delivers_weak_candidates_without_classifying_them(self):
+        self.check_weak_candidates(direct=True)
+
+    def check_weak_candidates(self,direct):
         text='设备是什么颜色'
         rewrite='设备 配色'
         embedded=[]
@@ -68,6 +74,8 @@ class DualLookupTests(unittest.TestCase):
                 s=str(i)
                 db.commit('old',s,[dict(action='ADD',kind='semantic',text=s,quote=s)])
             client=Client(dict(MANAGER_BASE_URL='http://offline.invalid',MANAGER_MODEL='fixture',MEMORY_EVIDENCE_TIERS='on'))
+            if not direct:
+                client.settings['WOT_DUAL_DIRECT']='0'
             self.addCleanup(client.session.close)
             app=Engine(db,client,QWEN_MODEL,Vectors())
             q=dict(intent_id='q',query=rewrite,plan=parse_plan(dict(operation='lookup',requested_fields=['颜色'])))
@@ -84,7 +92,14 @@ class DualLookupTests(unittest.TestCase):
                     client,'plan',return_value=([],dict(queries=[q],intent_check={}))), patch.object(client,'call',side_effect=call), patch.object(
                     client,'review',side_effect=AssertionError('不应补查')), patch.object(client,'evidence_focus',side_effect=AssertionError('不应二次筛选')):
                 result=app.turn('test',text,hybrid=True,evidence_filter_mode='fast')
-            self.assertEqual(checked,[[3,1,2]])
-            self.assertEqual(result['ids'],[])
+            if direct:
+                self.assertEqual(checked,[])
+                self.assertEqual(set(result['ids']),{3,1,2})
+                self.assertEqual(result['metrics']['filter_batches'],0)
+                self.assertEqual(result['metrics']['filter_status'],'skipped_direct')
+                self.assertEqual(result['metrics']['answer_evidence_count'],0)
+            else:
+                self.assertEqual(checked,[[3,1,2]])
+                self.assertEqual(result['ids'],[])
             self.assertEqual(result['metrics']['effective_count'],0)
             self.assertIn([QWEN_QUERY_PREFIX+text,QWEN_QUERY_PREFIX+rewrite],embedded)

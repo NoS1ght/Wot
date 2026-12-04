@@ -998,12 +998,15 @@ class Engine:
                     if not questions and not queries:
                         questions = [reader_focus]
                     single_pass=bool(reports) and all(r.get('single_pass') for r in reports.values())
+                    direct_candidates=single_pass and settings.get('WOT_DUAL_DIRECT','1')=='1'
                     if evidence and not receipt_only:
                         # Program-verified fields, explicit source reads and structured matches
                         # must remain available even if the semantic screener disagrees.
                         protected = set(search_metrics.get('raw_ids', ()))
                         effective_mode = evidence_filter_mode or settings.get('MEMORY_EVIDENCE_FILTER','llm')
-                        if single_pass and effective_mode not in ('fast','llm'):
+                        if direct_candidates:
+                            effective_mode='all'
+                        elif single_pass and effective_mode not in ('fast','llm'):
                             effective_mode='fast'
                         for step in steps:
                             outcome = step['outcome']
@@ -1029,7 +1032,11 @@ class Engine:
                                     for kind in ('keep','uncertain') for mid in batch[kind]}
                             evidence=[(item,json.dumps(dict(json.loads(block),relevance=labels.get(item['id'],'unchecked')),
                                             ensure_ascii=False,separators=(',',':'))) for item,block in evidence]
-                            messages[0]['content']+='\nrelevance 是本次筛选结果。结合事实判断对象、否定和条件。弱候选、待定或未经核验的资料须有直接依据才能回答。没有支持时只说本轮未查到。'
+                            if direct_candidates:
+                                messages[0]['content']+='\n以下候选未经相关性筛选。逐项判断主体、条件和否定，只用直接支持本次回答的事实；弱候选也须核对具体内容。'
+                                screening['status']='skipped_direct'
+                            else:
+                                messages[0]['content']+='\nrelevance 是本次筛选结果。结合事实判断对象、否定和条件。弱候选、待定或未经核验的资料须有直接依据才能回答。没有支持时只说本轮未查到。'
                         pending_review = set(screening.get('pending_ids', ()))
                         if pending_review:
                             messages[0]['content'] += '\n本轮部分来源尚待核验。只回答有证据的部分，说明未能核实的部分，不能据此声称不存在或已找全。'
@@ -1084,7 +1091,7 @@ class Engine:
                             provisional = screening['provisional']
                             trail.append(dict(stage='分批筛选清单',count=len(provisional),ids=provisional,
                                               summary='跨批复核之前的入选项'))
-                        detail = {'bypass':'；沿用完整候选', 'manager_unconfigured':'；未配置筛选模型',
+                        detail = {'skipped_direct':'；普通查询直接交给回答模型核对', 'bypass':'；沿用完整候选', 'manager_unconfigured':'；未配置筛选模型',
                                   'partial':'；未完成判定的批次已保留'}.get(screening['status'], '')
                         if pending_review:
                             detail = f'；另有 {len(pending_review)} 条待核验'
@@ -1117,7 +1124,7 @@ class Engine:
                                     answer_questions[mid]=[1]
                                 else:
                                     tiers['supporting_context'].append(mid)
-                            tier_log=dict(answer_questions=answer_questions,method='single_relevance_pass')
+                            tier_log=dict(answer_questions=answer_questions,method='unreviewed_candidates' if direct_candidates else 'single_relevance_pass')
                             trace['evidence_tier_review']=dict(classification=tier_log)
                         elif evidence:
                             from .evidence_tiers import partition_evidence
@@ -1145,7 +1152,7 @@ class Engine:
                     for key,ids in groups.items():
                         r=reports[key]
                         requested=set(plans[key]['requested_fields'])
-                        proof=included if tiers is None else [d for d in included
+                        proof=included if tiers is None or direct_candidates else [d for d in included
                             if tier_numbers.get(key) in answer_questions.get(d['version_id'],[])]
                         supported={field for d in proof for field in d['supports_fields'].get(key,[])}
                         r['context_sources']={field:[packets[d['version_id']][1]['label'] for d in proof
