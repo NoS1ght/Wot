@@ -105,6 +105,29 @@ class WotHandler(BaseHTTPRequestHandler):
         if url.path == '/health':
             return self.respond(200, b'wot-html', 'text/plain')
         try:
+            if url.path == '/api/answer-stream':
+                args=parse_qs(url.query)
+                sid=args.get('session',[''])[0]
+                rid=args.get('request_id',[''])[0]
+                epoch=int(args.get('epoch',['-1'])[0])
+                live=self.service.stream_for(sid,rid,epoch)
+                if live is None or epoch!=self.service.epoch():
+                    return self.respond(204,b'','text/plain')
+                self.send_response(200)
+                self.send_header('Content-Type','text/event-stream; charset=utf-8')
+                self.send_header('Cache-Control','no-store')
+                self.end_headers()
+                import time
+                version=-1
+                while True:
+                    version,frame=live.read(version)
+                    if self.service.epoch()!=epoch:
+                        frame=dict(done=True,text='',summary='')
+                    self.wfile.write(b'data: '+json.dumps(frame).encode()+b'\n\n')
+                    self.wfile.flush()
+                    if frame['done']:break
+                    time.sleep(.035)
+                return
             if url.path in ASSETS:
                 name, mime = ASSETS[url.path]
                 return self.respond(200, (FRONTEND / name).read_bytes(), mime)
@@ -156,6 +179,9 @@ class WotHandler(BaseHTTPRequestHandler):
                     return self.respond(409, {'error':'记忆已更新，请核对当前对话后再试。'})
                 if path == '/api/turn':
                     result = self.submit(data)
+                elif path == '/api/direct-answer':
+                    self.service.direct_answer(data['session'],data['request_id'],data['epoch'])
+                    result={'accepted':True}
                 elif path.startswith('/api/settings/'):
                     result = settings_action(self.service, path.removeprefix('/api/settings/'), data)
                 else:

@@ -368,7 +368,7 @@ class Client:
             child.session=_BorrowedTransport(self.session,self._transport_lock)
         return child
 
-    def call(self, prefix, messages):
+    def call(self, prefix, messages, *, tools=None):
         audit = model_calls.get()
         call_record = {'channel':prefix,'messages':messages}
         if call_stage.get():
@@ -388,6 +388,12 @@ class Client:
             headers['Authorization'] = 'Bearer '+key
         try:
             payload={'model':model,'messages':messages,'stream':False}
+            if tools:
+                payload['tools']=tools
+            from .live_answer import current
+            live=current.get()
+            if live:
+                live.checkpoint()
             if (prefix=='MANAGER' and call_record.get('stage')=='对话与记忆路由'
                     and urlsplit(base).hostname in ('api.deepseek.com','api.openai.com')):
                 payload['response_format']={'type':'json_object'}
@@ -415,15 +421,19 @@ class Client:
                     guard()
                 http_start=time.perf_counter()
                 try:
-                    streaming=(prefix=='ANSWER' and self.settings.get('WOT_CONTEXT_CACHE')=='1'
-                               and self.settings.get('WOT_CONTEXT_STREAM_TTFT')=='1')
+                    is_deepseek=urlsplit(base).hostname=='api.deepseek.com'
+                    progress_only=live is not None and prefix in ('MANAGER','EVIDENCE') and is_deepseek
+                    streaming=progress_only or (prefix=='ANSWER' and (live is not None or
+                               self.settings.get('WOT_CONTEXT_CACHE')=='1' and self.settings.get('WOT_CONTEXT_STREAM_TTFT')=='1'))
+                    if live and prefix=='ANSWER':live.begin()
                     if streaming:
                         payload.update(stream=True,stream_options={'include_usage':True})
                     response = self.session.post(base+'/chat/completions', headers=headers,
                         json=payload, timeout=(10,120),**({'stream':True} if streaming else {}))
                     if streaming and response.status_code==200:
                         from .context_cache import stream_result
-                        streamed=stream_result(response,http_start,call_record)
+                        streamed=stream_result(response,http_start,call_record,live=live,
+                            deepseek=is_deepseek,progress_only=progress_only)
                 finally:
                     call_record['http_ms']=round((time.perf_counter()-http_start)*1000,2)
             if guard:
@@ -438,13 +448,24 @@ class Client:
                 raise RuntimeError(f'{prefix} 接口 HTTP {response.status_code}；本轮不自动重试。')
             data = streamed if streaming else response.json()
             choice=data['choices'][0]
+            if live and not streaming:
+                from .live_answer import public_summary
+                summary=public_summary(choice['message'])
+                if summary:live.delta(summary=summary)
             text=choice['message'].get('content')
             usage=data.get('usage') or {}
             call_record.update(usage=usage,finish_reason=choice.get('finish_reason'))
+            meta={'model_ms':round((time.perf_counter()-began)*1000,2), 'usage':usage}
+            if tools:
+                msg=choice['message']
+                for key in ('annotations','server_tool_calls','tool_calls'):
+                    if msg.get(key):meta[key]=msg[key]
+                if meta.get('tool_calls'):
+                    return text or '',meta
             if not isinstance(text,str) or not text.strip():
                 raise ValueError(f"{prefix} 接口未返回正文（结束原因 {choice.get('finish_reason') or '未报告'}，"
                                  f"输出 token {usage.get('completion_tokens','未报告')}）。")
-            return text, {'model_ms':round((time.perf_counter()-began)*1000,2), 'usage':usage}
+            return text,meta
         except requests.RequestException:
             raise RuntimeError(f'{prefix} 连接失败或超时。') from None
         except (KeyError,IndexError,TypeError):
@@ -472,6 +493,9 @@ class Client:
             try:
                 value=validate(output)
             except (ValueError,TypeError,KeyError,AttributeError) as exc:
+                if channel=='ANSWER' or stage=='对话与记忆路由':
+                    from .live_answer import current
+                    if current.get():current.get().replace_text('')
                 if attempt_log is not None:
                     attempt_log.update(valid=False,validation_error=str(exc)[:500])
                 elif audit is not None:

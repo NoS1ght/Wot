@@ -111,7 +111,43 @@ async function api(path, body) {
 
 function emptyChat(sid = crypto.randomUUID(), name = '新对话') {
   return {sid, name, draft:'', messages:[], pending:new Map(), aliases:new Map(), closings:new Map(),
-    sequence:0, writes:Promise.resolve(), fingerprint:null, retry:null};
+    streams:new Map(), sequence:0, writes:Promise.resolve(), fingerprint:null, retry:null};
+}
+
+function withLive(chat) {
+  const result=[];
+  for(const m of chat.messages){
+    const frame=chat.streams?.get(m.request)?.frame;
+    result.push(m.followup&&frame?{...m,followup:{...m.followup,live:true,available:!frame.waiting&&(frame.available||frame.checking),waiting:frame.waiting,
+      direct:frame.direct,summary:frame.summary}}:m);
+    if((!frame?.text&&!frame?.summary) || m.confirmed || chat.messages.some(b=>b.request===m.request&&(b.after||b.confirmed)))continue;
+    const preview=chat.messages.find(b=>b.id==='p:'+m.request);
+    const anchor=preview || chat.messages.find(b=>b.request===m.request&&b.me);
+    if(preview&&!frame.text)continue;
+    if(anchor===m)result.push({id:'stream:'+m.request,request:m.request,streaming:true,
+      streamSummary:preview?'':frame.summary,s:frame.text,replyTo:m.id,me:false,t:''});
+  }
+  return result;
+}
+
+function watchReply(chat,rid) {
+  if(chat.streams.has(rid) || currentEpoch===null)return;
+  const epoch=currentEpoch,params=new URLSearchParams({session:chat.sid,request_id:rid,epoch});
+  const source=new EventSource('/api/answer-stream?'+params);
+  const entry={source,frame:null};
+  chat.streams.set(rid,entry);
+  source.onmessage=event=>{
+    if(currentEpoch!==epoch || !chats.includes(chat)){source.close();return}
+    entry.frame=JSON.parse(event.data);
+    if(chat===chats[active])paintHistory();
+    if(entry.frame.done){source.close();syncChat(chat)}
+  };
+}
+
+async function directAnswer(rid) {
+  const target={session:chats[active].sid,request_id:rid,epoch:currentEpoch};
+  try{await api('direct-answer',target);}
+  catch(error){toast(error.message)}
 }
 
 function paintHistory() {
@@ -141,6 +177,8 @@ function resetPrivateView(epoch) {
     chat.sequence++;
     chat.before=chat.since=null;
     chat.messages = [];
+    for(const entry of chat.streams.values())entry.source.close();
+    chat.streams.clear();
     chat.draft = '';
     chat.name = '新对话';
     chat.retry = chat.fingerprint = null;
@@ -173,6 +211,8 @@ function newChatAtTop(){
 
 function discardChat(chat){
   if(!chats.includes(chat))return;
+  for(const entry of chat.streams.values())entry.source.close();
+  chat.streams.clear();
   const selected=chats[active];
   chat.sequence++;
   chats.splice(chats.indexOf(chat),1);
@@ -218,6 +258,15 @@ function acceptState(chat, state) {
   chat.before=state.before;
   if(chat===chats[active])el('older').hidden=!chat.before;
   const rows = state.messages;
+  const activeStreams=new Set(rows.filter(m=>m.streaming_request).map(m=>m.request));
+  for(const rid of activeStreams)watchReply(chat,rid);
+  const streamedFinals=new Set();
+  for(const [rid,entry] of chat.streams){
+    if(!activeStreams.has(rid)){
+      if(entry.frame?.text)streamedFinals.add(rid);
+      entry.source.close();chat.streams.delete(rid);
+    }
+  }
   for (const item of rows) {
     if (item.me && item.request) {
       if (chat.pending.has(item.request)) chat.aliases.set('local:'+item.request, item.id);
@@ -241,7 +290,7 @@ function acceptState(chat, state) {
   // A real final message is required before this transition can start.
   const previous = new Map(chat.messages.map(m => [m.id, m]));
   for (const final of rows) {
-    if (!final.after) continue;
+    if (!final.after || streamedFinals.has(final.request)) continue;
     const progress = previous.get(final.after)?.followup;
     if (progress && !chat.closings.has(final.after)) {
       chat.closings.set(final.after, {start:performance.now(), progress, final});
@@ -345,6 +394,7 @@ function send() {
     try {
       const result = await api('turn', {session:chat.sid, epoch, text:s, request_id:id, quote_ref:ref, options});
       if (currentEpoch !== epoch) return;
+      watchReply(chat,id);
       chat.aliases.set(bubble.id, result.user_ref);
       await syncChat(chat);
     } catch (error) {

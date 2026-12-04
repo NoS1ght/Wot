@@ -45,6 +45,8 @@ class SecretaryService:
         refresh_portable_profiles(self._store.db,settings.get('WOT_TIMING_SAMPLES'))
         self._pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-turn')
         self._preview_pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-preview')
+        self._direct_pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='direct-answer')
+        self._streams = {}
         self._jobs_lock = threading.Lock()
         self._active = {}
         self._progress = {}
@@ -168,6 +170,8 @@ class SecretaryService:
             with self._jobs_lock:
                 self._active[rid]='等待处理'
                 self._progress[rid]=tracker
+                from .live_answer import LiveAnswer
+                self._streams[rid]=LiveAnswer(session,req['epoch'])
             self._pool.submit(self._run_request,session,rid,text,tuple(previous or ()),hybrid,
                               original,dict(options),req['epoch'])
         except Exception:
@@ -175,6 +179,7 @@ class SecretaryService:
             with self._jobs_lock:
                 self._active.pop(rid,None)
                 self._progress.pop(rid,None)
+                self._streams.pop(rid,None)
             raise
 
     def _enable_preview(self,session,req,text,hybrid,original,options,*,routed=False):
@@ -249,6 +254,9 @@ class SecretaryService:
         self._store.fail_request(request_id)
 
     def _run_request(self,session,rid,text,previous,hybrid,original,options,epoch):
+        from .live_answer import current
+        live=self._streams[rid]
+        token=current.set(live)
         def progress(stage):
             with self._jobs_lock:
                 self._active[rid]=stage
@@ -278,17 +286,51 @@ class SecretaryService:
                 tracker=self._progress.get(rid)
                 self._errors[rid]=(epoch,str(exc),self._active.get(rid,''),tracker.snapshot('error') if tracker else {})
         finally:
+            current.reset(token)
+            live.finish()
             try:
                 self._after_turn()
             finally:
                 with self._jobs_lock:
                     self._active.pop(rid,None)
                     self._progress.pop(rid,None)
+                    self._streams.pop(rid,None)
+
+    def stream_for(self,session,rid,epoch):
+        with self._jobs_lock:
+            live=self._streams.get(rid)
+            return live if live and (live.session,live.epoch)==(session,epoch) else None
+
+    def direct_answer(self,session,rid,epoch):
+        from .live_answer import current,direct_writer,answer_direct
+        live=self.stream_for(session,rid,epoch)
+        if not live:raise ValueError('这轮回答已经结束')
+        def run():
+            token=current.set(live)
+            writer=direct_writer.set(True)
+            try:
+                with closing(self._store.fork()) as store:
+                    client=models.Client(self._settings)
+                    try:result=answer_direct(store,client,session,rid)
+                    finally:client.session.close()
+                live.result.set_result(result)
+            except Exception as exc:
+                live.result.set_exception(exc)
+            finally:
+                direct_writer.reset(writer)
+                current.reset(token)
+        def start():
+            try:self._direct_pool.submit(run)
+            except RuntimeError as exc:
+                live.result.set_exception(exc)
+                raise
+        live.choose(start)
 
     def close(self):
         if self._idle_worker is not None:self._idle_worker.close()
         if self._proactive:self._proactive.close()
         self._pool.shutdown(wait=True)
+        self._direct_pool.shutdown(wait=True)
         self._preview_pool.shutdown(wait=True)
         self._store.close()
 
@@ -478,6 +520,7 @@ class SecretaryService:
                     status=active.get(rid)
                     if bubble['me'] and status:
                         bubble['read']=status!='queued'
+                        if rid in getattr(self,'_streams',{}):bubble['streaming_request']=True
                     if status and bubble['id'].startswith('p:'):
                         with self._jobs_lock:
                             progress=self._progress.get(rid)

@@ -209,13 +209,19 @@ def observe(calls,snap):
                 calls=reports)
 
 
-def stream_result(response,started,record):
+def stream_result(response,started,record,*,live=None,deepseek=False,progress_only=False):
     """Measure time to first visible content; reasoning and empty deltas do not count."""
     pieces=[]
     usage={}
     reason=None
     finished=False
+    visible=None if record.get('stage')=='初答核对' else True
+    opening=''
+    metadata={}
+    functions={}
     try:
+        if 'application/json' in getattr(response,'headers',{}).get('Content-Type',''):
+            return response.json()
         for line in response.iter_lines(chunk_size=1):
             if not line.startswith(b'data:'):continue
             data=line[5:].strip()
@@ -225,12 +231,34 @@ def stream_result(response,started,record):
             item=json.loads(data)
             if item.get('usage'):usage=item['usage']
             for choice in item.get('choices',[]):
-                content=choice.get('delta',{}).get('content')
+                delta=choice.get('delta',{})
+                for key in ('annotations','server_tool_calls'):
+                    if delta.get(key):metadata.setdefault(key,[]).extend(delta[key])
+                for fragment in delta.get('tool_calls') or []:
+                    call=functions.setdefault(fragment.get('index',0),dict(type='function',id='',function=dict(name='',arguments='')))
+                    if fragment.get('id'):call['id']=fragment['id']
+                    for key in ('name','arguments'):
+                        call['function'][key]+=(fragment.get('function') or {}).get(key) or ''
+                content=delta.get('content')
+                if live:
+                    from .live_answer import public_summary
+                    summary=public_summary(delta,deepseek=deepseek)
+                    if summary:live.delta(summary=summary)
                 if content:
                     if not pieces:record['ttft_ms']=round((time.perf_counter()-started)*1000,2)
                     pieces.append(content)
+                    if live and not progress_only and visible is not False:
+                        if visible is None:
+                            opening+=content
+                            prefix=opening.lstrip()
+                            if prefix:
+                                visible=not prefix.startswith(('{','```json'))
+                                if prefix.startswith('`') and '```json'.startswith(prefix):visible=None
+                                if visible:live.delta(text=opening)
+                        else:live.delta(text=content)
                 reason=choice.get('finish_reason') or reason
         if not finished and not reason:raise RuntimeError('回答流中途断开')
-        return dict(choices=[dict(message=dict(content=''.join(pieces)),finish_reason=reason)],usage=usage)
+        if functions:metadata['tool_calls']=[functions[i] for i in sorted(functions)]
+        return dict(choices=[dict(message=dict(content=''.join(pieces),**metadata),finish_reason=reason)],usage=usage)
     finally:
         response.close()

@@ -85,6 +85,9 @@ class Engine:
             trace['quote_ref']=req['quote_ref']
         def advance(label):
             nonlocal stage,stage_start
+            from .live_answer import current
+            live=current.get()
+            if live:live.checkpoint(seal=label.startswith('记录模块'))
             current=time.perf_counter()
             trace['stage_times'].append(dict(stage=stage,ms=round((current-stage_start)*1000,2)))
             stage,stage_start=label,current
@@ -108,6 +111,10 @@ class Engine:
                               answer_message_id=saved['answer_message_id'],epoch=saved['epoch'])
                 return result
             except Exception as exc:
+                from .live_answer import current
+                live=current.get()
+                if live and live.result is not None:
+                    return live.result.result()
                 self.store.fail_request(request_id)
                 trace['error_type']=type(exc).__name__
                 trace.update(error_stage=stage,error_message=str(exc)[:500])
@@ -217,15 +224,14 @@ class Engine:
                     trace['memory_route_fallback']=dict(error_type=type(exc).__name__,reason=str(exc)[:300])
                     decision={'mode':'foreground'}
                 trace['memory_route']=decision['mode']
+                if decision['mode']=='foreground':
+                    from .live_answer import current
+                    if current.get():current.get().replace_text('')
                 if decision['mode'] in ('chat','defer'):
                     self.store.request_phase(rid,'readonly')
-                    answer=decision['reply']
-                    metrics=dict(request_id=rid,total_ms=round((time.perf_counter()-began)*1000,2),
-                        answer_mode='conversation',answer_usage={},memory_route=decision['mode'])
-                    self.store.add_answer(session,answer,user_message=user_message,request_id=rid,metrics=metrics,
-                        trace=dict(trace,answer=answer),defer_memory=decision['mode']=='defer')
-                    return dict(answer=answer,memories=[],ids=[],receipts=[],messages=[],metrics=metrics,
-                                mutated=False,epoch=self.store.epoch())
+                    from .live_answer import answer_direct
+                    return answer_direct(self.store,self.client,session,rid,memory_route=decision['mode'],
+                                         history=recent,trace=trace,began=began)
             start_preview=getattr(self.client,'start_foreground_preview',None)
             if async_memory.enabled(getattr(self.client,'settings',{})) and callable(start_preview):
                 start_preview()
@@ -270,6 +276,9 @@ class Engine:
                     items=[query if i is detail else i for i in items]
             readonly=bool(items) and all(i.get('kind') in ('query','chat') for i in items)
             self.store.request_phase(rid,'readonly' if readonly else 'writing')
+            from .live_answer import current
+            live=current.get()
+            if live:live.enable(readonly and not confirmation and not parent_context)
             # Only self-contained assertions can plan before an earlier writer publishes.
             # Ambiguous references and reads still require the preceding conversation state.
             plan_in_parallel=bool(items) and not quote and all(

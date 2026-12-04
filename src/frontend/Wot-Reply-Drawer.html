@@ -132,15 +132,21 @@ function rings(p,x,y,a,b){
 }
 function thread(p,msgs,expanded=null,receipts=true){
   let y=15,out='';for(const m of msgs){
+    if(m.streamSummary){
+      out+=rings(p,42,y+10,0,0)+txt(63,y+15,Array.from(m.streamSummary.replace(/\s+/g,' ')).slice(-21).join(''),13,p.ink);
+      y+=30;
+      if(!m.s)continue;
+    }
     const md=bubbleMarkdown.get(m.id), q=m.quote;
     const rows=md?null:wrap(m.s,18);
     const measured=md?md.width:Math.max(...rows.map(row=>Array.from(row).reduce((v,c)=>v+units(c),0)*16));
     const task=!m.me&&m.followup;
-    const w=Math.min(348,Math.max(q?256:m.replyTo?192:58,measured+34)),x=m.me?408-w:24;
+    const w=Math.min(348,Math.max(task?.live?292:q?256:m.replyTo?192:58,measured+34)),x=m.me?408-w:24;
     const quoteHeight=q?33:0;
     const h=(md?md.height:rows.length*25)+21+quoteHeight, fill=m.me?p.send:p.bubble,fg=m.me?p.onSend:p.ink;
     const details=expanded===m.id;
-    const drawerH=task?(details?92:40)*task.open:0;
+    const extra=task?.summary?24:0;
+    const drawerH=task?((details?92:40)+extra)*task.open:0;
     let bubble=rect(x,y,w,h+drawerH,21,fill);
     const end=m.me?x+w:x,sgn=m.me?1:-1;
     if(!task)bubble+=`<path d="M${end-sgn*23} ${y+h-2} Q${end-sgn*3} ${y+h+1} ${end+sgn*3} ${y+h-1} Q${end-sgn*3} ${y+h-5} ${end-sgn*1} ${y+h-22} L${end-sgn*12} ${y+h-20} Z" fill="${fill}"/>`;
@@ -149,7 +155,7 @@ function thread(p,msgs,expanded=null,receipts=true){
       bubble+=rect(x+16,y+12,2,22,1,p.quote)+icon('reply',x+25,y+17,12,p.quote)+txt(x+43,y+28,excerpt.slice(0,14).join('')+(excerpt.length>14?'…':''),13,p.quote);
     }
     if(rows)rows.forEach((s,i)=>bubble+=txt(x+17,y+29+quoteHeight+i*25,s,16,fg));
-    out+=action('reply:'+m.id,'引用这条消息',bubble);
+    out+=m.streaming?bubble:action('reply:'+m.id,'引用这条消息',bubble);
     if(md)out+=`<foreignObject x="${x+17}" y="${y+10+quoteHeight}" width="${w-34}" height="${md.height}" data-do="reply:${esc(m.id)}"><div xmlns="http://www.w3.org/1999/xhtml" class="wot-markdown">${md.html}</div></foreignObject>`;
     y+=h;
     if(m.confirmed){out+=action('confirmed:'+m.confirmed,'查看本轮核对的记忆',hit(x,y,87,28)+txt(x+4,y+20,'✓ 已确认',13,p.sub));y+=27}
@@ -158,10 +164,18 @@ function thread(p,msgs,expanded=null,receipts=true){
       const clip='reply-drawer-'+Array.from(m.id,c=>c.codePointAt(0).toString(16)).join('-');
       out+='<defs><clipPath id="'+clip+'">'+rect(x,y-h,w,h+drawerH,21,'white')+'</clipPath></defs>';
       let row=rect(x,y,w,drawerH,0,p.drawer)+line(x+14,y+.5,x+w-14,y+.5,p.line);
-      let content=rings(p,x+24,y+20,task.memory,task.compose)+txt(x+44,y+24,'正在准备补充回答',12,p.sub)+icon('next',x+w-24,y+14,12,p.sub);
-      if(details)content+=txt(x+17,y+56,task.sample_basis==='参考试用样本'?'预计剩余 · 试用样本':'预计剩余',12,p.sub)+txt(x+w-16,y+56,task.eta==null?'暂无估算':Math.ceil(task.eta)+' 秒',12,p.sub,'text-anchor="end"')+txt(x+17,y+78,'执行节点',12,p.sub)+txt(x+w-16,y+78,task.index+'/'+task.total,12,p.sub,'text-anchor="end"');
+      const rowY=y+extra;
+      let content=task.summary?txt(x+42,y+19,Array.from(task.summary.replace(/\s+/g,' ')).slice(-18).join(''),13,p.ink):'';
+      content+=rings(p,x+24,rowY+20,task.memory,task.compose)+txt(x+44,rowY+24,task.waiting?'已选择直接回答':task.direct?'正在直接回答':'正在准备补充回答',12,p.sub)+icon('next',x+w-24,rowY+14,12,p.sub);
+      if(details)content+=txt(x+17,rowY+56,task.sample_basis==='参考试用样本'?'预计剩余 · 试用样本':'预计剩余',12,p.sub)+txt(x+w-16,rowY+56,task.eta==null?'暂无估算':Math.ceil(task.eta)+' 秒',12,p.sub,'text-anchor="end"')+txt(x+17,rowY+78,'执行节点',12,p.sub)+txt(x+w-16,rowY+78,task.index+'/'+task.total,12,p.sub,'text-anchor="end"');
       row+='<g opacity="'+task.open+'">'+content+'</g>';
       out+='<g clip-path="url(#'+clip+')">'+action('progress:'+m.id,'查看补充回答进度',row)+'</g>';
+      if(task.available){
+        const bx=x+w-112;
+        out+=action('direct:'+m.request,'直接回答',rect(bx,rowY+5,77,30,14,p.chip)+txt(bx+38,rowY+25,'直接回答',14,p.accent,'text-anchor="middle"'));
+      } else if(task.live && !task.direct){
+        out+='<g aria-disabled="true"><title>识别为只读问题后可直接回答</title>'+txt(x+w-73,rowY+24,'直接回答',14,p.sub,'text-anchor="middle"')+'</g>';
+      }
       y+=drawerH;
     }
     y+=20;
@@ -178,7 +192,7 @@ const urlTheme=new URLSearchParams(location.search).get('theme');
 let mode=['light','dark'].includes(urlTheme)?urlTheme:storage.read('theme',matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light');
 let receipts=storage.read('receipts',true),expanded=null,quoted=null;
 let chats=[],active=0,toastTimer=null;
-const msgs=()=>chats[active].messages;
+const msgs=()=>typeof withLive==='function'?withLive(chats[active]):chats[active].messages;
 function resize(){el('stage').style.setProperty('--scale',Math.min(innerWidth/432,innerHeight/768))}
 function renderHistory(){
  el('older').hidden=!chats[active]?.before;
@@ -230,6 +244,7 @@ function openDrawer(){lastFocus=document.activeElement;el('backdrop').hidden=fal
 function switchTo(i){chats[active].draft=el('draft').value;active=i;el('draft').value=chats[i].draft;quoted=null;expanded=null;refresh();toBottom();syncChat(chats[active])}
 function dispatch(a){
  const [kind,...parts]=a.split(':');const id=parts.join(':');
+ if(kind==='direct'){directAnswer(id);return}
  if(kind==='confirmed'){showProof(Number(id));return}
  if(kind==='menu')openDrawer();if(kind==='theme')theme(mode==='light'?'dark':'light');if(kind==='avatar')avatarMenu.toggle();if(kind==='send')send();
  if(kind==='new' && booted){if(msgs().length || active!==0){
@@ -237,7 +252,7 @@ function dispatch(a){
  }else{
    saveEmptyChat(chats[active]);
  }el('draft').focus()}
- if(kind==='reply'){let m=msgs().find(v=>v.id===id);if(m){quoted={id,who:m.me?'我':assistantName||'助手',s:bubbleMarkdown.excerpt(m).replace(/\n/g,' ')};refresh();el('draft').focus()}}
+ if(kind==='reply'){let m=msgs().find(v=>v.id===id);if(m&&!m.streaming){quoted={id,who:m.me?'我':assistantName||'助手',s:bubbleMarkdown.excerpt(m).replace(/\n/g,' ')};refresh();el('draft').focus()}}
  if(kind==='progress'){expanded=expanded===id?null:id;refresh();if(expanded)el('history').querySelector('[data-do="'+CSS.escape('progress:'+id)+'"]').scrollIntoView({block:'nearest'})}
 }
 document.addEventListener('click',e=>{
