@@ -73,6 +73,7 @@ class DerivationWorker:
         self._working=False
         self._closed=False
         self._idle_until=0.
+        self._foreground_priority=str(getattr(client,'settings',{}).get('WOT_ASYNC_MEMORY','0'))=='1'
 
     def close(self):
         with self.store.lock:
@@ -128,6 +129,11 @@ class DerivationWorker:
         with self.store.lock:
             if self._closed:
                 return []
+            if self._foreground_priority:
+                from .async_memory import busy
+                if busy(db,0):
+                    self._idle_until=now+self.IDLE_SECONDS
+                    return []
             with db:
                 db.execute('BEGIN IMMEDIATE')
                 db.execute("""UPDATE derivation_jobs SET state='failed',owner=NULL,error_type='LeaseExpired'
@@ -181,6 +187,12 @@ class DerivationWorker:
                 if self._closed:return changed
                 with db:
                     db.execute('BEGIN IMMEDIATE')
+                    if self._foreground_priority:
+                        from .async_memory import busy
+                        if busy(db,0):
+                            db.execute("""UPDATE derivation_jobs SET owner=NULL,state='pending',attempts=max(0,attempts-1),
+                                available_at=? WHERE owner=?""",(time.time()+self.IDLE_SECONDS,owner))
+                            return changed
                     mid=payload['id']
                     owned=db.execute('SELECT 1 FROM derivation_jobs WHERE revision_id=? AND owner=?',
                                      (mid,owner)).fetchone()

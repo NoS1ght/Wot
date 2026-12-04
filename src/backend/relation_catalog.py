@@ -220,7 +220,8 @@ def review_one(store):
     if not db.relation_judge:
         return False
     with store.lock,db:
-        db.execute('BEGIN IMMEDIATE')
+        db.execute('BEGIN')
+        version=db.execute('PRAGMA data_version').fetchone()[0]
         row=db.execute("""SELECT c.*,p.attempts FROM relation_review p JOIN relation_catalog c USING(relation_id)
             WHERE due<=? ORDER BY due,relation_id LIMIT 1""",(time.time(),)).fetchone()
         if not row:return False
@@ -228,18 +229,25 @@ def review_one(store):
         context=[dict(r) for r in db.execute("""SELECT DISTINCT f.subject,f.object,q.quote FROM fact_entries f
             JOIN quoted_ranges q ON q.id=f.ref_id JOIN readable_revisions a ON a.id=f.revision_id
             WHERE f.relation_id=?""",(rid,))]
+    verdict={}
+    error=None
+    if context:
+        try:
+            verdict=match(db,name,context,(),False,exclude=rid)
+            if verdict.get('uncertain'):raise ValueError('现有来源不足以判定等价')
+        except sqlite3.Error:
+            raise
+        except Exception as exc:
+            error=type(exc).__name__
+    with store.lock,db:
+        db.execute('BEGIN IMMEDIATE')
+        if version!=db.execute('PRAGMA data_version').fetchone()[0]:return False
+        if error:
+            delay=min(86400,60*2**min(10,row['attempts']))
+            db.execute('UPDATE relation_review SET attempts=attempts+1,due=?,error=? WHERE relation_id=?',
+                       (time.time()+delay,error,rid))
+            return True
         if context:
-            try:
-                verdict=match(db,name,context,(),True,exclude=rid)
-                if verdict.get('uncertain'):
-                    raise ValueError('现有来源不足以判定等价')
-            except sqlite3.Error:
-                raise
-            except Exception as exc:
-                delay=min(86400,60*2**min(10,row['attempts']))
-                db.execute('UPDATE relation_review SET attempts=attempts+1,due=?,error=? WHERE relation_id=?',
-                           (time.time()+delay,type(exc).__name__,rid))
-                return True
             if verdict.get('id') and verdict.get('alias'):
                 target=verdict['id']
                 db.execute("""UPDATE OR IGNORE fact_entries SET relation_id=?,relation=?,

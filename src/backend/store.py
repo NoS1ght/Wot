@@ -1195,6 +1195,7 @@ class Store:
                     target=operations[0]['target_id']
                     proposal=dict(memory_ops[0],action='UPDATE',target_id=target,matches=[target])
                     comparison=dict(operations=[proposal],checks=write_jobs.stamps(self.db,[proposal]))
+                    if payload.get('idle_memory'):comparison['idle_memory']=True
                     self.db.execute("UPDATE memory_write_jobs SET state='compare',payload=?,due=0 WHERE job_key=?",
                                     (write_jobs.wire(comparison),write_job))
                     return [dict(action='REVIEW_QUEUED',intent_id=proposal.get('intent_id'))],False
@@ -1319,6 +1320,10 @@ class Store:
                     self.bump(privacy=mutating,keep_display=keep_display,
                               clear_display=any(o['action']=='CLEAR_CONTEXT' for o in operations))
                     if keep_display:
+                        if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='idle_memory_jobs'").fetchone():
+                            self.db.execute("""UPDATE idle_memory_jobs SET epoch=?,state='pending',lease=NULL,due=0
+                                WHERE epoch=? AND state IN ('running','pending') AND context_end IN
+                                (SELECT id FROM messages WHERE usable)""",(self.epoch(),self.epoch()-1))
                         self.db.execute("""UPDATE memory_write_jobs SET epoch=? WHERE epoch=? AND
                             (source_id IN (SELECT id FROM messages WHERE usable) OR source_id=?)""",
                             (self.epoch(),self.epoch()-1,source_message))
@@ -1336,7 +1341,7 @@ class Store:
                 return receipts, mutating
 
     def add_answer(self, session, text, written=(), cited=(), user_message=None, recall=None, details=None, asked=None, retrieval=None, choices=(), choice_source=None,
-                   *, request_id=None,metrics=None,trace=None,trace_epoch=None):
+                   *, request_id=None,metrics=None,trace=None,trace_epoch=None,defer_memory=False):
         with self.lock,self.db:
             self.db.execute('BEGIN IMMEDIATE')
             self.guard_request(request_id,inside_transaction=True)
@@ -1374,6 +1379,9 @@ class Store:
                     if recall:
                         self.db.execute('INSERT OR REPLACE INTO logs.recall_summaries VALUES(?,?)',(mid,recall))
                     self.db.execute('INSERT OR REPLACE INTO bubble_details VALUES(?,?,?)',(mid,json.dumps(written),json.dumps(cited)))
+            if defer_memory:
+                from .async_memory import enqueue
+                enqueue(self,request_id)
             if metrics is not None:
                 self._write_metrics(session,metrics,trace if trace_epoch is None or trace_epoch==self.epoch() else None)
         self._notify()

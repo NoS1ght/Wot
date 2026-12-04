@@ -192,16 +192,41 @@ class Engine:
                             text=pair[2]
                             previous=()
                             decomposition=(tail_items,tail_metric)
-            history = self.store.planning_history(session,before_user_id=user_message)
             quote=self.store.request_quote(session,rid)
             explicit_preview=bool(quote and quote['kind']=='preview' and not quote.get('inferred'))
             parent_context=self.store.clarification_context(session,rid,include_quotes=True)
+            from . import async_memory
+            if (async_memory.enabled(getattr(self.client,'settings',{})) and not quote and not parent_context
+                    and not confirmation and not self.store.pending_changes(session,rid)
+                    and not self.store.followup_candidates(session,rid)):
+                progress('管理助手 · 判断本轮是否需要记忆')
+                try:
+                    recent=[dict(m) for m in reversed(list(self.store.db.execute(
+                        """SELECT role,text FROM messages WHERE session=? AND usable AND id<? ORDER BY id DESC LIMIT 12""",
+                        (session,user_message))))]
+                    decision=async_memory.route(self.client,text,recent)
+                except (ValueError,RuntimeError):
+                    decision={'mode':'foreground'}
+                trace['memory_route']=decision['mode']
+                if decision['mode'] in ('chat','defer'):
+                    self.store.request_phase(rid,'readonly')
+                    answer=decision['reply']
+                    metrics=dict(request_id=rid,total_ms=round((time.perf_counter()-began)*1000,2),
+                        answer_mode='conversation',answer_usage={},memory_route=decision['mode'])
+                    self.store.add_answer(session,answer,user_message=user_message,request_id=rid,metrics=metrics,
+                        trace=dict(trace,answer=answer),defer_memory=decision['mode']=='defer')
+                    return dict(answer=answer,memories=[],ids=[],receipts=[],messages=[],metrics=metrics,
+                                mutated=False,epoch=self.store.epoch())
+            start_preview=getattr(self.client,'start_foreground_preview',None)
+            if async_memory.enabled(getattr(self.client,'settings',{})) and callable(start_preview):
+                start_preview()
             def parent_background(context):
                 if not context:
                     return []
                 body=json.dumps(context,ensure_ascii=False)
                 return [dict(role='context',text='用户关联的初答所在轮次，仅用于理解本轮指代。只处理当前原话提出的新指令，切勿重做历史操作。\n'
                              +body[i:i+1400]) for i in range(0,len(body),1400)]
+            history=self.store.planning_history(session,before_user_id=user_message)
             parent_history=parent_background(parent_context)
             planning_text=text
             history+=parent_history+self.store.quote_history(session,rid)
