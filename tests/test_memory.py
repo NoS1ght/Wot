@@ -188,6 +188,29 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(cutoff([.70,.69,.68,.67,.66]),(5,'no_drop'))
         self.assertEqual(cutoff([0,0,0]),(0,'all_zero'))
 
+    def test_qwen_curve_keeps_the_head_without_one_large_gap(self):
+        from v3.src.backend.retrieval import curve_cutoff
+        values=[.86,.81,.76,.71,.66,.65,.64,.63,.62,.61,.60]
+        self.assertEqual(curve_cutoff(values),(4,'score_knee'))
+        self.assertEqual(curve_cutoff([.7]*12),(12,'no_drop'))
+        self.assertEqual(curve_cutoff([0]*8),(0,'all_zero'))
+        self.assertEqual(curve_cutoff([.7]*14+[.1]),(14,'score_step'))
+        self.assertEqual(curve_cutoff(np.linspace(.8,.1,40)),(40,'no_drop'))
+
+        class Scored:
+            def encode(self,texts,**kwargs):
+                return np.array([[1.,0.] if t.startswith(QWEN_QUERY_PREFIX) else
+                    [values[int(t.split()[0])],np.sqrt(1-values[int(t.split()[0])]**2)] for t in texts],dtype=np.float32)
+        for n in range(len(values)):
+            self.store.commit('test',str(n),[fact(str(n))])
+        idx=Index(self.store,QWEN_MODEL,Scored())
+        with patch.dict('os.environ',{'WOT_QWEN_CUTOFF':'curve'}):
+            rows,stats=idx.search('问题',hybrid=True)
+            self.assertEqual([r['text'] for r in rows],['0','1','2','3'])
+            self.assertEqual(stats['cut_reason'],'score_knee')
+        with patch.dict('os.environ',{'WOT_QWEN_CUTOFF':'gap'}):
+            self.assertEqual(len(idx.search('问题',hybrid=True)[0]),len(values))
+
     def test_ordering_preserves_set(self):
         rows=[{'id':3},{'id':1},{'id':4}]
         self.assertEqual([r['id'] for r in ordered(rows,[1,2,3])],[1,3,4])

@@ -80,7 +80,8 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
     reports=[]
     allowed_by_report={}
     commitment_checks={}
-    max_rounds=min(2,max(0,int(plan['budget'].get('followups',2))))
+    dual_lookup=plan.get('_dual_lookup',False)
+    max_rounds=0 if dual_lookup else min(2,max(0,int(plan['budget'].get('followups',2))))
     def retrieve(p,q,cursor=0,phase='查询'):
         scope=set()
         while True:
@@ -114,7 +115,7 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
     root=retrieve(plan,query)
     reports.append(root)
     searched_views = {query.strip().casefold()}
-    if (plan.get('_perspectives') and plan['operation'] in ('lookup','overview') and plan['view']=='current'
+    if (not dual_lookup and plan.get('_perspectives') and plan['operation'] in ('lookup','overview') and plan['view']=='current'
             and plan['budget'].get('followups') != 0
             and not (root.get('exact_ids') and root.get('coverage') == 'complete')):
         for view_query in plan['_perspectives']:
@@ -343,6 +344,10 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
     else:reason=main['stop_reason']
     receipt=dict(action='QUERY_RESULT',operation=plan['operation'],answer_status=status,coverage=coverage,
                  missing_facts=missing,coverage_reasons=issues,stop_reason=reason,next_cursor=main['next_cursor'])
+    if dual_lookup:
+        scoring=main.get('scoring') or {}
+        receipt.update(single_pass=True,semantic_effective_count=scoring.get('effective_count',0),
+                       verification_only_ids=[i for i in scoring.get('fallback_ids',()) if i not in main.get('exact_ids',())])
     if 'aggregate' in main:
         receipt['aggregate']=dict(main['aggregate'],complete=not any(x for x in issues if x!='仍有下一页'))
     receipt['retrieval_coverage']=coverage
@@ -360,6 +365,17 @@ def source_mode(request):
     if re.search(r'原话|原句|原文|逐字|当时.{0,6}怎么说|exact wording|verbatim',request,re.I):
         return 'quote'
     return None
+
+
+def ordinary_fact_query(q,items):
+    plan=q['plan']
+    key=q['intent_id']
+    return (plan['operation']=='lookup' and plan['view']=='current'
+            and plan['completeness']=='sufficient' and plan.get('evidence_detail','facts') in ('facts','summary')
+            and not source_mode(items[key]['quote']) and not plan['subqueries'] and not plan['ambiguities']
+            and (q.get('evidence_need') or {}).get('shape') not in ('inference','comparison')
+            and not items[key].get('depends_on') and not any(key in item.get('depends_on',[]) for item in items.values())
+            and not plan['budget'].get('page_size'))
 
 
 def run_queries(store, index, client, queries, hybrid, previous, anchor, start, end, message, progress, items, fulfilled=()):
@@ -383,6 +399,7 @@ def run_queries(store, index, client, queries, hybrid, previous, anchor, start, 
         # Preserve the user's discriminating words even when the manager paraphrases or translates.
         lookup=original if original.strip() else query['query']
         plan['_reformulation']=query['query']
+        plan['_dual_lookup']=ordinary_fact_query(query,items)
         if source_retrieval_enabled():
             plan['_perspectives'] = list(query.get('perspectives', ()))
         selected, metrics, report = run(db,idx,model,plan,lookup,hybrid,previous,anchor,start,end,notify)
@@ -495,6 +512,9 @@ def run_queries(store, index, client, queries, hybrid, previous, anchor, start, 
     stats = dict(steps[0]['outcome'].get('scoring', {})) if steps else {}
     stats.update(selection=stats.get('selection','structured'), steps=steps,
                  fallback_ids=sorted(set(rows)-strong_ids), raw_ids=sorted(raw_ids),full_ids=sorted(full_ids),source_reasons=source_reasons)
+    if len(steps)>1 and all((s['outcome'].get('scoring') or {}).get('dual_lookup') for s in steps):
+        effective={mid for s in steps for lane in s['outcome']['scoring']['lanes'] for mid in lane['effective_ids']}
+        stats['effective_count']=len(effective)
     stats['blocked_plans']=sum(r['answer_status']=='unsupported' for r in reports.values())
     if timings:
         stats['parallel_query_stages']=timings
@@ -518,6 +538,8 @@ def recall_summary(stats, selected_count):
         if direct_count is not None:
             return f'实体概览命中 {direct_count} 条直接事实，合并召回 {selected_count} 条。'
         if scoring.get('cut_reason')=='no_candidates':
+            if scoring.get('dual_lookup'):
+                return f'语义检索有效召回 0 条，无可核对候选。本轮合并召回 {selected_count} 条。'
             return f'语义候选 0 条；本轮合并召回 {selected_count} 条。'
         return f'本轮召回 {selected_count} 条。'
     count = scoring['retained']

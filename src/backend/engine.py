@@ -854,6 +854,10 @@ class Engine:
                     for step in steps:
                         outcome=step['outcome']
                         score=outcome.get('scoring',{})
+                        for lane_no,lane in enumerate(score.get('lanes',[])):
+                            trail.append(dict(stage=('原句召回' if lane_no==0 else '改写句召回')+' · '+lane['query'],
+                                count=len(lane['effective_ids']),ids=lane['effective_ids'],
+                                summary=f"过线并截断后 {len(lane['effective_ids'])} 条"))
                         if outcome.get('entity_rows'):
                             trail.append(dict(stage='定位实体 · '+'、'.join(outcome['entities']),count=len(outcome['entity_rows']),
                                 ids=outcome['entity_rows'],summary='按实体名称、三元式端点或别名定位'))
@@ -993,17 +997,20 @@ class Engine:
                         messages[0]['content'] += '\n列举结果须有原文明确满足用户条件。核验中的否定、待定、第三方陈述或另一个对象只可解释排除，不能当作已确认成员；未核实的名单不能宣称完整。'
                     if not questions and not queries:
                         questions = [reader_focus]
+                    single_pass=bool(reports) and all(r.get('single_pass') for r in reports.values())
                     if evidence and not receipt_only:
                         # Program-verified fields, explicit source reads and structured matches
                         # must remain available even if the semantic screener disagrees.
                         protected = set(search_metrics.get('raw_ids', ()))
                         effective_mode = evidence_filter_mode or settings.get('MEMORY_EVIDENCE_FILTER','llm')
+                        if single_pass and effective_mode not in ('fast','llm'):
+                            effective_mode='fast'
                         for step in steps:
                             outcome = step['outcome']
                             if effective_mode == 'source':
                                 p = step.get('plan') or plans.get(step.get('intent_id','root'), {})
                                 protected.update(scoped_exact_ids(p, outcome, packets))
-                            else:
+                            elif not reports.get(step.get('intent_id','root'),{}).get('single_pass'):
                                 protected.update(outcome.get('exact_ids', ()))
                             if outcome.get('operation') in ('list','aggregate','relation','history') and 'source_scope_ids' not in outcome:
                                 protected.update(outcome['hits'])
@@ -1012,11 +1019,17 @@ class Engine:
                                                  if effective_mode=='source' else outcome['hits'])
                         ordered_packets = {item['id']: packets[item['id']] for item, _ in evidence}
                         approved, screening = select_evidence(
-                            self.client, questions, ordered_packets, protected, progress=progress, mode=evidence_filter_mode,
+                            self.client, questions, ordered_packets, protected, progress=progress, mode=effective_mode,
                             source_reader=lambda ids: read_spans(self.store.db, ordered_packets, ids),
                             neighbor_reader=lambda ids: neighboring_candidates(self.store.db, ordered_packets, ids),
                             observation_reader=lambda ids: read_observations(self.store.db, ordered_packets, ids))
                         evidence = [(item, block) for item, block in evidence if item['id'] in approved]
+                        if single_pass:
+                            labels={mid:kind for batch in screening['batches'] if batch.get('status')=='reviewed'
+                                    for kind in ('keep','uncertain') for mid in batch[kind]}
+                            evidence=[(item,json.dumps(dict(json.loads(block),relevance=labels.get(item['id'],'unchecked')),
+                                            ensure_ascii=False,separators=(',',':'))) for item,block in evidence]
+                            messages[0]['content']+='\nrelevance 是本次筛选结果。结合事实判断对象、否定和条件。弱候选、待定或未经核验的资料须有直接依据才能回答。没有支持时只说本轮未查到。'
                         pending_review = set(screening.get('pending_ids', ()))
                         if pending_review:
                             messages[0]['content'] += '\n本轮部分来源尚待核验。只回答有证据的部分，说明未能核实的部分，不能据此声称不存在或已找全。'
@@ -1094,7 +1107,19 @@ class Engine:
                         tiers={'answer_evidence':[],'supporting_context':[]}
                         focused=tier_inputs
                         tier_log={}
-                        if evidence:
+                        if evidence and single_pass:
+                            # A joint verdict identifies relevance to at least one question;
+                            # only a single question has an unambiguous owner for that verdict.
+                            for item,_ in evidence:
+                                mid=item['id']
+                                if len(questions)==1 and labels.get(mid)=='keep':
+                                    tiers['answer_evidence'].append(mid)
+                                    answer_questions[mid]=[1]
+                                else:
+                                    tiers['supporting_context'].append(mid)
+                            tier_log=dict(answer_questions=answer_questions,method='single_relevance_pass')
+                            trace['evidence_tier_review']=dict(classification=tier_log)
+                        elif evidence:
                             from .evidence_tiers import partition_evidence
                             progress('管理助手 · 提取本轮提问的重点')
                             focused,focus_log=self.client.evidence_focus(tier_inputs)

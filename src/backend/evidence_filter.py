@@ -29,7 +29,7 @@ def batches(rows, batch_size, batch_chars):
 
 def evidence_card(mid, item, packet):
     card = {k: v for k, v in packet.items() if k in (
-        'summary','facts','as_of','state','event_start','event_end','time_kind','certainty')}
+        'summary','facts','as_of','state','event_start','event_end','time_kind','certainty','weak_candidate')}
     card.setdefault('summary', item['text'])
     return {'id': mid, **card}
 

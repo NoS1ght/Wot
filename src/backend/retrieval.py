@@ -1,5 +1,6 @@
 """增量文档编码、按版本复用 BM25、RRF 和稳定排序。"""
 import hashlib
+import math
 import json
 import os
 import re
@@ -128,6 +129,47 @@ def curve_cutoff(values):
     if gaps[step] > .5 * (scores[0] - scores[-1]):
         return step + 1, 'score_step'
     return n, 'no_drop'
+
+
+def merge_query_scores(ids, lanes, cutoff_fn, minimum):
+    """Cut each wording independently, then union real hits or take one joint weak prefix."""
+    if minimum is not None and (not math.isfinite(minimum) or not -1 <= minimum <= 1):
+        raise ValueError('语义最低余弦分须在 -1 到 1 之间')
+    peaks = {}
+    strong = set()
+    details = []
+    ranks = []
+    for query, scores in lanes:
+        order = sorted(ids, key=lambda mid: (-scores[mid], mid))
+        ranks.append({mid:rank for rank,mid in enumerate(order,1)})
+        values = [scores[mid] for mid in order]
+        end, reason = cutoff_fn(values)
+        kept = [mid for mid in order[:end] if minimum is None or scores[mid] >= minimum]
+        if order and minimum is not None and values[0] < minimum:
+            reason = 'below_minimum'
+        strong.update(kept)
+        details.append(dict(query=query, raw_peak=values[0] if values else None,
+                            cut_reason=reason, natural_cut=end, effective_ids=kept,
+                            retained_scores=[scores[i] for i in kept],
+                            top3=[dict(id=i,score=scores[i]) for i in order[:3]]))
+        for mid in order:
+            peaks[mid] = max(peaks.get(mid, -float('inf')), scores[mid])
+    ordered = sorted(peaks, key=lambda mid: (-peaks[mid], mid))
+    ranked = [mid for mid in ordered if mid in strong] if strong else ordered[:3]
+    for detail,rank,(_,scores) in zip(details,ranks,lanes):
+        detail['union_scores']=[dict(id=i,rank=rank[i],score=scores[i]) for i in ranked]
+    omitted = next((mid for mid in ordered if mid not in strong and mid not in ranked), None)
+    report = dict(selection='adaptive',cut_reason='dual_union' if strong else 'weak_fallback' if ranked else 'no_candidates',
+                  dual_lookup=True,minimum_score=minimum,lanes=details,raw_peak=peaks[ordered[0]] if ordered else 0,
+                  candidates=len(ids),eligible=len(ids),effective_count=len(strong),natural_cut=len(strong),
+                  retained=len(ranked),k_fetch=len(ranked),fallback_ids=[] if strong else ranked.copy(),
+                  distribution=[dict(id=i,strength=peaks[i],query_scores=[scores[i] for _,scores in lanes]) for i in ordered],
+                  exhausted=len(ranked)==len(ordered))
+    report['stop_reason']=report['cut_reason']
+    if ranked:
+        report['boundary']=dict(last=peaks[ranked[-1]],next=peaks.get(omitted),
+                                fallback_scores=[] if strong else [peaks[i] for i in ranked],diversified=False)
+    return ranked, report
 
 
 class Index:
@@ -351,6 +393,53 @@ class Index:
 
     def search(self, query, top_k=None, hybrid=True, kind=None, start=None, end=None, previous=(), require_dated=False, allowed_ids=None, preselected_ids=()):
         return self._stable(self._search,query,top_k,hybrid,kind,start,end,previous,require_dated,allowed_ids,preselected_ids)
+
+    def search_pair(self, original, rewrite, hybrid, allowed_ids, require_dated=False):
+        return self._stable(self._search_pair,original,rewrite,hybrid,allowed_ids,require_dated)
+
+    def _search_pair(self, original, rewrite, hybrid, allowed_ids, require_dated):
+        started=time.perf_counter()
+        before=self.counts.copy()
+        with self._state_lock:
+            self._sync(hybrid)
+            positions=[i for i,r in enumerate(self.rows) if r['id'] in allowed_ids and (not require_dated or r['event_start'])]
+            ids=[self.rows[i]['id'] for i in positions]
+            queries=[original]
+            if rewrite and ' '.join(rewrite.casefold().split())!=' '.join(original.casefold().split()):
+                queries.append(rewrite)
+            dense=hybrid and self.model==QWEN_MODEL
+            cosine=None
+            if positions and hybrid:
+                prefix=QWEN_QUERY_PREFIX if dense else BGE_QUERY_PREFIX
+                q=self._encode([prefix+s for s in queries])
+                cosine=self.matrix @ q.T
+                self.counts['query_encodes']+=len(queries)
+            lanes=[]
+            lexical_signals=[]
+            for col,query in enumerate(queries):
+                if not positions:
+                    scores={}
+                elif dense:
+                    scores={mid:float(cosine[i,col]) for i,mid in zip(positions,ids)}
+                else:
+                    _,strength,_,signals=self._lexical_scores(query,positions,cosine[:,col] if hybrid else None,adaptive=True)
+                    scores={mid:float(strength[i]) for i,mid in zip(positions,ids)}
+                    lexical_signals.append({mid:signals[i] for i,mid in zip(positions,ids)})
+                lanes.append((query,scores))
+            policy=os.getenv('WOT_QWEN_CUTOFF','curve') if dense else 'gap'
+            if policy not in ('curve','gap'):raise ValueError('未知截断规则')
+            split=curve_cutoff if policy=='curve' else partial(cutoff,gap_fraction=float(os.getenv('MEMORY_GAP_FRACTION','.25')),
+                                                              typical_multiple=float(os.getenv('MEMORY_GAP_MULTIPLE','2')))
+            ranked,report=merge_query_scores(ids,lanes,split,float(os.getenv('WOT_QWEN_MIN_COSINE','0.40')) if dense else None)
+            for entry in report['distribution']:
+                if dense:entry['cosine']=entry['query_scores'][0]
+                else:entry['lane_signals']=[signals[entry['id']] for signals in lexical_signals]
+            report.update(scoring_profile='dense-cosine' if dense else 'bm25-saturation-cosine-v1' if hybrid else 'bm25',
+                          cutoff_policy=policy,embedding_model=self.model if hybrid else None,
+                          retrieval_ms=(time.perf_counter()-started)*1000,**{k:self.counts[k]-v for k,v in before.items()})
+            rows={self.rows[i]['id']:self.rows[i] for i in positions}
+            strengths={d['id']:d['strength'] for d in report['distribution']}
+            return [dict(rows[i],score=strengths[i]) for i in ranked],report
 
     def _search(self, query, top_k, hybrid, kind, start, end, previous, require_dated, allowed_ids, preselected_ids):
         began = time.perf_counter()

@@ -62,11 +62,13 @@ class AsyncMemoryTests(unittest.TestCase):
     def test_chat_bypasses_decomposition_and_retrieval(self):
         reply = '嗯，你继续说。'
         engine = Engine(self.store, self.client)
-        with (patch.object(self.client, 'call', return_value=(json.dumps({'mode': 'chat', 'reply': reply}), {})),
+        with (patch.object(self.client, 'call', side_effect=[('{"mode":"chat"}',{}),(reply,{})]) as calls,
               patch.object(self.client, 'decompose', side_effect=AssertionError('unexpected planning')),
               patch.object(engine.index, 'search', side_effect=AssertionError('unexpected retrieval'))):
             result = engine.turn('daily', '我现在就想聊聊天', hybrid=False, request_id='chat')
         self.assertEqual(result['answer'], reply)
+        self.assertEqual(calls.call_args.args[0],'ANSWER')
+        self.assertTrue(calls.call_args.kwargs['tools'])
         self.assertEqual(self.store.request_info('chat')['status'], 'completed')
         self.assertEqual(self.store.memories(), [])
         with self.outcomes() as calls:
@@ -91,11 +93,11 @@ class AsyncMemoryTests(unittest.TestCase):
     def test_plain_text_router_response_is_corrected_before_memory_lookup(self):
         reply='这是一个通用知识问题。'
         with (patch.object(self.client,'call',side_effect=[(reply,{}),
-                (json.dumps({'mode':'chat','reply':reply}),{})]) as calls,
+                ('{"mode":"chat"}',{}),(reply,{})]) as calls,
               patch.object(self.client,'decompose',side_effect=AssertionError('unexpected memory lookup'))):
             result=Engine(self.store,self.client).turn('daily','这个词的起源是什么？',hybrid=False,request_id='repair')
         self.assertEqual(result['metrics']['memory_route'],'chat')
-        self.assertEqual(calls.call_count,2)
+        self.assertEqual(calls.call_count,3)
 
     def test_foreground_service_starts_preview_after_routing(self):
         from v3.src.backend.service import SecretaryService
@@ -121,13 +123,13 @@ class AsyncMemoryTests(unittest.TestCase):
         quote = '乔行喜欢画速写'
         reply = '他最近都在画什么？'
         engine = Engine(self.store, self.client)
-        with (patch.object(self.client, 'call', return_value=(json.dumps({'mode': 'defer', 'reply': reply}), {})) as router,
+        with (patch.object(self.client, 'call', side_effect=[('{"mode":"defer"}',{}),(reply,{})]) as router,
               patch.object(self.client, 'plan', side_effect=AssertionError('deferred work entered the foreground'))):
             first = engine.turn('daily', quote, hybrid=False, request_id='implicit')
             second = engine.turn('daily', quote, hybrid=False, request_id='implicit')
             self.assertEqual(first['answer'], reply)
             self.assertEqual(second['answer'], reply)
-            router.assert_called_once()
+            self.assertEqual([call.args[0] for call in router.call_args_list],['MANAGER','ANSWER'])
         self.assertEqual(self.store.memories(), [])
         fact = self.fact('implicit', quote, '乔行', '画速写')
         with self.outcomes({'request_id': 'implicit', 'operations': [fact]}) as calls:
@@ -398,7 +400,11 @@ class AsyncMemoryTests(unittest.TestCase):
         quote = '林倩喜欢写生'
         stages = []
         release = threading.Event()
-        def send(_client, _channel, _messages):
+        def send(_client, _channel, _messages, **options):
+            if _channel=='ANSWER':
+                self.assertTrue(options['tools'])
+                stages.append('自动回答')
+                return '她喜欢画哪类场景？',{}
             stage = call_stage.get()[0]
             stages.append(stage)
             if stage == '对话与记忆路由':
@@ -438,7 +444,7 @@ class AsyncMemoryTests(unittest.TestCase):
             while time.monotonic()<until and not service.memories():
                 time.sleep(.1)
             self.assertEqual([m['text'] for m in service.memories()], [quote])
-            self.assertEqual(stages, ['对话与记忆路由','闲时记忆整理'])
+            self.assertEqual(stages, ['对话与记忆路由','自动回答','闲时记忆整理'])
 
 
 if __name__ == '__main__':

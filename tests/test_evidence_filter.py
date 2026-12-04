@@ -29,6 +29,30 @@ class EvidenceFilterTests(unittest.TestCase):
         self.assertEqual([ch for ch,_ in requests],['MANAGER','MANAGER','EVIDENCE','EVIDENCE'])
         self.assertEqual([m for _,m in requests[:2]],[m for _,m in requests[2:]])
 
+    def test_local_relevance_is_scoped_and_cloud_remains_selectable(self):
+        packets={1:({'text':'新建记录'},{'summary':'新建记录'})}
+        with patch.object(self.client,'call',return_value=('{"keep":[1],"drop":[],"uncertain":[]}',{})) as call:
+            for provider,channel in [('local','LOCAL_RELEVANCE'),('cloud','EVIDENCE')]:
+                self.client.settings['WOT_RELEVANCE_PROVIDER']=provider
+                keep,audit=select_evidence(self.client,['q'],packets,mode='fast')
+                self.assertEqual(keep,{1})
+                self.assertEqual(call.call_args.args[0],channel)
+                self.assertEqual(audit['relevance_provider'],provider)
+
+    def test_local_judge_keeps_cloud_credentials_out_of_loopback_request(self):
+        from unittest.mock import Mock
+        response=Mock(status_code=200)
+        response.json.return_value={'choices':[{'message':{'content':'{}'}}]}
+        self.client.settings.update(MANAGER_API_KEY='cloud-secret',WOT_RELEVANCE_PROVIDER='local')
+        with patch('v3.src.backend.local_relevance.ensure_server'), patch.object(self.client.session,'post',return_value=response) as post:
+            self.client.call('LOCAL_RELEVANCE',[])
+            self.assertEqual(post.call_args.args[0],'http://127.0.0.1:8528/v1/chat/completions')
+            self.assertNotIn('Authorization',post.call_args.kwargs['headers'])
+            self.assertFalse(post.call_args.kwargs['json']['chat_template_kwargs']['enable_thinking'])
+            self.client.call('MANAGER',[])
+            self.assertEqual(post.call_args.args[0],'http://offline.invalid/chat/completions')
+            self.assertEqual(post.call_args.kwargs['headers']['Authorization'],'Bearer cloud-secret')
+
     def test_concurrent_client_keeps_an_injected_transport(self):
         from unittest.mock import Mock
         from v3.src.backend.models import model_calls
@@ -126,7 +150,8 @@ class EvidenceFilterTests(unittest.TestCase):
                                     queries=[dict(intent_id='q',query=question,plan=dict(operation='lookup',
                                              entities=[],requested_fields=['付款方式'],budget={'followups':0}))])
                     elif '你是记忆证据筛选员' in prompt:
-                        result=dict(keep=[1], uncertain=[], drop=[2,3])
+                        candidates=json.loads(messages[1]['content'])['candidates']
+                        result=dict(keep=[1], uncertain=[], drop=[r['id'] for r in candidates if r['id']!=1])
                     elif '根据检索结果' in prompt:
                         result={'action':'finish'}
                     elif channel=='ANSWER':
@@ -138,9 +163,10 @@ class EvidenceFilterTests(unittest.TestCase):
                 with patch.object(self.client,'call',side_effect=call):
                     result=engine.turn('b',question,hybrid=False)
                 trace=json.loads(store.db.execute('SELECT trace FROM logs.turn_context ORDER BY turn_id DESC LIMIT 1').fetchone()[0])
-                self.assertEqual(set(trace['candidate_ids']),{1,2,3})
+                self.assertIn(1,trace['candidate_ids'])
+                self.assertEqual(set(trace['candidate_ids']),set(trace['evidence_filter']['batches'][0]['ids']))
                 self.assertEqual(result['ids'],trace['selected_ids'])
                 self.assertEqual(trace['evidence_ids'],[1])
-                self.assertEqual(result['metrics']['filter_excluded'],2)
+                self.assertEqual(result['metrics']['filter_excluded'],len(trace['candidate_ids'])-1)
             finally:
                 store.close()

@@ -142,7 +142,7 @@ class EvidenceTests(unittest.TestCase):
             elif '你是长期记忆管理员' in prompt:
                 out=dict(check=dict(restated=query,covered=True,grounded=True),operations=[],queries=[
                     dict(intent_id='q',query=query,plan=dict(operation='lookup',entities=['Atlas'],
-                         requested_fields=['location'],budget={'followups':1}))])
+                         requested_fields=['location'],completeness='complete',budget={'followups':1}))])
             elif '根据检索结果' in prompt:
                 reviews.append(json.loads(messages[1]['content'])['outcome'])
                 out=dict(action='finish')
@@ -233,10 +233,15 @@ class EvidenceTests(unittest.TestCase):
         allowed=self.write('下一步用铝制面板','外壳','材质','铝',kind='episode',state='plan')
         excluded=self.write('上次用木制板','外壳','材质','木')
         query=parse_plan(dict(operation='lookup',view={'mode':'current'},entities=['控制器'],
-            filters={'state':'plan'},requested_fields=['材料'],budget={'followups':1}))
+            filters={'state':'plan'},requested_fields=['材料'],budget={'followups':2}))
         seen=[]
         class Reviewer:
             def review(self,plan,outcome):
+                if not seen:
+                    assert [r['id'] for r in outcome['fact_evidence']]==[seed]
+                    assert outcome['can_expand']
+                    seen.append(seed)
+                    return dict(action='expand',field='材料')
                 seen.extend(r['id'] for r in outcome['fact_evidence'])
                 return dict(action='verify',supports={'材料':[allowed]})
         row=next(r for r in self.s.memories() if r['id']==seed)
@@ -246,6 +251,21 @@ class EvidenceTests(unittest.TestCase):
         self.assertNotIn(excluded,seen)
         self.assertIn(allowed,[r['id'] for r in rows])
         self.assertEqual(stats['steps'][-1]['outcome']['supports_fields'],{'材料':[allowed]})
+
+    def test_first_review_sees_entire_retained_set_without_automatic_search(self):
+        ids=[self.write(f'记录编号{i}','团队','编号',str(i)) for i in range(41)]
+        plan=parse_plan(dict(operation='lookup',requested_fields=['地点']))
+        plan['_reformulation']='另外一种写法'
+        class Review:
+            def review(self,plan,feedback):
+                assert [r['id'] for r in feedback['fact_evidence']]==ids
+                assert 'additional_candidates' not in feedback and 'alternative_hits' not in feedback
+                return dict(action='finish')
+        with patch.object(self.index,'search',return_value=([dict(id=i,score=1) for i in ids],{})) as search, patch(
+                'v3.src.backend.evidence.review_neighbours',side_effect=AssertionError('首轮擅自扩展')):
+            _,stats,_=run(self.s,self.index,Review(),plan,'在哪里',False,(),{},None,None)
+            search.assert_called_once()
+        self.assertEqual([s['phase'] for s in stats['steps']],['查询'])
 
     def test_entity_overview_keeps_subject_facts_and_cuts_related_events(self):
         from v3.src.backend.evidence import arrange
@@ -287,7 +307,7 @@ class EvidenceTests(unittest.TestCase):
         extra=self.write('约在北站换乘','团队','place','北站',kind='episode',state='plan')
         other=self.write('以前在南站换乘','团队','place','南站')
         query=parse_plan(dict(operation='lookup',entities=['团队'],requested_fields=['交通'],
-                              filters={'state':'plan'},budget={'followups':1}))
+                              filters={'state':'plan'},budget={'followups':2}))
         query['_reformulation']='换乘安排'
         def search(q,**options):
             self.assertNotIn(other,options['allowed_ids'])
@@ -295,13 +315,17 @@ class EvidenceTests(unittest.TestCase):
             return [dict(id=mid,score=.7)],dict(selection='adaptive')
         class Review:
             def review(self,p,outcome):
-                assert extra in outcome['alternative_hits']
+                evidence=[r['id'] for r in outcome['fact_evidence']]
+                if extra not in evidence:
+                    assert evidence==[seed]
+                    return dict(action='rephrase')
+                assert evidence==[seed,extra]
                 return dict(action='verify',supports={'交通':[extra]})
         with patch.object(self.index,'search',side_effect=search) as searcher:
             rows,stats,_=run(self.s,self.index,Review(),query,'怎么过去',False,(),{},None,None)
         self.assertEqual(searcher.call_count,2)
         self.assertEqual({r['id'] for r in rows},{seed,extra})
-        self.assertEqual(stats['steps'][1]['phase'],'计划改写词补查')
+        self.assertEqual(stats['steps'][1]['phase'],'检索计划改写词补查')
 
     def test_commitment_scopes_person_and_state_before_paging(self):
         def write(title,actor,relation,value,day,**kwargs):
@@ -339,12 +363,15 @@ class EvidenceTests(unittest.TestCase):
         raw='新址是东楼'
         b=self.s.commit('另一场对话',raw,[dict(action='ADD',text=raw,quote=raw,kind='episode',
             facts=[dict(subject='新址',relation='名称',object='东楼',quote=raw)])])[0][0]['id']
-        p=parse_plan(dict(operation='lookup',requested_fields=['交接地点'],budget={'followups':1}))
+        p=parse_plan(dict(operation='lookup',requested_fields=['交接地点'],budget={'followups':2}))
         def search(q,**opts):
             return [dict(id=a,score=.8)],dict(selection='adaptive',
                 distribution=[dict(id=a,strength=.8),dict(id=b,strength=.4)])
         class Review:
             def review(self,plan,feedback):
+                if 'additional_candidates' not in feedback:
+                    assert [r['id'] for r in feedback['fact_evidence']]==[a]
+                    return dict(action='expand',field='交接地点')
                 assert b in feedback['additional_candidates']
                 return dict(action='verify',supports={'交接地点':[a,b]},evidence_groups=[[a,b]])
         with patch.object(self.index,'search',side_effect=search):

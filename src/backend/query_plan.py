@@ -374,8 +374,11 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
                 review_scope.intersection_update(allowed)
             exact={i:r for i,r in exact.items() if i in allowed}
             localized={i:r for i,r in localized.items() if i in allowed}
-        ranked,semantic=index.search(query,hybrid=hybrid,previous=previous,
-                                     allowed_ids=allowed,require_dated=plan.get('_require_dated',False),preselected_ids=direct_ids)
+        if plan.get('_dual_lookup'):
+            ranked,semantic=index.search_pair(query,plan.get('_reformulation'),hybrid,allowed,plan.get('_require_dated',False))
+        else:
+            ranked,semantic=index.search(query,hybrid=hybrid,previous=previous,
+                                         allowed_ids=allowed,require_dated=plan.get('_require_dated',False),preselected_ids=direct_ids)
         by_id=limits(population)
         result_map={r['id']:by_id[r['id']] for r in ranked}
         result_map.update(exact)
@@ -470,7 +473,7 @@ def execute(store,index,plan,query,hybrid,previous,anchor,start=None,end=None,cu
         outcome['answer_status']='ambiguous'
         outcome['missing_facts'].extend(str(v) for v in (plan['ambiguities'] or ['需要确认实体编号']))
     elif only_weak:
-        outcome['missing_facts'].append('只有弱候选，需要原句核验')
+        outcome['missing_facts'].append('只有弱候选，交由本轮相关性筛选核对' if plan.get('_dual_lookup') else '只有弱候选，需要原句核验')
     elif result:
         outcome['answer_status']='found'
     if not result and not commitment_query:

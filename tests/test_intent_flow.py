@@ -48,7 +48,7 @@ class IntentFlowTests(unittest.TestCase):
         other='用户喜欢在午休时整理文档'
         self.store.commit('旧会话',other,[dict(action='ADD',kind='semantic',text=other,quote=other)])
         self.client.settings['MEMORY_EVIDENCE_TIERS']='on'
-        request=dict(self.request,plan=dict(operation='lookup',requested_fields=['时间'],budget={'followups':0}))
+        request=dict(self.request,plan=dict(operation='lookup',requested_fields=['时间'],completeness='complete',budget={'followups':0}))
         tiers={'answer_evidence':[1],'supporting_context':[2]}
         audit={'answer_questions':{1:[1]},'answer_support':{1:[{'question':1,'path':'facts[0]'}]}}
         with (patch.object(self.client,'evidence_focus',side_effect=lambda qs:(qs,{'status':'ready'})),
@@ -272,7 +272,7 @@ class IntentFlowTests(unittest.TestCase):
         for step in steps:
             hits=step['outcome']['hits']
             score=step['outcome']['scoring']
-            self.assertEqual(score['cut_reason'],'score_drop')
+            self.assertEqual(score['lanes'][0]['cut_reason'],'score_drop')
             self.assertEqual(len(hits),score['natural_cut'])
             self.assertGreater(len(hits),8)
             expected.update(hits)
