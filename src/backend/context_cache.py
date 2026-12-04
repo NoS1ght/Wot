@@ -75,8 +75,14 @@ def snapshot(store,request_id,*,max_chars=96000):
             retained=deque()
             size=0
             omitted=0
+            proactive_ids=set()
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='proactive_events'").fetchone():
+                proactive_ids={r[0] for r in db.execute("""SELECT e.event_seq FROM proactive_events p
+                    JOIN context_events e ON e.message_id=p.message_id JOIN messages m ON m.id=p.message_id
+                    WHERE m.session=? AND m.usable AND e.event_seq<?""",(req['session'],cutoff))}
             for row in rows:
                 event=dict(row)
+                if event['event_seq'] in proactive_ids:event['source']='proactive'
                 cost=len(event['content'])+64
                 retained.append((cost,event))
                 size+=cost
@@ -95,11 +101,12 @@ def snapshot(store,request_id,*,max_chars=96000):
 def history(snap):
     return [dict(role=e['role'],text=e['content'],request_id=e['request_id'],
                  event_seq=e['event_seq'],turn_seq=e['turn_seq'],reply_to=e['reply_to'],
-                 awaiting_result=e['awaiting_result']) for e in snap['events']]
+                 awaiting_result=e['awaiting_result'],**({'source':e['source']} if 'source' in e else {})) for e in snap['events']]
 
 
 def event_message(event):
     meta={k:event[k] for k in ('event_seq','turn_seq','request_id','reply_to')}
+    if event.get('source'):meta['source']=event['source']
     if event['role']=='tool':
         return dict(role='system',content='已提交的历史工具回执：'+json.dumps(meta,separators=(',',':'))+'\n'+event['content'])
     return dict(role=event['role'],content=json.dumps(meta,separators=(',',':'))+'\n'+event['content'])

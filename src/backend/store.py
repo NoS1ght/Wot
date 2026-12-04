@@ -133,6 +133,7 @@ class Store:
         child = object.__new__(Store)
         child.path,child.log_path,child._updates = self.path,self.log_path,self._updates
         child._connect()
+        child._proactive_settings=getattr(self,'_proactive_settings',None)
         child.db.relation_model = self.db.relation_model
         child._context_events=getattr(self,'_context_events',False)
         child.db.relation_min_similarity = self.db.relation_min_similarity
@@ -314,6 +315,9 @@ class Store:
             epoch,generation,confirmation_answer_id) VALUES(?,?,?,'queued',?,?,?,?)""",
             (request_id,session,uid,os.getpid(),self.epoch(),self.read_generation(),
              pending['answer_id'] if pending else None))
+        if getattr(self,'_proactive_settings',None):
+            from .proactive import reschedule,latest
+            reschedule(self,latest(self.db),self._proactive_settings)
         return dict(self.request_info(request_id),created=True)
 
     def claim_request(self, request_id):
@@ -448,6 +452,9 @@ class Store:
                 self.db.execute('INSERT INTO turn_experience(request_id,epoch,parent_id,options) VALUES(?,?,?,?)',
                                 (child,row['epoch'],rid,json.dumps(options,ensure_ascii=False)))
             self.db.execute('INSERT INTO turn_clarifications VALUES(?,?,?,?,?)',(submission_id,rid,None if child else text,child,now()))
+            if not child and getattr(self,'_proactive_settings',None):
+                from .proactive import reschedule,latest
+                reschedule(self,latest(self.db),self._proactive_settings)
         self._notify()
         return dict(mode='followup' if child else 'integrated',followup_id=child,created=True,options=options)
 

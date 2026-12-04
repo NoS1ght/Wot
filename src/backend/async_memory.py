@@ -165,13 +165,16 @@ def run_once(store,client,settings):
 
 
 class IdleWorker:
-    def __init__(self,store,client,settings):
+    def __init__(self,store,client,settings,idle_slot=None):
         self.stop=threading.Event()
+        if idle_slot is None:idle_slot=threading.Lock()
         def run():
             with closing(store.fork()) as worker,closing(client.session):
                 while not self.stop.wait(2):
+                    if not idle_slot.acquire(blocking=False):continue
                     try:run_once(worker,client,settings)
                     except Exception:logging.exception('闲时整理等待重试')
+                    finally:idle_slot.release()
         self.thread=threading.Thread(target=run,name='idle-memory',daemon=True)
         self.thread.start()
 

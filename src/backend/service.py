@@ -65,8 +65,12 @@ class SecretaryService:
         self._store.schedule_review()
         from .write_jobs import Recovery
         self._store._write_recovery=Recovery(self._store,models.Client(settings))
-        from . import async_memory
-        self._idle_worker=async_memory.IdleWorker(self._store,models.Client(settings),settings) if async_memory.enabled(settings) else None
+        from . import async_memory, proactive
+        idle_slot=threading.Lock()
+        self._idle_worker=(async_memory.IdleWorker(self._store,models.Client(settings),settings,idle_slot)
+                           if async_memory.enabled(settings) else None)
+        self._proactive=(proactive.Worker(self._store,models.Client(settings),settings,idle_slot)
+                         if proactive.configured(settings) else None)
 
     def epoch(self):
         with self._store.lock:
@@ -283,6 +287,7 @@ class SecretaryService:
 
     def close(self):
         if self._idle_worker is not None:self._idle_worker.close()
+        if self._proactive:self._proactive.close()
         self._pool.shutdown(wait=True)
         self._preview_pool.shutdown(wait=True)
         self._store.close()
