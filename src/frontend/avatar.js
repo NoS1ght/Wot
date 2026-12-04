@@ -15,6 +15,73 @@ const avatarMenu = (() => {
   let photo = storage.read('avatar', '');
   if (typeof photo !== 'string' || !/^data:image\/(png|jpeg|webp);base64,/i.test(photo)) photo = '';
   let planet = !photo || storage.read('avatarMode', 'photo') === 'planet';
+  const legacy = {...saved};
+  if (photo) Object.assign(legacy,{photo,mode:planet?'planet':'photo'});
+  let pending = storage.read('avatarPending', {}) || {};
+  let ready = false, writing = false, retryTimer, warned = false;
+  let manualPlayback = typeof saved.paused === 'boolean';
+
+  // Keep edits locally until the shared desktop database acknowledges them.
+  function persist(changes) {
+    Object.assign(pending,changes);
+    storage.write('avatarPending',pending);
+    clearTimeout(retryTimer);
+    retryTimer=setTimeout(flush,120);
+  }
+  async function postAvatar(data) {
+    const response=await fetch('/api/avatar',{method:'POST',headers:{
+      'Content-Type':'application/json','X-Wot-Client':'desktop'},body:JSON.stringify(data)});
+    if (!response.ok) throw Error('save');
+  }
+  async function flush() {
+    if (!ready || writing || !Object.keys(pending).length) return;
+    writing=true;
+    const changes={...pending};
+    try {
+      await postAvatar({changes});
+      for (const key of Object.keys(changes)) {
+        if (pending[key]===changes[key]) delete pending[key];
+      }
+      storage.write('avatarPending',pending);
+      warned=false;
+    } catch {
+      if (!warned) toast('头像设置暂未保存，将自动重试');
+      warned=true;
+    } finally {
+      writing=false;
+      if (Object.keys(pending).length) {
+        clearTimeout(retryTimer);
+        retryTimer=setTimeout(flush,warned?3000:0);
+      }
+    }
+  }
+  async function restore() {
+    try {
+      const response=await fetch('/api/avatar',{cache:'no-store'});
+      if (!response.ok) throw Error('read');
+      const stored=await response.json();
+      if (!Object.keys(stored).length && Object.keys(legacy).length) {
+        const initial={};
+        for (const key of Object.keys(settings)) if(key in legacy) initial[key]=settings[key];
+        if (legacy.photo) Object.assign(initial,{photo:legacy.photo,mode:legacy.mode});
+        await postAvatar({initial});
+      }
+      const value={...stored,...pending};
+      for (const key of Object.keys(settings)) if(key in value) settings[key]=value[key];
+      if ('paused' in value) manualPlayback=true;
+      if ('photo' in value) photo=value.photo;
+      if (value.mode) planet=value.mode==='planet' || !photo;
+      if (photo) el('photoFace').src=photo;
+      palette=PlanetRender.makePalette(settings.color);
+      updateControls(); showMode(); paint();
+      ready=true;
+      flush();
+    } catch {
+      if (!warned) toast('桌面头像设置暂不可用，将自动重试');
+      warned=true;
+      setTimeout(restore,3000);
+    }
+  }
   let renderer, loading = false, frameId = 0, last = 0, clock = 0, lost = false;
   let selection = 0;
   let drawnDensity = 0;
@@ -84,10 +151,12 @@ const avatarMenu = (() => {
     playback();
     if (planet) { fitCanvas(); loadRenderer(); }
   }
-  function choosePlanet(value) {
+  function choosePlanet(value, changes={}) {
     selection++;
     planet = value;
     storage.write('avatarMode', planet ? 'planet' : 'photo');
+    persist({...changes,mode:planet?'planet':'photo'});
+    flush();
     showMode();
   }
   function updateControls() {
@@ -101,12 +170,12 @@ const avatarMenu = (() => {
     el('shadowValue').value = settings.shadow + '%';
     el('planetPlayback').textContent = settings.paused ? '继续动画' : '暂停动画';
   }
-  function save() { storage.write('planet', settings); }
+  function save(key) { storage.write('planet', settings); persist({[key]:settings[key]}); }
   function setColor(value) {
     settings.color = value;
     palette = PlanetRender.makePalette(value);
     el('cloudColor').value = value;
-    save(); paint();
+    save('color'); paint();
   }
   el('cloudColor').oninput = e => {
     setColor(e.target.value);
@@ -122,17 +191,22 @@ const avatarMenu = (() => {
     e.target.value = settings.color.toUpperCase();
   };
   el('cloudHex').onkeydown = e => { if (e.key === 'Enter') e.target.blur(); };
+  el('cloudColor').onchange=flush;
+  el('cloudHex').onchange=flush;
   for (const [id,key] of [['planetSpeed','speed'],['planetFlow','flow'],['planetShadow','shadow']]) {
     el(id).oninput = e => {
       settings[key] = Number(e.target.value);
-      updateControls(); save(); paint();
+      updateControls(); save(key); paint();
     };
+    el(id).onchange=flush;
   }
   el('planetPlayback').onclick = () => {
+    manualPlayback=true;
     settings.paused = !settings.paused;
-    updateControls(); save(); playback();
+    updateControls(); save('paused'); flush(); playback();
   };
   motion.addEventListener('change', e => {
+    if (manualPlayback) return;
     settings.paused = e.matches;
     updateControls(); playback();
   });
@@ -158,13 +232,14 @@ const avatarMenu = (() => {
       photo = buffer.toDataURL('image/png');
       el('photoFace').src = photo;
       storage.write('avatar', photo);
-      choosePlanet(false);
-      toast(storage.read('avatar', '') === photo ? '头像已更新' : '图片已显示，本地存储空间不足');
+      choosePlanet(false,{photo});
+      toast('已选择照片头像');
     } catch { if (attempt === selection) toast('无法读取这张图片'); }
     finally { URL.revokeObjectURL(url); }
   };
   function trigger() { return el('heroArt').querySelector('[data-do="avatar"]'); }
   function close(focus = true) {
+    flush();
     menu.hidden = true;
     trigger()?.setAttribute('aria-expanded','false');
     if (focus) trigger()?.focus();
@@ -201,5 +276,6 @@ const avatarMenu = (() => {
   }, 500);
   updateControls();
   showMode();
+  restore();
   return {open, toggle:() => menu.hidden ? open() : close()};
 })();

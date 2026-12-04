@@ -1,4 +1,43 @@
 """Dispatch drawer operations to the same secretary service used by chat."""
+import base64
+import json
+import re
+
+
+def avatar_preferences(store, data=None):
+    """One shared desktop preference record; independent controls update separate fields."""
+    def valid(key, value):
+        if key == 'color':
+            return isinstance(value,str) and re.fullmatch(r'#[0-9a-fA-F]{6}',value)
+        if key in ('speed','flow','shadow'):
+            low,high=(.2,2) if key=='speed' else (0,100)
+            return type(value) in (int,float) and low<=value<=high
+        if key=='paused':return type(value) is bool
+        if key=='mode':return value in ('photo','planet')
+        if key=='photo' and isinstance(value,str):
+            if not value:return True
+            match=re.fullmatch(r'data:image/(png|jpeg|webp);base64,([A-Za-z0-9+/=]+)',value)
+            if match and len(value)<=450000:
+                image=base64.b64decode(match[2],validate=True)
+                return (image.startswith(b'\x89PNG\r\n\x1a\n') if match[1]=='png' else
+                        image.startswith(b'\xff\xd8\xff') if match[1]=='jpeg' else
+                        image.startswith(b'RIFF') and image[8:12]==b'WEBP')
+        return False
+
+    if data is not None:
+        if not isinstance(data,dict) or set(data)-{'changes','initial'}:raise ValueError('头像设置格式无效')
+        for patch in data.values():
+            if not isinstance(patch,dict) or any(not valid(k,v) for k,v in patch.items()):
+                raise ValueError('头像参数无效')
+    with store.lock,store.db:
+        if data is not None:store.db.execute('BEGIN IMMEDIATE')
+        row=store.db.execute("SELECT value FROM settings WHERE name='desktop.avatar'").fetchone()
+        if data is None:return json.loads(row[0]) if row else {}
+        merged=json.loads(row[0]) if row else dict(data.get('initial',{}))
+        merged.update(data.get('changes',{}))
+        if merged:
+            store.db.execute("INSERT OR REPLACE INTO settings(name,value) VALUES('desktop.avatar',?)",(json.dumps(merged),))
+        return {'saved':True}
 
 
 def _text(data, key, limit):

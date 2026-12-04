@@ -213,7 +213,8 @@ class Engine:
                         """SELECT role,text FROM messages WHERE session=? AND usable AND id<? ORDER BY id DESC LIMIT 12""",
                         (session,user_message))))]
                     decision=async_memory.route(self.client,text,recent)
-                except (ValueError,RuntimeError):
+                except (ValueError,RuntimeError) as exc:
+                    trace['memory_route_fallback']=dict(error_type=type(exc).__name__,reason=str(exc)[:300])
                     decision={'mode':'foreground'}
                 trace['memory_route']=decision['mode']
                 if decision['mode'] in ('chat','defer'):

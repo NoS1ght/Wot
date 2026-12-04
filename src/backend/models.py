@@ -388,6 +388,9 @@ class Client:
             headers['Authorization'] = 'Bearer '+key
         try:
             payload={'model':model,'messages':messages,'stream':False}
+            if (prefix=='MANAGER' and call_record.get('stage')=='对话与记忆路由'
+                    and urlsplit(base).hostname in ('api.deepseek.com','api.openai.com')):
+                payload['response_format']={'type':'json_object'}
             if prefix == 'EVIDENCE' and urlsplit(base).hostname == 'api.deepseek.com' and model in ('deepseek-flash','deepseek-v4-pro'):
                 payload.update(thinking={'type':'disabled'},response_format={'type':'json_object'})
             if prefix in ('ANSWER','PREVIEW'):

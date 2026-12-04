@@ -88,6 +88,15 @@ class AsyncMemoryTests(unittest.TestCase):
             self.run_idle()
             calls.assert_not_called()
 
+    def test_plain_text_router_response_is_corrected_before_memory_lookup(self):
+        reply='这是一个通用知识问题。'
+        with (patch.object(self.client,'call',side_effect=[(reply,{}),
+                (json.dumps({'mode':'chat','reply':reply}),{})]) as calls,
+              patch.object(self.client,'decompose',side_effect=AssertionError('unexpected memory lookup'))):
+            result=Engine(self.store,self.client).turn('daily','这个词的起源是什么？',hybrid=False,request_id='repair')
+        self.assertEqual(result['metrics']['memory_route'],'chat')
+        self.assertEqual(calls.call_count,2)
+
     def test_foreground_service_starts_preview_after_routing(self):
         from v3.src.backend.service import SecretaryService
         from v3.src.backend.models import call_stage

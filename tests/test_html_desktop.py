@@ -29,6 +29,32 @@ def local_api(service):
 
 
 class DesktopHTMLTests(unittest.TestCase):
+    def test_avatar_preferences_survive_restart_and_merge_control_edits(self):
+        with TemporaryDirectory() as directory:
+            path=Path(directory)/'avatar.sqlite3'
+            for restart in (False,True):
+                service=Mock()
+                service._store=Store(path)
+                try:
+                    with local_api(service) as http:
+                        def send(data,expected=200):
+                            http.request('POST','/api/avatar',json.dumps(data),
+                                {'Content-Type':'application/json','X-Wot-Client':'desktop'})
+                            response=http.getresponse()
+                            self.assertEqual(response.status,expected,response.read())
+                        if not restart:
+                            send({'initial':{'color':'#083055','flow':48}})
+                            send({'changes':{'paused':True,'shadow':72}})
+                            send({'changes':{'speed':1.7}})
+                            send({'changes':{'shadow':101}},400)
+                        else:
+                            send({'initial':{'color':'#ffffff'}})
+                        http.request('GET','/api/avatar')
+                        self.assertEqual(json.load(http.getresponse()),dict(color='#083055',flow=48,
+                            shadow=72,paused=True,speed=1.7))
+                finally:
+                    service._store.close()
+
     def test_update_keeps_display_context_separate_and_delete_preserves_memory(self):
         with TemporaryDirectory() as temp:
             service=SecretaryService.__new__(SecretaryService)

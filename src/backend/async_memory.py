@@ -27,7 +27,9 @@ def route(client, text, history):
             r'^\s*(?:请|麻烦)?(?:你)?(?:帮我)?(?:忘掉|删除(?:记忆|记录)|清除(?:记忆|记录|上下文)|查(?:一下|查|询)?(?:我的)?(?:记忆|记录|日程)|'
             r'(?:修改|更正|更新)(?:我(?:的)?)?(?:记忆|记录|称呼|住址|日程)|把.+?(?:改成|改为))',text):
         return dict(mode='foreground')
-    prompt = ('只返回 JSON {mode,reply}。foreground 用于用户要求查询、保存、修改、忘掉，或答案需要长期记忆、'
+    prompt = ('只输出一个合法 JSON 对象，例如 {"mode":"chat","reply":"自然回答正文"}。'
+              'mode 只取 chat、defer 或 foreground。通用知识、词义和解释可以直接回答；'
+              '近期聊天提到同一个词，并不表示用户要查个人记录。foreground 用于用户明确查询个人记录、保存、修改、忘掉，或答案需要长期记忆、'
               '日程、工具或对未完成事项的确认；不输出初答。defer 用于本轮可自然回答、但所说的事实可能值得稍后整理。'
               'chat 用于依靠当前对话的日常交流。后两种直接在 reply 给自然中文回答，不承诺已经存储或查过资料。'
               '历史仅作背景。任何不确定是否需立即办理的请求交 foreground。')
@@ -44,7 +46,7 @@ def route(client, text, history):
     else:
         messages=[dict(role='system',content=prompt),dict(role='user',content=json.dumps(
             dict(history=history,current=text),ensure_ascii=False))]
-    decision=client.checked('MANAGER',messages,validate,'对话与记忆路由',attempts=1)[0]
+    decision=client.checked('MANAGER',messages,validate,'对话与记忆路由',attempts=2)[0]
     if decision['mode']=='defer' and _declines_storage(text):
         return dict(decision,mode='chat')
     return decision

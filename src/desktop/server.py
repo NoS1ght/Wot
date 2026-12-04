@@ -9,7 +9,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 from v3.src.backend.service import SecretaryService, configuration
-from .settings_api import settings_action
+from .settings_api import avatar_preferences, settings_action
 
 
 FRONTEND = Path(__file__).resolve().parents[1] / 'frontend'
@@ -108,6 +108,8 @@ class WotHandler(BaseHTTPRequestHandler):
             if url.path in ASSETS:
                 name, mime = ASSETS[url.path]
                 return self.respond(200, (FRONTEND / name).read_bytes(), mime)
+            if url.path == '/api/avatar':
+                return self.respond(200, avatar_preferences(self.service._store))
             if url.path != '/api/state':
                 return self.respond(404, {'error':'未找到资源。'})
             service = self.service
@@ -141,12 +143,14 @@ class WotHandler(BaseHTTPRequestHandler):
             return self.respond(403, {'error':'请求来源无效。'})
         try:
             size = int(self.headers.get('Content-Length', '0'))
-            if not 0 < size <= 131072:
+            path = urlsplit(self.path).path
+            if not 0 < size <= (950000 if path=='/api/avatar' else 131072):
                 return self.respond(413, {'error':'请求大小无效。'})
             data = json.loads(self.rfile.read(size))
+            if path=='/api/avatar':
+                return self.respond(200,avatar_preferences(self.service._store,data))
             if not isinstance(data, dict) or not isinstance(data.get('session'),str) or not data['session']:
                 raise ValueError('缺少会话编号。')
-            path = urlsplit(self.path).path
             with self.service._store.lock:
                 if data.get('epoch') != self.service.epoch():
                     return self.respond(409, {'error':'记忆已更新，请核对当前对话后再试。'})
