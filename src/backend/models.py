@@ -1270,7 +1270,7 @@ operation 是动作，view 仅表示 current、history 或指定记录时点。c
             dict(role='user',content=json.dumps(dict(actor=actor,target=target,records=records),ensure_ascii=False))],validate,'承诺核验',attempts=1)[0]
 
     def review(self,plan,outcome):
-        instruction="""你负责根据检索结果选择下一步。只输出 JSON。action 枚举为 verify/finish/page/raw/full/aliases/prerequisite/rephrase。先核对 fact_evidence 已有的事实。它们能直接或部分回答时，优先用 verify 把所有支持答案的版本送给回答模型，包括只在邻近对话中命中的版本。supports 的每个键从 requested_fields 原样复制，对应非空整数 ID 数组；缺证的字段省略。各字段分别核对。若某条只给出指代、另一条才说明对象、时间或当事人，请把两条都列在 supports，另给 evidence_groups（仅含不可拆散的已选编号数组）。独立证据不分组。finish 不会把邻近候选送入答案。已有事实足够时不读取原文。若反馈中已有 alternative_hits，改写检索已执行，请核验两组候选中的事实。否则原句词面不足或指代省略时可用 rephrase 执行计划中不同的 _reformulation 检索词，仍遵守原条件。
+        instruction="""你负责根据检索结果选择下一步。只输出 JSON。action 枚举为 verify/finish/page/raw/full/aliases/prerequisite/rephrase/expand。先核对 fact_evidence 已有的事实。它们能直接或部分回答时，优先用 verify 把所有支持答案的版本送给回答模型，包括只在邻近对话中命中的版本。supports 的每个键从 requested_fields 原样复制，对应非空整数 ID 数组；缺证的字段省略。各字段分别核对。若某条只给出指代、另一条才说明对象、时间或当事人，请把两条都列在 supports，另给 evidence_groups（仅含不可拆散的已选编号数组）。独立证据不分组。finish 不会把邻近候选送入答案。已有事实足够时不读取原文。先用本次 fact_evidence 核验。证据已覆盖字段时直接 verify，不因有其他候选而补查。确实缺少具体字段时才选择下一步：有不同的 _reformulation 可用 rephrase 重查；can_expand 为真时可用 {"action":"expand","field":"missing_facts 中的字段"} 请求核验范围内的邻近和后排证据。没有依据时可 finish，保留未知。
 page 仅在 next_cursor 非空时使用。full 仅限 checked_excerpts 中已核验片段仍不足的命中项，提供 ids 和缺失字段 field。raw 仅在确有缺失字段或冲突时使用，提供 field 和必要的 ids（仅限本轮 hits），用于定向核验引用片段。aliases 可提供原目标的等义 aliases。
 当已找到一条前置关系而用户还问此前提的负责人/时间等属性时，用 prerequisite 查询该节点的所缺属性；entity 从已命中关系的主体或对象中选取。prerequisite 提供 query、entity、field、depends_on，用于寻找缺失事实；不能更改原硬约束、时间、历史权限。对于自由命名的字段，检查 fact_evidence 及邻近对话中逐条给出的事实和时间，而非要求关系名与字段逐字相等。若能确认哪些具体记录直接支持所求字段，用 {"action":"verify","supports":{"字段":[版本id]}}，保留所有互补事实、条件、分歧和来源。不要把与主题无关的邻居当作依据。不要把记录日期自动当作事件日期。证据够用时 finish，不能编造证据。"""
         def validate(out):
@@ -1289,6 +1289,8 @@ page 仅在 next_cursor 非空时使用。full 仅限 checked_excerpts 中已核
                     if isinstance(groups,list) and all(isinstance(g,list) and len(g)>=2 and
                             all(type(i) is int and i in verified for i in g) for g in groups):
                         return decision
+            if action=='expand' and outcome.get('can_expand') and decision.get('field') in outcome['missing_facts']:
+                return decision
             if action=='raw':
                 ids=decision.get('ids')
                 if (isinstance(ids,list) and ids and all(type(i) is int and i in outcome['hits'] for i in ids) and

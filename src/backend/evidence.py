@@ -23,6 +23,56 @@ def fact_snapshots(db, revision_views, cache=None):
     return result
 
 
+def review_neighbours(store,active_plan,current,scope):
+    """Locate extra readable candidates only after a reviewer requests more evidence."""
+    head = current['hits']
+    seeds = head[:3]
+    source_window_budget = 32 - min(len(head),12)
+    wider,nearby = {},{}
+    score=current.get('scoring',{})
+    limit=source_window_budget//2
+    tail=[d['id'] for d in score.get('distribution',[]) if d['strength']>0 and
+          d['id'] in scope and d['id'] not in head][:2*limit]
+    if tail:
+        marks=','.join('?' for _ in tail)
+        sql=f"""SELECT m.*,x.session AS source_session
+            FROM memories m JOIN readable_revisions v ON v.id=m.id JOIN sources s ON s.memory_id=m.id
+            JOIN messages x ON x.id=s.message_id WHERE m.active AND m.id IN ({marks})
+            ORDER BY m.id,x.id"""
+        rows={r['id']:dict(r) for r in store.db.execute(sql,tuple(tail))}
+        terms=entity_terms(active_plan)
+        order=sorted((i for i in tail if i in rows),key=lambda i:-sum(
+            mentions_entity(rows[i]['text'],t) for t in terms))
+        seen=set()
+        for i in order:
+            session=rows[i]['source_session']
+            if session not in seen and len(wider)<limit:
+                wider[i]=rows[i]
+                seen.add(session)
+        for i in order:
+            if len(wider)>=limit:break
+            wider[i]=rows[i]
+    # Share a bounded review batch between the original hits and their
+    # preceding/following turns. Only qualified versions may enter it.
+    per_side=max(1,source_window_budget//(2*len(seeds)))
+    for seed in seeds:
+        for src in store.db.execute("""SELECT m.id,m.session FROM sources s JOIN messages m
+                ON s.message_id=m.id WHERE s.memory_id=? AND m.usable""",(seed,)):
+            for comparison,direction in (('<','DESC'),('>','ASC')):
+                for row in store.db.execute(f"""SELECT DISTINCT k.* FROM (
+                    SELECT id FROM messages WHERE session=? AND role='user' AND usable AND id{comparison}?
+                    ORDER BY id {direction} LIMIT ?) n JOIN sources s ON s.message_id=n.id
+                    JOIN memories k ON k.id=s.memory_id JOIN readable_revisions v ON v.id=k.id
+                    WHERE k.active""",(src['session'],src['id'],per_side)):
+                    if row['id'] in scope:nearby[row['id']]=dict(row)
+    neighbours=list(nearby)
+    first_window=2*per_side
+    ordered=dict.fromkeys(neighbours[:first_window]+list(wider)+neighbours[first_window:])
+    candidates={**wider,**nearby}
+    retained=set(head)
+    return {i:candidates[i] for i in ordered if i not in retained}
+
+
 def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=lambda stage: None):
     selected={}
     steps=[]
@@ -100,86 +150,44 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
     full_ids=set()
     visited={(query,0)}
     visited.update((s['query'],0) for s in steps if s['phase']=='语义查询视角')
+    nearby={}
+    related_hits=[]
     for _ in range(max_rounds):
         if len(followups)>=max_rounds:break
         if 'commitment_candidates' in current and current['next_cursor'] is None:break
         if current['answer_status']=='unsupported' or not (current['missing_facts'] or current['next_cursor'] is not None or current['coverage']=='partial'):
             break
-        feedback={k:v for k,v in current.items() if k!='scoring'}
-        hit_views = [(mid, selected[mid].get('as_of')) for mid in current['hits']]
-        snapshots = fact_snapshots(store.db, hit_views)
-        feedback['linked_entities'] = sorted({fact[key] for view in hit_views
-            for fact in snapshots[view]['facts'] for key in ('subject','object')})
+        reviewed=list(current['hits'])
+        semantic_lookup=active_plan['operation'] in ('lookup','overview') and active_plan['view']=='current'
+        if not semantic_lookup:
+            reviewed=reviewed[:12]
+        if related_hits:
+            reviewed=list(dict.fromkeys(related_hits+reviewed))
+        if nearby:
+            # The first pass already saw the full retained set. Keep the existing
+            # bounded review window when the model explicitly asks for neighbours.
+            reviewed=reviewed[:12]
+            reviewed+=list(nearby)[:32-len(reviewed)]
+        feedback={k:v for k,v in current.items() if k not in ('scoring','matched_facts')}
+        hit_ids=set(current['hits'])
+        for key in ('exact_ids','entity_rows','overview_direct_ids','source_scope_ids','conflict_ids','commitment_candidates'):
+            if key in feedback:
+                feedback[key]=[mid for mid in feedback[key] if mid in hit_ids]
+        if 'matched_facts' in current:
+            feedback['matched_facts']={mid:f for mid,f in current['matched_facts'].items() if int(mid) in hit_ids}
+        feedback['can_expand']=bool(semantic_lookup and current['hits'] and current['missing_facts']
+                                    and not nearby and len(followups)+1<max_rounds)
+        if nearby:
+            feedback['additional_candidates']=[i for i in reviewed if i in nearby]
         if excerpts_seen:
             feedback['checked_excerpts']=[dict(id=i,quotes=q) for i,q in excerpts_seen.items()]
-        nearby={}
-        seeds=current['hits'][:3]
-        head=current['hits'][:12]
-        source_window_budget=32-len(head)
+        review_plan=active_plan
         reformulated=active_plan.get('_reformulation','').strip()
-        def words(text):
-            return re.findall(r'\w+',text.casefold())
-        if words(reformulated)==words(active_query):
-            fields=[f.replace('_',' ') for f in active_plan['requested_fields']
-                    if f.casefold() not in ('answer','value','答案','值','信息')]
-            if fields and entity_terms(active_plan):
-                reformulated=' '.join(dict.fromkeys([*entity_terms(active_plan),*fields]))
-        if (active_plan['operation'] in ('lookup','overview') and active_plan['view']=='current'
-                and current['missing_facts'] and reformulated and (reformulated,0) not in visited):
-            # A plan can resolve a reference or use the vocabulary of the stored
-            # facts. Both adaptive searches use the same eligibility rules;
-            # neither semantic match certifies the requested field by itself.
-            alt=retrieve(active_plan,reformulated,phase='计划改写词补查')
-            visited.add((reformulated,0))
-            head+= [i for i in alt['hits'] if i not in head][:8]
-            feedback['alternative_hits']=alt['hits']
-        wider={}
-        if (seeds and active_plan['operation'] in ('lookup','overview') and current['missing_facts']
-                and active_plan['view']=='current'):
-            # Give the verifier some distinct, next-ranked sources as well as
-            # adjacent turns. They are not answer evidence until it verifies them.
-            score=current.get('scoring',{})
-            limit=source_window_budget//2
-            tail=[d['id'] for d in score.get('distribution',[]) if d['strength']>0 and
-                  d['id'] in allowed_by_report[id(current)] and d['id'] not in head][:2*limit]
-            if tail:
-                marks=','.join('?' for _ in tail)
-                sql=f"""SELECT m.*,x.session AS source_session
-                    FROM memories m JOIN readable_revisions v ON v.id=m.id JOIN sources s ON s.memory_id=m.id
-                    JOIN messages x ON x.id=s.message_id WHERE m.active AND m.id IN ({marks})
-                    ORDER BY m.id,x.id"""
-                rows={r['id']:dict(r) for r in store.db.execute(sql,tuple(tail))}
-                terms=entity_terms(active_plan)
-                order=sorted((i for i in tail if i in rows),key=lambda i:-sum(
-                    mentions_entity(rows[i]['text'],t) for t in terms))
-                seen=set()
-                for i in order:
-                    session=rows[i]['source_session']
-                    if session not in seen and len(wider)<limit:
-                        wider[i]=rows[i]
-                        seen.add(session)
-                for i in order:
-                    if len(wider)>=limit:break
-                    wider[i]=rows[i]
-            # Share a bounded review batch between the original hits and their
-            # preceding/following turns. Only qualified versions may enter it.
-            per_side=max(1,source_window_budget//(2*len(seeds)))
-            for seed in seeds:
-                for src in store.db.execute("""SELECT m.id,m.session FROM sources s JOIN messages m
-                        ON s.message_id=m.id WHERE s.memory_id=? AND m.usable""",(seed,)):
-                    for comparison,direction in (('<','DESC'),('>','ASC')):
-                        for row in store.db.execute(f"""SELECT DISTINCT k.* FROM (
-                            SELECT id FROM messages WHERE session=? AND role='user' AND usable AND id{comparison}?
-                            ORDER BY id {direction} LIMIT ?) n JOIN sources s ON s.message_id=n.id
-                            JOIN memories k ON k.id=s.memory_id JOIN readable_revisions v ON v.id=k.id
-                            WHERE k.active""",(src['session'],src['id'],per_side)):
-                            if row['id'] in allowed_by_report[id(current)]:nearby[row['id']]=dict(row)
-        # Keep the immediate neighbourhood of the first topical hit reachable.
-        neighbours=list(nearby)
-        first_window=2*per_side if neighbours else 0
-        reviewed=list(dict.fromkeys(head+neighbours[:first_window]+list(wider)+neighbours[first_window:]))[:32]
-        nearby.update(wider)
-        feedback['additional_candidates']=[i for i in wider if i in reviewed]
+        if (reformulated,0) in visited:
+            review_plan={k:v for k,v in active_plan.items() if k!='_reformulation'}
+        # Non-semantic plans may need an entity from a later hit as a prerequisite.
+        snapshots=fact_snapshots(store.db,((mid,selected[mid].get('as_of')) for mid in current['hits']))
+        feedback['linked_entities']=sorted({f[k] for rep in snapshots.values() for f in rep['facts'] for k in ('subject','object')})
         review_rows = [selected.get(mid) or nearby[mid] for mid in reviewed]
         fact_snapshots(store.db, ((r['id'], r.get('as_of')) for r in review_rows), snapshots)
         feedback['fact_evidence'] = [dict(id=r['id'], summary=r['text'],
@@ -187,7 +195,7 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
                    for f in snapshots[r['id'],r.get('as_of')]['facts']]) for r in review_rows]
         try:
             progress("管理助手 · 判断是否需要补查")
-            decision=client.review(active_plan,feedback)
+            decision=client.review(review_plan,feedback)
         except (ValueError,RuntimeError):
             current['coverage']='partial'
             current['coverage_reasons'].append('补查决策未完成')
@@ -195,6 +203,11 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
         if not isinstance(decision,dict) or (decision.get('action')!='page' and decision in followups):break
         followups.append(decision)
         action=decision.get('action')
+        if action=='expand':
+            if not feedback['can_expand'] or decision.get('field') not in current['missing_facts']:break
+            nearby=review_neighbours(store,active_plan,current,allowed_by_report[id(current)])
+            if not nearby:break
+            continue
         if action=='verify':
             supports=decision.get('supports',{})
             if not isinstance(supports,dict) or not supports or not all(k in active_plan['requested_fields']
@@ -269,9 +282,10 @@ def run(store,index,client,plan,query,hybrid,previous,anchor,start,end,progress=
             source_reasons.update({i:'片段不足，核验'+str(decision.get('field') or '冲突事实') for i in ids})
             break
         elif action=='rephrase':
-            q=plan.get('_reformulation','')
+            q=review_plan.get('_reformulation','')
             if not q or (q,0) in visited:break
             visited.add((q,0))
+            related_hits=list(current['hits'])
             current=retrieve(active_plan,q,phase='检索计划改写词补查')
             active_query=q
             reports.append(current)
