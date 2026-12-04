@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from .representations import load_representations
 from .source_screen import read_observations
 import time
-from functools import lru_cache
+from functools import lru_cache, partial
 
 import numpy as np
 from rank_bm25 import BM25Plus
@@ -100,6 +100,34 @@ def cutoff(values, gap_fraction=0.25, typical_multiple=2):
         if gaps[largest] >= gap_fraction*values[0] and gaps[largest] > typical_multiple*typical:
             return largest+1,'score_drop'
     return len(values),'no_drop'
+
+
+def curve_cutoff(values):
+    """Find where the initial cosine decline gives way to a long, flatter tail."""
+    n = len(values)
+    if not n or values[0] <= 0:
+        return 0, 'all_zero'
+    if n < 3 or np.isclose(values[0], values[-1], rtol=1e-6, atol=1e-7):
+        return n, 'no_drop'
+
+    scores = np.asarray(values, dtype=np.float64)
+    # A few unusually low scores at the bottom should not set the slope of the chord.
+    end = int(np.ceil(.75 * (n - 1)))
+    if np.isclose(scores[0], scores[end], rtol=1e-6, atol=1e-7):
+        end = n - 1
+    decline = (scores[0] - scores[:end+1]) / (scores[0] - scores[end])
+    bend = decline - np.arange(end+1) / end
+    knee = int(np.argmax(bend))
+    if bend[knee] > .05:
+        # knee is the zero-based first item on the low side of the bend.
+        return knee, 'score_knee'
+
+    # The chord can miss a late step after a long high plateau. Keep the high side.
+    gaps = -np.diff(scores)
+    step = int(np.argmax(gaps))
+    if gaps[step] > .5 * (scores[0] - scores[-1]):
+        return step + 1, 'score_step'
+    return n, 'no_drop'
 
 
 class Index:
@@ -252,7 +280,7 @@ class Index:
             observations = self._cached_source_blocks(OBSERVATION_CACHE_SUFFIX,{mid:captions.get(mid,[]) for mid in ids})
             self._source_vectors.update((mid,(facts[mid],observations.get(mid))) for mid in ids)
 
-    def _source_candidates(self, query_vector, pool, baseline, weak, strengths, signals, gap, multiple):
+    def _source_candidates(self, query_vector, pool, baseline, weak, strengths, signals, split_scores):
         self._load_source_vectors(pool)
         channels = {'summary':{},'facts':{},'observation':{}}
         for i in pool:
@@ -269,7 +297,7 @@ class Index:
         for name, scores in channels.items():
             ordered = sorted(scores,key=lambda i:(-scores[i], self.rows[i]['id']))
             values = [scores[i] for i in ordered]
-            cut,reason = cutoff(values,gap,multiple)
+            cut,reason = split_scores(values)
             # A flat auxiliary channel conveys no preference among these revisions.
             # Positive signal is required for additions; the original weak fallback is preserved.
             if len(values)>1 and np.isclose(values[0],values[-1],rtol=1e-6,atol=1e-7):
@@ -377,14 +405,21 @@ class Index:
                 by_strength=[i for i in score_order if self.rows[i]['id'] not in preselected_ids]
                 gap = float(os.getenv('MEMORY_GAP_FRACTION','0.25'))
                 multiple = float(os.getenv('MEMORY_GAP_MULTIPLE','2'))
-                natural,reason = cutoff([strengths[i] for i in by_strength],gap,multiple)
+                policy=os.getenv('WOT_QWEN_CUTOFF','curve') if dense_only else 'gap'
+                if policy not in ('curve','gap'):
+                    raise ValueError('WOT_QWEN_CUTOFF 仅支持 curve 或 gap')
+                gap_cutoff=partial(cutoff,gap_fraction=gap,typical_multiple=multiple)
+                split_scores=curve_cutoff if policy=='curve' else gap_cutoff
+                metrics['cutoff_policy']=policy
+                natural,reason = split_scores([strengths[i] for i in by_strength])
                 metrics['raw_peak'] = max((raw_scores[i] for i in by_strength), default=0)
                 count = min(len(by_strength),max(3,natural))
                 ranked = by_strength[:count]
                 weak = set(by_strength[natural:count])
                 next_score = strengths[by_strength[count]] if count < len(by_strength) else None
                 if dense_only and _source_enabled.get() and by_strength:
-                    ranked,views = self._source_candidates(q,by_strength,ranked,weak,strengths,signals,gap,multiple)
+                    # Auxiliary summary/fact/caption similarities have separate distributions.
+                    ranked,views = self._source_candidates(q,by_strength,ranked,weak,strengths,signals,gap_cutoff)
                     views['original_cut_reason'] = reason
                     views['original_raw_peak'] = metrics['raw_peak']
                     metrics.update(scoring_profile='qwen-source-view-union-v2',source_views=views)
