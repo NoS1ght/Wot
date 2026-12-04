@@ -55,12 +55,18 @@ class SecretaryService:
         if settings.get('MANAGER_MODEL') and settings.get('MANAGER_BASE_URL'):
             derivation_client = models.Client(settings)
             relation_catalog.configure(self._store.db,derivation_client,Index(self._store))
-            self._derivations = derive_queue.DerivationWorker(self._store.fork(), derivation_client,owns_store=True)
+            derived_store=self._store.fork()
+            if str(settings.get('WOT_ASYNC_MEMORY','0'))=='1':
+                # Never ask a model to normalize a supplemental predicate inside a SQLite writer.
+                derived_store.db.relation_judge=None
+            self._derivations = derive_queue.DerivationWorker(derived_store, derivation_client,owns_store=True)
             self._store._derivation_worker = self._derivations
             self._derivations.wake()
         self._store.schedule_review()
         from .write_jobs import Recovery
         self._store._write_recovery=Recovery(self._store,models.Client(settings))
+        from . import async_memory
+        self._idle_worker=async_memory.IdleWorker(self._store,models.Client(settings),settings) if async_memory.enabled(settings) else None
 
     def epoch(self):
         with self._store.lock:
@@ -103,6 +109,14 @@ class SecretaryService:
         model=(self._settings.get('BGE_MODEL') or ORIGINAL_BGE) if original else QWEN_MODEL
         with closing(self._store.fork()) as store:
             client=models.Client(self._settings)
+            if self._idle_worker is not None:
+                def start_foreground_preview():
+                    req=store.request_info(options['request_id'])
+                    session=args[0] if args else options['session']
+                    text=args[1] if len(args)>1 else options['text']
+                    hybrid=args[3] if len(args)>3 else options.get('hybrid',True)
+                    self._enable_preview(session,req,text,hybrid,original,options,routed=True)
+                client.start_foreground_preview=start_foreground_preview
             try:
                 return Engine(store,client,model).turn(*args,**options)
             finally:
@@ -159,7 +173,9 @@ class SecretaryService:
                 self._progress.pop(rid,None)
             raise
 
-    def _enable_preview(self,session,req,text,hybrid,original,options):
+    def _enable_preview(self,session,req,text,hybrid,original,options,*,routed=False):
+        if self._idle_worker is not None and not routed:
+            return
         saved={k:(v.isoformat() if hasattr(v,'isoformat') else v) for k,v in options.items()
                if k in ('start','end','strategy','evidence_filter_mode')}
         self._store.enable_experience(req['request_id'],req['epoch'],dict(saved,hybrid=hybrid,original_retrieval=original))
@@ -266,6 +282,7 @@ class SecretaryService:
                     self._progress.pop(rid,None)
 
     def close(self):
+        if self._idle_worker is not None:self._idle_worker.close()
         self._pool.shutdown(wait=True)
         self._preview_pool.shutdown(wait=True)
         self._store.close()

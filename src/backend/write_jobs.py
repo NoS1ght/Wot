@@ -187,8 +187,15 @@ def apply(store,key,*,foreground):
     payload=json.loads(row['payload'])
     msg=store.db.execute('SELECT text FROM messages WHERE id=?',(row['source_id'],)).fetchone()
     try:
-        return store.commit(row['session'],msg[0],payload['operations'],source_message=row['source_id'],
-                            request_id=row['request_id'] if foreground else None,write_job=key)
+        judge=store.db.relation_judge
+        with store.lock:
+            try:
+                if payload.get('idle_memory'):
+                    store.db.relation_judge=None  # Unknown predicates are queued for later resolution.
+                return store.commit(row['session'],msg[0],payload['operations'],source_message=row['source_id'],
+                                    request_id=row['request_id'] if foreground else None,write_job=key)
+            finally:
+                store.db.relation_judge=judge
     except (ValueError,RuntimeError,sqlite3.Error) as exc:
         if '已失效' in str(exc) and not store.db.execute('SELECT 1 FROM memory_write_jobs WHERE job_key=?',(key,)).fetchone():
             raise
@@ -222,11 +229,13 @@ class Recovery:
             configure(worker.db,self.client,Index(worker))
             while not self.stop.wait(2):
                 try:
+                    from .async_memory import enabled, busy
+                    idle_ok=enabled(getattr(self.client,'settings',{})) and not busy(worker.db,0)
                     row=worker.db.execute("""SELECT j.* FROM memory_write_jobs j JOIN turn_requests r USING(request_id)
-                        WHERE j.state IN ('pending','replan','draft','compare') AND j.due<=? AND j.epoch=(
+                        WHERE (? OR coalesce(json_extract(j.payload,'$.idle_memory'),0)=0) AND j.state IN ('pending','replan','draft','compare') AND j.due<=? AND j.epoch=(
                             SELECT value FROM meta WHERE key='privacy_epoch') AND
                         (r.status NOT IN ('queued','running') OR r.owner_pid!=?)
-                        ORDER BY r.status IN ('queued','running'),j.due,j.rowid LIMIT 1""",(time.time(),os.getpid())).fetchone()
+                        ORDER BY r.status IN ('queued','running'),j.due,j.rowid LIMIT 1""",(bool(idle_ok),time.time(),os.getpid())).fetchone()
                     if row:
                         worker.recover_abandoned(row['session'])
                         req=worker.request_info(row['request_id'])
@@ -239,8 +248,11 @@ class Recovery:
                                                       ('replan' if safe else 'review',row['job_key']))
                             elif row['state']=='compare':compare_after_reply(worker,self.client,row)
                             elif row['state']=='replan':retry_fact(worker,self.client,row)
-                            else:apply(worker,row['job_key'],foreground=False)
-                    elif worker.db.relation_judge and worker.db.execute(
+                            else:
+                                apply(worker,row['job_key'],foreground=False)
+                                derived=getattr(self.store,'_derivation_worker',None)
+                                if idle_ok and derived:derived.wake()
+                    elif worker.db.relation_judge and not busy(worker.db,0) and worker.db.execute(
                             'SELECT 1 FROM relation_review WHERE due<=? LIMIT 1',(time.time(),)).fetchone():
                         review_one(worker)
                 except Exception:
@@ -297,7 +309,7 @@ def compare_after_reply(store,client,row):
             add={k:v for k,v in op.items() if k not in ('target_id','matches','confirm_target','resident','style_sources')}
             add.update(action='ADD',slot='')
             db.execute("""UPDATE memory_write_jobs SET state='pending',payload=? WHERE job_key=?""",
-                       (wire(dict(operations=[add],checks={})),row['job_key']))
+                       (wire(dict(operations=[add],checks={},idle_memory=bool(payload.get('idle_memory')))),row['job_key']))
             return
         if (store.pending_changes(row['session']) or db.execute("""SELECT 1 FROM turn_requests WHERE session=?
                 AND status IN ('queued','running')""",(row['session'],)).fetchone()):
