@@ -57,6 +57,9 @@ class SecretaryService:
         self._store.schedule_review()
         from .write_jobs import Recovery
         self._store._write_recovery=Recovery(self._store,models.Client(settings))
+        from . import proactive
+        self._proactive=(proactive.Worker(self._store,models.Client(settings),settings)
+                         if proactive.configured(settings) else None)
 
     def epoch(self):
         with self._store.lock:
@@ -259,6 +262,7 @@ class SecretaryService:
                     self._progress.pop(rid,None)
 
     def close(self):
+        if self._proactive:self._proactive.close()
         self._pool.shutdown(wait=True)
         self._preview_pool.shutdown(wait=True)
         self._store.close()
