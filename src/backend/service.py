@@ -21,7 +21,7 @@ RUNTIME = Path(__file__).resolve().parents[2] / 'runtime'
 
 def configuration():
     settings = models.config()
-    relevant = {k: v for k, v in settings.items() if k.startswith(('MANAGER_', 'ANSWER_')) or k in ('BGE_MODEL', 'V3_QWEN_PATH', 'MEMORY_EVIDENCE_FILTER','MEMORY_EVIDENCE_TIERS')}
+    relevant = {k: v for k, v in settings.items() if k.startswith(('MANAGER_', 'ANSWER_', 'LOCAL_RELEVANCE_')) or k in ('BGE_MODEL', 'V3_QWEN_PATH', 'MEMORY_EVIDENCE_FILTER','MEMORY_EVIDENCE_TIERS','WOT_RELEVANCE_PROVIDER')}
     # Streamlit can reload backend modules without clearing cached resources.
     # Invalidate a service which still holds instances of the previous classes.
     generation=(id(SecretaryService),id(Engine),id(models.Client))
@@ -114,7 +114,13 @@ class SecretaryService:
     def _execute_turn(self,args,options,original):
         model=(self._settings.get('BGE_MODEL') or ORIGINAL_BGE) if original else QWEN_MODEL
         with closing(self._store.fork()) as store:
-            client=models.Client(self._settings)
+            settings=self._settings
+            engine_options=dict(options)
+            judge=engine_options.pop('relevance_provider',None)
+            if judge:
+                if judge not in ('cloud','local'):raise ValueError('未知的证据相关性判断模型。')
+                settings=dict(settings,WOT_RELEVANCE_PROVIDER=judge)
+            client=models.Client(settings)
             if self._idle_worker is not None:
                 def start_foreground_preview():
                     req=store.request_info(options['request_id'])
@@ -124,7 +130,7 @@ class SecretaryService:
                     self._enable_preview(session,req,text,hybrid,original,options,routed=True)
                 client.start_foreground_preview=start_foreground_preview
             try:
-                return Engine(store,client,model).turn(*args,**options)
+                return Engine(store,client,model).turn(*args,**engine_options)
             finally:
                 client.session.close()
 
@@ -135,7 +141,7 @@ class SecretaryService:
         with self._store.lock:
             req=self._store.reserve_request(session,kwargs['request_id'],text,quote_ref=quote_ref,expected_epoch=expected_epoch)
             if req['created']:
-                options={k:kwargs[k] for k in ('start','end','strategy','evidence_filter_mode') if k in kwargs}
+                options={k:kwargs[k] for k in ('start','end','strategy','evidence_filter_mode','relevance_provider') if k in kwargs}
                 self._enable_preview(session,req,text,args[3] if len(args)>3 else kwargs.get('hybrid',True),original_retrieval,options)
         try:
             return self._execute_turn(args,kwargs,original_retrieval)
@@ -186,7 +192,7 @@ class SecretaryService:
         if self._idle_worker is not None and not routed:
             return
         saved={k:(v.isoformat() if hasattr(v,'isoformat') else v) for k,v in options.items()
-               if k in ('start','end','strategy','evidence_filter_mode')}
+               if k in ('start','end','strategy','evidence_filter_mode','relevance_provider')}
         self._store.enable_experience(req['request_id'],req['epoch'],dict(saved,hybrid=hybrid,original_retrieval=original))
         self._preview_pool.submit(self._generate_preview,session,req,text)
 

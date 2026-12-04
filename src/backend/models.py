@@ -378,6 +378,11 @@ class Client:
         provider = {'EVIDENCE':'MANAGER','PREVIEW':'ANSWER'}.get(prefix,prefix)
         base = self.settings.get(provider+'_BASE_URL','').strip().rstrip('/')
         model = self.settings.get(provider+'_MODEL','').strip()
+        if prefix=='LOCAL_RELEVANCE':
+            from .local_relevance import ensure_server, DEFAULT_BASE, DEFAULT_MODEL
+            base=base or DEFAULT_BASE
+            model=model or DEFAULT_MODEL
+            ensure_server(self.settings,base,model)
         call_record['model']=model
         key = self.settings.get(provider+'_API_KEY','').strip()
         if not base or not model:
@@ -388,6 +393,9 @@ class Client:
             headers['Authorization'] = 'Bearer '+key
         try:
             payload={'model':model,'messages':messages,'stream':False}
+            if prefix=='LOCAL_RELEVANCE':
+                payload.update(response_format={'type':'json_object'},temperature=0,
+                               chat_template_kwargs={'enable_thinking':False},max_tokens=2048)
             if tools:
                 payload['tools']=tools
             from .live_answer import current
@@ -429,7 +437,9 @@ class Client:
                     if streaming:
                         payload.update(stream=True,stream_options={'include_usage':True})
                     response = self.session.post(base+'/chat/completions', headers=headers,
-                        json=payload, timeout=(10,120),**({'stream':True} if streaming else {}))
+                        json=payload, timeout=(10,120),**({'stream':True} if streaming else {}),
+                        **({'allow_redirects':False,'proxies':{'http':'','https':'','all':''}}
+                           if prefix=='LOCAL_RELEVANCE' else {}))
                     if streaming and response.status_code==200:
                         from .context_cache import stream_result
                         streamed=stream_result(response,http_start,call_record,live=live,

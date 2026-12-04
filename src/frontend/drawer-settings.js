@@ -89,11 +89,14 @@
       ['', '按服务配置'], ['llm', '分批筛选'], ['joint', '分批筛选＋跨批复核'],
       ['source', '按原文核验证据'], ['fast', '快速筛选'], ['all', '全部候选']
     ],saved.evidence_filter_mode||'');
+    const judge = choiceRow('证据相关性判断','bsJudge',[
+      ['', '按服务配置'], ['cloud','原 API'], ['local','本地 Qwen3.5-9B · Q4']
+    ],saved.relevance_provider||'');
     const start = input('bsStart', 'date'), end = input('bsEnd', 'date');
     start.onchange = () => { end.min = start.value; };
     end.onchange = () => { start.max = end.value; };
     box.append(row('使用向量检索', hybrid), method,
-      evidence, row('事件开始日期', start), row('事件结束日期', end),
+      evidence, judge, row('事件开始日期', start), row('事件结束日期', end),
       node('p', '日期可留空。长期事实仍可参与检索。'));
     hybrid.checked = saved.hybrid !== false;
     methodButton.disabled = !hybrid.checked;
@@ -109,7 +112,7 @@
     const start = el('bsStart').value || null, end = el('bsEnd').value || null;
     if (start && end && start > end) throw new Error('开始日期不能晚于结束日期。');
     return {hybrid:el('bsHybrid').checked, original_retrieval:el('bsMethod').value === 'original',
-      evidence_filter_mode:el('bsEvidence').value || null, start, end};
+      evidence_filter_mode:el('bsEvidence').value || null, relevance_provider:el('bsJudge').value || null, start, end};
   };
 
   function request(name, payload = {}) {

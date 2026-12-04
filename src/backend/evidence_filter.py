@@ -104,13 +104,15 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
     keep = set(packets).intersection(protected)
     started = time.monotonic()
     audit = dict(mode=mode, protected=sorted(keep), batches=[], candidates=len(packets), elapsed_ms=0)
-    if mode == 'source' and questions and (not settings.get('MANAGER_BASE_URL') or not settings.get('MANAGER_MODEL')):
+    local=settings.get('WOT_RELEVANCE_PROVIDER','cloud')=='local'
+    manager_ready=bool(settings.get('MANAGER_BASE_URL') and settings.get('MANAGER_MODEL'))
+    if mode == 'source' and questions and not manager_ready:
         verified = keep | {mid for mid,(_,packet) in packets.items() if mid < 0 or packet.get('views')}
         audit.update(status='manager_unconfigured', protected=sorted(verified),
                      selected=[mid for mid in packets if mid in verified],
                      pending_ids=[mid for mid in packets if mid not in verified])
         return verified, audit
-    if mode == 'all' or not questions or not settings.get('MANAGER_BASE_URL') or not settings.get('MANAGER_MODEL'):
+    if mode == 'all' or not questions or (not local and not manager_ready):
         audit.update(status='bypass' if mode == 'all' or not questions else 'manager_unconfigured',
                      selected=list(packets))
         return set(packets), audit
@@ -130,6 +132,8 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
             if row['id'] in observations:
                 row['source_captions'] = observations[row['id']]
     groups = list(batches(rows, 16 if mode == 'source' else 40, 14000))
+    audit['relevance_provider']='local' if local else 'cloud'
+    audit['relevance_model']=settings.get('LOCAL_RELEVANCE_MODEL','qwen3.5-9b-q4_k_m') if local else settings.get('MANAGER_MODEL')
     unavailable = False
     for number, batch in enumerate(groups, 1):
         ids = [row['id'] for row in batch]
@@ -157,9 +161,10 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
                 {'questions':questions,'candidates':batch}, ensure_ascii=False, separators=(',', ':')))]
             began = time.monotonic()
             try:
-                channel = 'EVIDENCE' if mode in ('source','fast') else 'MANAGER'
+                channel = 'LOCAL_RELEVANCE' if local else 'EVIDENCE' if mode in ('source','fast') else 'MANAGER'
                 verdict, metric = client.checked(channel, messages, validate, '证据筛选')
-            except RuntimeError:
+            except RuntimeError as exc:
+                if local:record['error']=str(exc)[:240]
                 unavailable = True
             except ValueError:
                 record['status'] = 'invalid_response'

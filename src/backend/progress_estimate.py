@@ -63,7 +63,7 @@ def history_profile(settings, text, trace, total_ms):
         channel = call.get('channel')
         if channel == 'ANSWER':
             node = 6
-        elif channel == 'EVIDENCE':
+        elif channel in ('EVIDENCE','LOCAL_RELEVANCE'):
             node = 5
         elif channel == 'MANAGER':
             stage = call.get('stage', '')
