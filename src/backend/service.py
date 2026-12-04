@@ -38,6 +38,10 @@ class SecretaryService:
         self._store = storage.Store(root / 'data' / 'live.sqlite3', logs / 'turns.sqlite3')
         settings = models.config()
         self._settings = settings
+        from . import context_cache
+        if context_cache.enabled(settings):
+            context_cache.install(self._store)
+            self._store._context_events=True
         refresh_portable_profiles(self._store.db,settings.get('WOT_TIMING_SAMPLES'))
         self._pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-turn')
         self._preview_pool = ThreadPoolExecutor(max_workers=4,thread_name_prefix='chat-preview')
@@ -192,6 +196,9 @@ class SecretaryService:
                     (r.request_id IS NULL OR (r.status='completed' AND r.answer_message_id<?))
                     ORDER BY m.id DESC LIMIT 8""",(session,req['user_message_id'],req['user_message_id'])))
                 recent=[dict(row) for row in reversed(history)]
+                from . import context_cache
+                if context_cache.enabled(self._settings):
+                    recent=context_cache.history(context_cache.snapshot(store,rid,max_chars=self._settings.get('WOT_CONTEXT_MAX_CHARS',96000)))
                 parent=store.clarification_context(session,rid,include_quotes=True)
                 if parent:
                     recent.append(dict(role='context',text=json.dumps(parent,ensure_ascii=False)))

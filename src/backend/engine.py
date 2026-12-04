@@ -71,6 +71,10 @@ class Engine:
         stage_start = began
         stage = '等待处理'
         request_id = request_id or uuid.uuid4().hex
+        from . import context_cache
+        if context_cache.enabled(getattr(self.client,'settings',{})):
+            context_cache.install(self.store)
+            self.store._context_events=True
         req = self.store.reserve_request(session,request_id,text)
         if req['status']=='completed':
             return self.store.completed_request(request_id)
@@ -192,7 +196,11 @@ class Engine:
                             text=pair[2]
                             previous=()
                             decomposition=(tail_items,tail_metric)
-            history = self.store.planning_history(session,before_user_id=user_message)
+            from . import context_cache
+            opts=getattr(self.client,'settings',{})
+            snap=(context_cache.snapshot(self.store,rid,max_chars=opts.get('WOT_CONTEXT_MAX_CHARS',96000))
+                  if context_cache.enabled(opts) else None)
+            history=context_cache.history(snap) if snap else self.store.planning_history(session,before_user_id=user_message)
             quote=self.store.request_quote(session,rid)
             explicit_preview=bool(quote and quote['kind']=='preview' and not quote.get('inferred'))
             parent_context=self.store.clarification_context(session,rid,include_quotes=True)
@@ -209,6 +217,12 @@ class Engine:
             candidates=self.store.followup_candidates(session,rid) if not decomposition and not parent_context else []
             options={'followup_candidates':candidates} if candidates else {}
             items, split_metric = decomposition or self.client.decompose(planning_text,history,self.store.language_habits(),**options)
+            if snap:
+                context_cache.dependencies(self.store,rid,snap,items,progress)
+                if snap.get('dependencies'):
+                    resolved=[dict(role='context',text='本轮依赖的执行结果：'+json.dumps(snap['dependencies'],ensure_ascii=False))]
+                    items,split_metric=self.client.decompose(planning_text,history+resolved,self.store.language_habits(),**options)
+                    parent_history+=resolved
             target=split_metric.get('followup_parent')
             write_ids=set()
             if candidates and target and self.store.bind_followup(session,rid,target):
@@ -237,8 +251,10 @@ class Engine:
                 and isinstance(i.get('triple'),list) and len(i['triple'])==3
                 and all(isinstance(v,str) and v and v in i['quote'] for v in (i['triple'][0],i['triple'][2]))
                 for i in items)
-            if not plan_in_parallel:self.store.wait_for_prior_effects(rid,progress)
-            history=self.store.planning_history(session,before_user_id=user_message)+parent_history+self.store.quote_history(session,rid)
+            raw_only=snap and all(i['kind']=='chat' or (i.get('history_only') is True and
+                not i.get('depends_on') and i.get('purpose','assert')=='assert') for i in items)
+            if not (plan_in_parallel or raw_only):self.store.wait_for_prior_effects(rid,progress)
+            history=(context_cache.history(snap) if snap else self.store.planning_history(session,before_user_id=user_message))+parent_history+self.store.quote_history(session,rid)
             planning_revision=self.store.revision()
             all_rows = self.store.memories()
             write_snapshot=write_jobs.planning_stamps(self.store.db,all_rows)
@@ -536,7 +552,7 @@ class Engine:
                         (deferred if item.get('depends_on') or 'when' in op else immediate).append(op)
                 operations=immediate
             progress('记忆与事务模块 · 提交本轮操作')
-            if plan_in_parallel:
+            if plan_in_parallel or (raw_only and operations):
                 self.store.wait_for_prior_effects(rid,progress,resources=write_jobs.resources(operations) if not deferred else ())
             destructive=any(o['action'] in ('DELETE','FORGET_SOURCE','CLEAR_CONTEXT') for o in operations)
             normal=[op for op in operations if op['action'] in write_jobs.WRITES and not destructive]
@@ -890,6 +906,7 @@ class Engine:
                     guidance = json.dumps({'长期风格':personality,'学习到的交流偏好':learned},ensure_ascii=False)
                     messages = [{'role':'system','content':ANSWER+'\n以下配置仅用于措辞。事实、操作和引用以证据和程序回执为准。\n'+guidance},
                                 {'role':'system','content':''}]
+                    stable_system=messages[0]['content']
                     if turn_only:
                         messages[0]['content']+='\nCURRENT_TURN_ONLY 标出的要求或说明仅在这次答复中采用；直接按当前原话回应，不声称已记为长期习惯，不追问用户是否另有隐含意思。'
                     for h in fresh_history:
@@ -1174,7 +1191,8 @@ class Engine:
                 retrieved_ids=[item['id'] for item,_ in evidence]
                 resident=self.store.resident_context(settings)
                 resident_items=resident['items']
-                messages[1]['content']=add_resident_facts(messages[1]['content'],resident_items)
+                if not snap:
+                    messages[1]['content']=add_resident_facts(messages[1]['content'],resident_items)
                 if resident_items:
                     messages[0]['content']+='\n常驻身份记录的 subject=assistant 指你自己，subject=user 指当前用户。resident_identity 标出当前已确认的身份；同一记录内的其他事实也可按其实际内容引用。'
                 if experience.get('preview_inputs'):
@@ -1192,6 +1210,11 @@ class Engine:
                     confirm_labels=confirmation_sources(answer_receipts)
                     if confirm_labels:
                         messages[0]['content']+='\n'+CONFIRM_RULE
+                if snap:
+                    if self.store.epoch()!=snap['epoch']:
+                        snap=context_cache.snapshot(self.store,rid,max_chars=opts.get('WOT_CONTEXT_MAX_CHARS',96000))
+                    snap.update(stable_system=stable_system,resident=resident_items)
+                    messages=context_cache.assemble(snap,messages)
                 prompt_cost=count(json.dumps(messages,ensure_ascii=False,separators=(',',':')))+8*len(messages)
                 search_metrics.update(evidence_budget_used=sum(d['token_cost'] for d in included),
                     budget_omitted=0,k_context=len(evidence),request_tokens_estimated=prompt_cost,
@@ -1312,6 +1335,8 @@ class Engine:
                     'manager_usage':[m.get('usage',{}) for m in managers], 'answer_usage':answer_metric.get('usage',{}),
                     **{k:v for k,v in search_metrics.items() if k not in ('steps','followups')}}
                 trace.update(answer=result,answer_messages=[] if 'skipped' in answer_metric else messages)
+                if snap:
+                    metrics['context_cache']=context_cache.observe(trace['model_calls'],snap)
                 metrics['progress_profile']=history_profile(settings,text,trace,metrics['total_ms'])
                 if intent:
                     metrics['retrieval_intent']=intent
@@ -1319,7 +1344,8 @@ class Engine:
                 self.store.add_answer(session,result,written,cited,user_message,recall_summary(search_metrics,len(selected)),
                     [i['goal'] for i in items] if not mutated else None,topic,delivery,pending_choices if not mutated else (),
                     (confirmation or {}).get('choice_source'),request_id=rid,metrics=metrics,
-                    trace=None if mutated else trace,trace_epoch=trace_epoch)
+                    trace=None if mutated else trace,trace_epoch=trace_epoch,
+                    **({'context_tool_receipts':receipts} if snap else {}))
                 return {'answer':result,'memories':([item for item,_ in evidence]+resident_rows) if called else [], 'ids':sent_ids,
                         'retrieved_ids':trace['retrieved_ids'],
                         **({'evidence_tiers':actual_tiers} if tiers is not None else {}),

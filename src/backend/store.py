@@ -134,6 +134,7 @@ class Store:
         child.path,child.log_path,child._updates = self.path,self.log_path,self._updates
         child._connect()
         child.db.relation_model = self.db.relation_model
+        child._context_events=getattr(self,'_context_events',False)
         child.db.relation_min_similarity = self.db.relation_min_similarity
         child.db.relation_encoder = self.db.relation_encoder
         child.db.relation_judge = self.db.relation_judge
@@ -661,6 +662,8 @@ class Store:
         self.db.execute("UPDATE meta SET value=value+1 WHERE key='revision'")
         self.db.execute("DELETE FROM graph_review")
         if privacy:
+            if self.db.execute("SELECT 1 FROM sqlite_master WHERE name='context_events'").fetchone():
+                self.db.execute('UPDATE context_events SET receipt=NULL WHERE owner IS NOT NULL AND receipt IS NOT NULL')
             if not keep_display:
                 self.db.execute('DELETE FROM memory_write_jobs')
                 self.db.execute('DELETE FROM displayed_history')
@@ -1333,10 +1336,16 @@ class Store:
                 if write_job:
                     self.db.execute("""UPDATE memory_write_jobs SET state='done',payload=NULL,receipt=?,error=''
                         WHERE job_key=?""",(write_jobs.wire(dict(actions=receipts,mutated=mutating)),write_job))
+                if getattr(self,'_context_events',False):
+                    from .context_cache import append_tools
+                    append_tools(self.db,request_id or (job['request_id'] if write_job else None),self.epoch(),receipts)
                 return receipts, mutating
 
     def add_answer(self, session, text, written=(), cited=(), user_message=None, recall=None, details=None, asked=None, retrieval=None, choices=(), choice_source=None,
-                   *, request_id=None,metrics=None,trace=None,trace_epoch=None):
+                   *, request_id=None,metrics=None,trace=None,trace_epoch=None,context_tool_receipts=None):
+        if context_tool_receipts:
+            from .context_cache import install
+            install(self)
         with self.lock,self.db:
             self.db.execute('BEGIN IMMEDIATE')
             self.guard_request(request_id,inside_transaction=True)
@@ -1350,6 +1359,9 @@ class Store:
                     (PREVIEW_FALLBACK,QUESTION_FALLBACK,request_id))
                 if req['publish_user']:
                     self.db.execute('UPDATE messages SET usable=1 WHERE id=?',(user_message,))
+            if context_tool_receipts:
+                from .context_cache import append_tools
+                append_tools(self.db,request_id,self.epoch(),context_tool_receipts,deduplicate=True)
             answer_id=self.db.execute("INSERT INTO messages(session,role,text,created_at) VALUES(?,?,?,?)", (session,'assistant',text,now())).lastrowid
             if request_id:
                 self.db.execute("UPDATE turn_requests SET answer_message_id=?,status='completed',phase='ready' WHERE request_id=?",(answer_id,request_id))
