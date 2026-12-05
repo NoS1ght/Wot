@@ -15,6 +15,38 @@ class EvidenceFilterTests(unittest.TestCase):
     def setUp(self):
         self.client = Client(dict(MANAGER_BASE_URL='http://offline.invalid', MANAGER_MODEL='offline'))
 
+    def test_ranked_cloud_uses_global_keep_count_and_original_order(self):
+        ids=list(range(47,0,-1))
+        packets={n:({'text':str(n)},{}) for n in ids}
+        self.client.settings['WOT_RELEVANCE_PROVIDER']='local'
+        for count in (0,9,10,19,20,40,47):
+            with self.subTest(count=count):
+                # Put most keep labels in the second half of the ranked input.
+                core=set(ids[len(ids)-count:])
+                def reply(channel,messages):
+                    self.assertEqual(channel,'EVIDENCE')
+                    group=[c['id'] for c in json.loads(messages[1]['content'])['candidates']]
+                    return json.dumps(dict(keep=[i for i in group if i in core],drop=[],
+                                           uncertain=[i for i in reversed(group) if i not in core])),{}
+                with patch.object(self.client,'call',side_effect=reply):
+                    selected,audit=select_evidence(self.client,['q'],packets,mode='fast',cloud_ranked=True)
+                expected=[i for i in ids if i not in core][:count//10]
+                self.assertEqual(selected,core.union(expected))
+                self.assertEqual(audit['background_ids'],expected)
+                self.assertEqual(len(audit['batches']),2)
+
+    def test_ranked_cloud_keeps_failed_batch_pending(self):
+        packets={i:({'text':str(i)},{}) for i in range(45)}
+        def reply(channel,messages):
+            ids=[c['id'] for c in json.loads(messages[1]['content'])['candidates']]
+            if 0 in ids:raise ValueError('incomplete verdict')
+            return json.dumps(dict(keep=ids,uncertain=[],drop=[])),{}
+        with patch.object(self.client,'call',side_effect=reply):
+            selected,audit=select_evidence(self.client,['q'],packets,mode='fast',cloud_ranked=True)
+        self.assertEqual(selected,set(range(40,45)))
+        self.assertEqual(audit['pending_ids'],list(range(40)))
+        self.assertEqual(audit['status'],'partial')
+
     def test_fast_uses_same_question_cards_and_batch_membership(self):
         packets={n:({'text':str(n)},{'summary':str(n)}) for n in range(45)}
         requests=[]

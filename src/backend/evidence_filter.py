@@ -93,7 +93,7 @@ def refine_uncertain(client, questions, packets, audit):
                       elapsed_ms=round((time.monotonic()-started)*1000,2))
 
 
-def select_evidence(client, questions, packets, protected=(), progress=None, *, mode=None, source_reader=None, neighbor_reader=None, observation_reader=None):
+def select_evidence(client, questions, packets, protected=(), progress=None, *, mode=None, source_reader=None, neighbor_reader=None, observation_reader=None, cloud_ranked=False):
     """Return physical revision IDs. Invalid, uncertain and unreviewable candidates survive."""
     settings = getattr(client, 'settings', {})
     if not isinstance(settings, dict):
@@ -104,9 +104,9 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
     keep = set(packets).intersection(protected)
     started = time.monotonic()
     audit = dict(mode=mode, protected=sorted(keep), batches=[], candidates=len(packets), elapsed_ms=0)
-    local=settings.get('WOT_RELEVANCE_PROVIDER','cloud')=='local'
+    local=not cloud_ranked and settings.get('WOT_RELEVANCE_PROVIDER','cloud')=='local'
     manager_ready=bool(settings.get('MANAGER_BASE_URL') and settings.get('MANAGER_MODEL'))
-    if mode == 'source' and questions and not manager_ready:
+    if (mode == 'source' or cloud_ranked) and questions and not manager_ready:
         verified = keep | {mid for mid,(_,packet) in packets.items() if mid < 0 or packet.get('views')}
         audit.update(status='manager_unconfigured', protected=sorted(verified),
                      selected=[mid for mid in packets if mid in verified],
@@ -180,6 +180,18 @@ def select_evidence(client, questions, packets, protected=(), progress=None, *, 
         keep.update(ids)
     audit['selected'] = [mid for mid in packets if mid in keep]
     audit['status'] = 'partial' if any(b['status'] != 'reviewed' for b in audit['batches']) else 'complete'
+    if cloud_ranked:
+        reviewed = [b for b in audit['batches'] if b['status'] == 'reviewed']
+        direct = {mid for b in reviewed for mid in b['keep']}
+        uncertain = {mid for b in reviewed for mid in b['uncertain']}
+        ranked_background = [mid for mid in packets if mid in uncertain]
+        limit = len(direct) // 10
+        background = ranked_background[:limit]
+        keep = set(audit['protected']).union(direct, background)
+        audit.update(policy='keep_plus_tenth', keep_count=len(direct), uncertain_count=len(uncertain),
+                     uncertain_limit=limit, background_ids=background, over_limit_ids=ranked_background[limit:],
+                     pending_ids=[mid for b in audit['batches'] if b['status']!='reviewed' for mid in b['ids']],
+                     selected=[mid for mid in packets if mid in keep])
     if mode == 'joint':
         audit['provisional'] = audit['selected']
         if progress:

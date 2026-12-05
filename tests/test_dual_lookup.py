@@ -74,8 +74,9 @@ class DualLookupTests(unittest.TestCase):
                 s=str(i)
                 db.commit('old',s,[dict(action='ADD',kind='semantic',text=s,quote=s)])
             client=Client(dict(MANAGER_BASE_URL='http://offline.invalid',MANAGER_MODEL='fixture',MEMORY_EVIDENCE_TIERS='on'))
-            if not direct:
-                client.settings['WOT_DUAL_DIRECT']='0'
+            if direct:
+                client.settings['WOT_DUAL_DIRECT']='1'
+            client.settings['WOT_RELEVANCE_PROVIDER']='local'
             self.addCleanup(client.session.close)
             app=Engine(db,client,QWEN_MODEL,Vectors())
             q=dict(intent_id='q',query=rewrite,plan=parse_plan(dict(operation='lookup',requested_fields=['颜色'])))

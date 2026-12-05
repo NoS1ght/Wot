@@ -998,7 +998,8 @@ class Engine:
                     if not questions and not queries:
                         questions = [reader_focus]
                     single_pass=bool(reports) and all(r.get('single_pass') for r in reports.values())
-                    direct_candidates=single_pass and settings.get('WOT_DUAL_DIRECT','1')=='1'
+                    direct_candidates=single_pass and settings.get('WOT_DUAL_DIRECT','0')=='1'
+                    cloud_ranked=single_pass and not direct_candidates
                     if evidence and not receipt_only:
                         # Program-verified fields, explicit source reads and structured matches
                         # must remain available even if the semantic screener disagrees.
@@ -1006,7 +1007,7 @@ class Engine:
                         effective_mode = evidence_filter_mode or settings.get('MEMORY_EVIDENCE_FILTER','llm')
                         if direct_candidates:
                             effective_mode='all'
-                        elif single_pass and effective_mode not in ('fast','llm'):
+                        elif cloud_ranked:
                             effective_mode='fast'
                         for step in steps:
                             outcome = step['outcome']
@@ -1022,7 +1023,7 @@ class Engine:
                                                  if effective_mode=='source' else outcome['hits'])
                         ordered_packets = {item['id']: packets[item['id']] for item, _ in evidence}
                         approved, screening = select_evidence(
-                            self.client, questions, ordered_packets, protected, progress=progress, mode=effective_mode,
+                            self.client, questions, ordered_packets, protected, progress=progress, mode=effective_mode, cloud_ranked=cloud_ranked,
                             source_reader=lambda ids: read_spans(self.store.db, ordered_packets, ids),
                             neighbor_reader=lambda ids: neighboring_candidates(self.store.db, ordered_packets, ids),
                             observation_reader=lambda ids: read_observations(self.store.db, ordered_packets, ids))
@@ -1069,9 +1070,11 @@ class Engine:
                                 if decision['version_id'] in costs:
                                     decision['token_cost'] = costs[decision['version_id']]
                             messages[0]['content'] += '\nchecked_excerpts 是逐字核验的来源片段。bridge 和 lead 只提供连接或待核线索，不能单独当作已证实的结论。'
+                        over_limit=set(screening.get('over_limit_ids',()))
                         for d in decisions:
                             if d['version_id'] not in approved:
-                                d.update(in_context=False, exit_reason='source_review_pending' if d['version_id'] in pending_review else 'screened_unrelated')
+                                d.update(in_context=False, exit_reason='uncertain_rank_limit' if d['version_id'] in over_limit else
+                                         'source_review_pending' if d['version_id'] in pending_review else 'screened_unrelated')
                         trace['evidence_filter'] = screening
                         kept_ids = [item['id'] for item, _ in evidence]
                         search_metrics.update(filter_status=screening['status'], filter_ms=screening['elapsed_ms'],
@@ -1119,9 +1122,9 @@ class Engine:
                             # only a single question has an unambiguous owner for that verdict.
                             for item,_ in evidence:
                                 mid=item['id']
-                                if len(questions)==1 and labels.get(mid)=='keep':
+                                if labels.get(mid)=='keep':
                                     tiers['answer_evidence'].append(mid)
-                                    answer_questions[mid]=[1]
+                                    answer_questions[mid]=[1] if len(questions)==1 else []
                                 else:
                                     tiers['supporting_context'].append(mid)
                             tier_log=dict(answer_questions=answer_questions,method='unreviewed_candidates' if direct_candidates else 'single_relevance_pass')

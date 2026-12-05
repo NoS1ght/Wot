@@ -589,7 +589,8 @@ def tiered_reader_input(evidence,tiers,audit,questions,count):
         mid=item['id']
         packet=json.loads(block)
         if mid in core:
-            packet['supports_questions']=audit['answer_questions'][mid]
+            if audit['answer_questions'][mid]:
+                packet['supports_questions']=audit['answer_questions'][mid]
             if mid in audit.get('answer_support',{}):
                 packet['answer_support']=audit['answer_support'][mid]
             wire['answer_evidence'].append(packet)
@@ -635,6 +636,7 @@ def arrange(packets, groups, plans, steps, count):
     def encode(packet):
         return json.dumps(packet,ensure_ascii=False,separators=(',',':'))
     relevance={}
+    dual_ranked = bool(steps) and all((s['outcome'].get('scoring') or {}).get('dual_lookup') for s in steps)
     overview_direct=set()
     supports={mid:{} for mid in packets}
     stage_hits={mid:[] for mid in packets}
@@ -646,9 +648,10 @@ def arrange(packets, groups, plans, steps, count):
         for rank,mid in enumerate(hits,1):
             if mid in stage_hits:
                 stage_hits[mid].append(dict(phase=step.get('phase'),query_id=key,rank=rank))
-        for d in outcome.get('scoring',{}).get('distribution',[]):
-            if d['id'] in packets:
-                relevance[d['id']]=max(relevance.get(d['id'],0),d['strength'])
+        hit_ids=set(hits)
+        for d in (outcome.get('scoring') or {}).get('distribution',[]):
+            if d['id'] in packets and (not dual_ranked or d['id'] in hit_ids):
+                relevance[d['id']]=max(relevance.get(d['id'],float('-inf')),d['strength'])
         for field,ids in outcome.get('supports_fields',{}).items():
             for mid in ids:
                 if mid in packets:supports[mid].setdefault(key,set()).add(field)
@@ -673,6 +676,8 @@ def arrange(packets, groups, plans, steps, count):
     def priority(mid):
         return (not any(supports[mid].values()),mid not in overview_direct,-relevance.get(mid,0),positions[mid])
     ordered_ids=sorted(packets,key=priority)
+    if dual_ranked:
+        ordered_ids=sorted(packets,key=lambda mid:(-relevance.get(mid,float('-inf')),mid))
     if len(plans)==1 and next(iter(plans.values()))['operation'] in ('list','history','relation','aggregate'):
         ordered_ids=list(packets)
     evidence=[]
