@@ -9,3 +9,5 @@ Wot 是一款能跨会话记住偏好、管理日程的桌面 AI 助手。它能
 ![Wot 系统架构：对话路由、长期记忆维护与双路检索](docs/images/architecture.png)
 
 [阅读技术文档：从基础版到双路检索的设计与实验](docs/architecture.md)
+
+[⬇ 下载 Windows 最新发行版](https://github.com/NoS1ght/Wot/releases/latest/download/Wot-Windows-x64-public.zip)
