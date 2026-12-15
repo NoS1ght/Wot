@@ -403,6 +403,36 @@ class IntentFlowTests(unittest.TestCase):
         self.assertIn('记忆查询未完成',result['answer'])
         self.assertEqual(result['receipts'][0]['stop_reason'],'unsupported_view')
 
+    def test_plan_failure_uses_available_identity_and_preserves_failure_receipt(self):
+        self.client.settings.update(WOT_CONTEXT_CACHE='1',MEMORY_RESIDENT_TOKENS=1200)
+        quote='你的名字是山岬'
+        self.store.commit('其他会话',quote,[dict(action='ADD',kind='semantic',text=quote,quote=quote)])
+        question='你叫什么'
+        item=dict(id='q',kind='query',quote=question,goal='查询助手的名字')
+        query=dict(intent_id='q',query='助手姓名',plan=dict(operation='lookup',requested_fields=['name'],
+                   filters=[],ambiguties=[]))
+        result,_=self.send(question,[item],[],[query],answer='我叫山岬 [M1]。',repairs=['{"ambiguities":[]}'])
+        self.assertEqual(result['answer'],'我叫山岬 [M1]。')
+        self.assertEqual(result['receipts'][0]['answer_status'],'unsupported')
+        self.assertIn('CONTEXT_ONLY',result['messages'][-1]['content'])
+        self.assertIn(question,result['messages'][-1]['content'])
+        self.assertEqual(result['ids'],[1])
+
+    def test_plan_failure_can_answer_from_previous_dialogue(self):
+        self.client.settings['WOT_CONTEXT_CACHE']='1'
+        from v3.src.backend import context_cache
+        context_cache.install(self.store)
+        self.store._context_events=True
+        previous=self.store.reserve_request('新会话','prior','开会时间是下午三点')
+        self.store.claim_request('prior')
+        self.store.add_answer('新会话','好的。',user_message=previous['user_message_id'],request_id='prior')
+        question='刚才说几点开会'
+        item=dict(id='q',kind='query',quote=question,goal=question)
+        query=dict(self.request,plan=dict(self.request['plan'],view='invalid'))
+        result,_=self.send(question,[item],[],[query],answer='下午三点。',repairs=['{}'])
+        self.assertIn('下午三点',json.dumps(result['messages'][:-1],ensure_ascii=False))
+        self.assertEqual(result['answer'],'下午三点。')
+
     def test_view_repair_is_independent_of_topic_and_keeps_constraints(self):
         for subject, wrong_view, restored in [('课程项目','overview','current'),('通勤方式','table','history')]:
             with self.subTest(subject=subject):

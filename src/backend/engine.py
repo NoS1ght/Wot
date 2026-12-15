@@ -219,7 +219,7 @@ class Engine:
                     recent=context_cache.history(snap) if snap else [dict(m) for m in reversed(list(self.store.db.execute(
                         """SELECT role,text FROM messages WHERE session=? AND usable AND id<? ORDER BY id DESC LIMIT 12""",
                         (session,user_message))))]
-                    decision=async_memory.route(self.client,text,recent)
+                    decision=async_memory.route(self.client,text,recent,resident=self.store.resident_context(opts)['items'])
                 except (ValueError,RuntimeError) as exc:
                     trace['memory_route_fallback']=dict(error_type=type(exc).__name__,reason=str(exc)[:300])
                     decision={'mode':'foreground'}
@@ -940,7 +940,14 @@ class Engine:
                         for s in trail if s['stage'].startswith(('原文核验','读取来源'))]
                     trace.update(retrieval=search_metrics,evidence_ids=[])
                     # history 是本轮写入前的快照。
-                    fresh_history = [] if mutated or queries else [h for h in history if h['role'] in ('user','assistant')]
+                    unsupported = [r for r in receipts if r.get('answer_status')=='unsupported']
+                    fallback_queries = set()
+                    if unsupported and not mutated and not receipt_only:
+                        if history or quote or parent_context or self.store.resident_context(opts)['items']:
+                            fallback_queries = {r['intent_id'] for r in unsupported if r.get('intent_id') in item_map
+                                                and r['intent_id'] not in confirmation_queries}
+                    fresh_history = [] if mutated or (queries and not fallback_queries) else [
+                        h for h in history if h['role'] in ('user','assistant')]
                     personality, learned = profile(self.store.db)
                     guidance = json.dumps({'长期风格':personality,'学习到的交流偏好':learned},ensure_ascii=False)
                     messages = [{'role':'system','content':ANSWER+'\n以下配置仅用于措辞。事实、操作和引用以证据和程序回执为准。\n'+guidance},
@@ -954,8 +961,10 @@ class Engine:
                     display_receipts = notices+[r for r in receipts if r['action']=='PLAN_STATUS']
                     split_reply = bool(queries and (display_receipts or mutated or any(r.get('answer_status')=='unsupported' for r in receipts)))
                     if split_reply:
-                        answer_text='\n'.join(dict.fromkeys(item_map[q['intent_id']]['goal'] for q in queries
-                            if q['intent_id'] not in confirmation_queries and reports[q['intent_id']]['answer_status']!='unsupported'))
+                        answer_text='\n'.join(dict.fromkeys(
+                            item_map[q['intent_id']]['quote'] if q['intent_id'] in fallback_queries else item_map[q['intent_id']]['goal']
+                            for q in queries if q['intent_id'] not in confirmation_queries
+                            and (q['intent_id'] in fallback_queries or reports[q['intent_id']]['answer_status']!='unsupported')))
                         if not answer_text and confirmation_queries:
                             receipt_only=True
                         if parent_context and not mutated and text!=answer_text:
@@ -966,8 +975,13 @@ class Engine:
                     messages.append({'role':'user','content':''})
                     if split_reply:
                         messages[0]['content'] += '\n只处理末条消息列出的提问。写入和维护的确认及追问由程序单独呈现，不要重复总结操作。'
-                    unsupported = [r for r in receipts if r.get('answer_status')=='unsupported']
-                    if unsupported:
+                    if fallback_queries:
+                        failed_questions=[item_map[r['intent_id']]['quote'] for r in unsupported if r.get('intent_id') in fallback_queries]
+                        answer_receipts.append(dict(action='CONTEXT_ONLY',questions=failed_questions))
+                        messages[0]['content'] += ('\nCONTEXT_ONLY 所列问题未完成检索。仅依据当前有效的常驻身份或对话中有明确依据的内容回答，'
+                            '分清用户姓名、指定称呼和助手名。依据充足就直接回答；证据不足或用户明确要求查询记录时，简短说明未能完成核对。'
+                            '不能声称已查库、没有记录或已找全，不复述内部错误，不把初答当作事实。')
+                    elif unsupported:
                         messages[0]['content'] += '\n部分查询没有执行完成。只回答可完成的部分，不把失败解读成没有记录；程序会附上查询状态。'
                     if queries and notices:
                         messages[0]['content'] += '\n只回答需要查询的问题，提醒结果和澄清问题由程序附在回复末尾。'
@@ -1311,7 +1325,7 @@ class Engine:
                     result='\n\n'.join(confirmations)
                     answer_metric={'model_ms':0,'usage':{},'skipped':'maintenance_receipt'}
                 all_unsupported = bool(queries) and len(unsupported)==len(queries)
-                if all_unsupported and not mutated:
+                if all_unsupported and not mutated and not fallback_queries:
                     result='已记录。' if any(r['action'] in ('ADD','DEDUP') for r in receipts) else ''
                     answer_metric={'model_ms':0,'usage':{},'skipped':'unsupported_query'}
                 elif mutated and not receipt_only and not all_unsupported:
@@ -1346,6 +1360,8 @@ class Engine:
                     result = (result+'\n\n' if result else '')+'\n\n'.join(task_messages)
                 if unsupported:
                     for r in unsupported:
+                        if r.get('intent_id') in fallback_queries:
+                            continue
                         name=item_map.get(r.get('intent_id'),{}).get('quote','记忆查询')
                         result += ('\n\n' if result else '') + f'「{name}」的记忆查询未完成，无法判断是否有相关记录。'
                 if topic:

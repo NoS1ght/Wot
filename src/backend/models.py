@@ -1446,7 +1446,8 @@ page 仅在 next_cursor 非空时使用。full 仅限 checked_excerpts 中已核
         msgs=[dict(role='system',content=instruction),dict(role='user',content=json.dumps(payload,ensure_ascii=False))]
         if self.settings.get('WOT_CONTEXT_CACHE')=='1':
             from .context_cache import planner_messages
-            msgs=planner_messages(instruction,payload,history,'recent_conversation')
+            identities=payload.pop('resident_facts')
+            msgs=planner_messages(instruction,payload,history,'recent_conversation',resident=identities)
         return self.checked('PREVIEW',msgs,validate,'当前会话初答',attempts=1)
 
     def reply(self, messages, *, confirmation_preview=None):

@@ -7,6 +7,9 @@ from pathlib import Path
 from unittest.mock import patch
 
 from v3.src.backend.store import Store
+from v3.src.backend.engine import Engine
+from v3.src.backend.models import Client
+from v3.src.backend.live_answer import answer_direct
 
 
 class ResidentIdentityTests(unittest.TestCase):
@@ -30,6 +33,35 @@ class ResidentIdentityTests(unittest.TestCase):
     def current(self):
         rows=self.store.resident_context({'MEMORY_RESIDENT_TOKENS':1200})['items']
         return {(r['subject'],r['relation']):r for r in rows}
+
+    def test_identity_prefix_in_route_preview_and_both_direct_paths(self):
+        self.add('豆蔻','你以后就叫豆蔻')
+        mid=self.add('周瑶','我的名字是周瑶',role='user')
+        self.add('周老师','请称呼我为周老师',role='user',relation='address_as')
+        client=Client(dict(WOT_CONTEXT_CACHE='1',WOT_ASYNC_MEMORY='1',MEMORY_RESIDENT_TOKENS=1200))
+        self.addCleanup(client.session.close)
+        seen=[]
+        def call(channel,messages,**kwargs):
+            identities=json.loads(messages[1]['content'].split('\n',1)[1])
+            self.assertEqual(messages[1]['role'],'system')
+            seen.append((channel,{(i['subject'],i['relation']):i['object'] for i in identities}))
+            self.assertNotIn('resident_facts',messages[-1]['content'])
+            return {'MANAGER':'{"mode":"chat"}','PREVIEW':'{"reply":"早上好","question":""}',
+                    'ANSWER':'早上好'}[channel],{}
+        with patch.object(client,'call',side_effect=call):
+            app=Engine(self.store,client)
+            result=app.turn('新会话','早上好',hybrid=False)
+            self.assertEqual(len(result['ids']),3)
+            client.preliminary('早上好',[],resident_facts=self.store.resident_context(client.settings)['items'])
+            self.store.forget(mid)
+            self.add('山岬','你以后就叫山岬')
+            self.store.reserve_request('手动','manual','再聊一聊')
+            self.store.claim_request('manual')
+            answer_direct(self.store,client,'手动','manual')
+        self.assertEqual([c for c,_ in seen],['MANAGER','ANSWER','PREVIEW','ANSWER'])
+        for _,values in seen[:3]:
+            self.assertEqual(values,{('assistant','name'):'豆蔻',('user','name'):'周瑶',('user','address_as'):'周老师'})
+        self.assertEqual(seen[-1][1],{('assistant','name'):'山岬',('user','address_as'):'周老师'})
 
     def test_explicit_name_and_preferred_address_are_separate_grounded_slots(self):
         mid=self.add('豆蔻','你以后就叫豆蔻')

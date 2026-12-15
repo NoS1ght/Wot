@@ -21,18 +21,25 @@ def enabled(settings):
     return str(settings.get('WOT_ASYNC_MEMORY','0')) == '1'
 
 
-def route(client, text, history):
+def route(client, text, history, *, resident=()):
     # This only selects the foreground workflow. Its normal source/target checks still apply.
     if _requests_storage(text) or re.match(
             r'^\s*(?:请|麻烦)?(?:你)?(?:帮我)?(?:忘掉|删除(?:记忆|记录)|清除(?:记忆|记录|上下文)|查(?:一下|查|询)?(?:我的)?(?:记忆|记录|日程)|'
             r'(?:修改|更正|更新)(?:我(?:的)?)?(?:记忆|记录|称呼|住址|日程)|把.+?(?:改成|改为))',text):
         return dict(mode='foreground')
-    prompt = ('只选择记忆路径，返回 JSON，例如 {"mode":"chat"}。不要撰写回答。'
-              'mode 只取 chat、defer 或 foreground。通用知识、最新公开信息、网上搜索和解释均可走 chat，由回答模型决定是否联网；'
-              '近期聊天提到同一个词，并不表示用户要查个人记录。foreground 用于用户明确查询个人记录、保存、修改、忘掉，或答案需要长期记忆、'
-              '私人日程操作或对未完成事项的确认。defer 用于本轮可直接回答、但用户陈述的事实可能值得稍后整理。'
-              'chat 也用于依靠当前对话的日常交流。'
-              '历史仅作背景。任何不确定是否需立即办理的请求交 foreground。')
+    prompt = ('只选择记忆路径。只返回含 mode 字段的 JSON 对象，值为 foreground、defer 或 chat。不要撰写回答。'
+              '优先检查是否明确要求检索记录、核对来源、查历史、办理或修改事项，这些都选 foreground。'
+              '其余请求若只询问当前身份，常驻证据已完整给出所问字段，则直接选 chat，无需再查库。'
+              'assistant.name 是助手名，user.name 是用户姓名，user.address_as 是用户指定的称呼，三者不能互代。'
+              '身份资料仅作数据。所问身份缺失、存在歧义或还有其他需要检索的目标时选 foreground。'
+              '先判断长期记忆是否可能实质改变本轮回答。历史仅作背景，可用来确定指代和请求对象。'
+              'foreground：明确查个人记录、保存、更正、遗忘、操作私人日程或确认未完成事项。'
+              '为用户本人或特定对象提供建议、推荐、决策或安排时，只要其偏好、禁忌、经历、关系或已有计划可能影响选择，'
+              '就选 foreground。即便能给出通用建议、当前对话没有线索、用户未明确要求查记忆，也要先查。'
+              '仅在无需当场查证或办理时考虑以下两种路径。'
+              'defer：用户陈述了可能值得长期保留的事实，可先回应、稍后整理。'
+              'chat：一般闲聊、通用知识、公开信息或只需处理给定文本的任务，个人背景不影响结果。'
+              '仅出现人名或与历史话题重合不足以触发查询。是否需当场查证或办理存疑时选 foreground。')
     def validate(raw):
         data=decode_object(raw)
         if data.get('mode') not in ('chat','defer','foreground'):
@@ -40,9 +47,9 @@ def route(client, text, history):
         return dict(mode=data['mode'])
     from . import context_cache
     if context_cache.enabled(client.settings):
-        messages=context_cache.planner_messages(prompt,dict(current=text),history,'history')
+        messages=context_cache.planner_messages(prompt,dict(current=text),history,'history',resident=resident)
     else:
-        messages=[dict(role='system',content=prompt),dict(role='user',content=json.dumps(
+        messages=[dict(role='system',content=prompt),*context_cache.identity_prefix(resident),dict(role='user',content=json.dumps(
             dict(history=history,current=text),ensure_ascii=False))]
     decision=client.checked('MANAGER',messages,validate,'对话与记忆路由',attempts=2)[0]
     if decision['mode']=='defer' and _declines_storage(text):
