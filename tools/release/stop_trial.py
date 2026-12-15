@@ -34,7 +34,7 @@ def main():
             continue
         except psutil.AccessDenied:
             continue
-    print('试用服务已停止，可以压缩整个 Wot 文件夹。')
+    print('Wot 服务已停止。')
 
 
 if __name__=='__main__':

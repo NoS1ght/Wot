@@ -1,9 +1,20 @@
-Wot · Windows x64 试用版
+Wot · Windows x64 首次使用
 
-1. 把整个 ZIP 解压到自己有写入权限的文件夹，再双击 Wot.exe。
-2. 若文件夹带有 .env，启动器优先使用其中的试用配置，直接进入聊天。试用密钥到期后可在 .env 中填入自己的 Key，再重启服务。若未附配置，首次启动会用记事本打开本机配置，按提示填写、保存并重新启动。
-3. 空库会提示给助手起名；带有试用数据的版本可直接提问。试着新开会话，问问之前记录的事情。
+1. 完整解压 ZIP 到可写的短路径，例如 D:\Wot。需要 Windows 10/11 x64 和 Microsoft Edge。已内置 Python 和 CPU 推理依赖。
 
-包内已有 Python、桌面运行依赖和默认的 Qwen3-Embedding-0.6B 检索模型。需要 Windows 10/11 x64、Microsoft Edge 和可联网的模型 API 账户。推理请求按当前 API Key 对应的账户计费。默认检索使用本机 CPU，首次加载模型可能稍慢。
+2. 下载完整的 Qwen3-Embedding-0.6B 模型：
+   https://huggingface.co/Qwen/Qwen3-Embedding-0.6B
+   在 Wot.exe 旁的 models\Qwen3-Embedding-0.6B\ 直接放入以下文件，避免多套一层目录：
+   config.json、model.safetensors、tokenizer.json、tokenizer_config.json、vocab.json、merges.txt。
+   请下载真实模型权重，不能只复制 Git LFS 指针文件。
 
-聊天、助手名字、长期记忆和日程随本文件夹的 v3\runtime\data 保存。timing-samples.json 随对话更新，提供同模型的首轮估时参考。调试日志保存在本机用户目录。桌面试用服务使用本机 8515 端口。关闭窗口后服务仍可能运行；压缩前请双击“停止试用服务.cmd”，看到可以压缩的提示后再打包整个 Wot 文件夹。附带的试用密钥仅供本次小范围试用。
+3. 双击 Wot.exe。首次运行会在 Wot.exe 旁创建 .env，自动用记事本打开。
+   在 WOT_API_KEY= 后填写自己的 DeepSeek API Key，保存并关闭记事本，再次双击 Wot.exe。
+   如需申请 Key，请访问 https://platform.deepseek.com/ 。对话、记忆提取和证据筛选需要联网并使用账户额度。
+   向量检索在本机执行。首次加载模型、构建索引可能需要稍等。
+
+4. 输入助手名字，尝试“记住，我晚上只喝无咖啡因茶”。打开新会话，问“我晚上喝什么？”。
+
+服务使用 127.0.0.1:8515。关闭聊天窗口后服务可以继续运行，修改配置或移动文件前请先双击“停止试用服务.cmd”。
+个人数据位于 v3\runtime\data，时间估算随使用积累；日志位于 %LOCALAPPDATA%\Wot\Trial 下对应安装目录的 logs 文件夹。
+请保管好 .env 和聊天数据。分享应用时请发送原始压缩包。

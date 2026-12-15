@@ -24,13 +24,22 @@ internal static class Wot
                     var script = Path.GetFullPath(Path.Combine(package,
                         portable ? @"v3\src\desktop\launch.py" : @"..\..\src\desktop\launch.py"));
                     var local = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), @"Wot\Trial");
+                    var model = Path.Combine(package, @"models\Qwen3-Embedding-0.6B");
+                    if (portable)
+                    {
+                        foreach (var file in new[] { "config.json", "model.safetensors", "tokenizer.json", "tokenizer_config.json" })
+                            if (!File.Exists(Path.Combine(model, file)))
+                                throw new FileNotFoundException("缺少 " + file + "。请按《首次使用.txt》放入完整模型文件夹：\n" + model);
+                    }
                     var sharedConfig = Path.Combine(package, ".env");
-                    var config = portable && File.Exists(sharedConfig) ? sharedConfig :
+                    var config = portable ? sharedConfig :
                         Environment.GetEnvironmentVariable("WOT_SETTINGS_FILE") ?? Path.Combine(local, ".env");
                     if (portable && !File.Exists(config))
                     {
-                        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(config)));
                         File.Copy(Path.Combine(package, "api-settings.example"), config);
+                    }
+                    if (portable && Array.Exists(File.ReadAllLines(config), line => line.Trim() == "WOT_API_KEY="))
+                    {
                         MessageBox.Show("请在即将打开的配置文件里填写你自己的 API Key，保存后再次启动 Wot。",
                             "Wot · 首次使用", MessageBoxButtons.OK, MessageBoxIcon.Information);
                         Process.Start("notepad.exe", "\"" + config + "\"");
@@ -52,7 +61,12 @@ internal static class Wot
                         start.EnvironmentVariables["WOT_DESKTOP_PORT"] = "8515";
                         start.EnvironmentVariables["WOT_LOG_DIRECTORY"] = Path.Combine(local, installation, "logs");
                         start.EnvironmentVariables["MEMORY_V3_RUNTIME"] = Path.Combine(package, @"v3\runtime");
-                        start.EnvironmentVariables["V3_QWEN_PATH"] = Path.Combine(package, @"models\Qwen3-Embedding-0.6B");
+                        start.EnvironmentVariables["V3_QWEN_PATH"] = model;
+                        start.EnvironmentVariables["WOT_CONTEXT_CACHE"] = "1";
+                        start.EnvironmentVariables["WOT_ASYNC_MEMORY"] = "1";
+                        start.EnvironmentVariables["WOT_PROACTIVE"] = "1";
+                        start.EnvironmentVariables["WOT_DUAL_DIRECT"] = "0";
+                        start.EnvironmentVariables["WOT_RELEVANCE_PROVIDER"] = "cloud";
                     }
                     using (var child = Process.Start(start))
                     {
